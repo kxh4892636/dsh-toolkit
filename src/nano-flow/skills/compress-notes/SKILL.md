@@ -33,11 +33,13 @@ description: 压缩 Plan 的 note 数量时使用；当 nano_flow_check 报 acti
 
 完成条件：每条被删 note 的独有事实都能在 spec、领域文档或保留 note 中找到。
 
-### 4. 重编号与写回
+### 4. 压缩后重排
 
-按剩余 note 的顺序重编为 `001..N`，同步文件名、YAML `name`、`related_noted` 与 spec 的追踪表。先写 spec 结论，再删改 note。
+合并与删除完成后，再统一重排；不要在压缩中途边删边改号，避免 `related_noted` 指向旧编号。
 
-完成条件：编号从 001 连续，`name` 与文件名一致，`related_noted` 无悬空引用。
+按保留 note 的当前顺序从 `001` 连续重编，删掉空号与跨轮遗留的旧号；同步文件名、YAML `name`、`related_noted` 与 spec 的追踪表。
+
+完成条件：编号从 `001` 到 `N` 连续，`name` 与文件名一致，`related_noted` 无悬空引用。
 
 ### 5. 复核
 
