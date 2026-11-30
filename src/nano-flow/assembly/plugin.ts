@@ -10,12 +10,10 @@ import {
   assetsSkillsRoot,
   assetsTemplatesRoot,
   locateAssetsRoot,
-  readLimitTemplate,
   readPromptText,
   readUserPromptText,
 } from "../session/assets.js";
 import { DEFAULT_DOMAIN_ROOT, type Config as NanoFlowConfig } from "../session/config.js";
-import { buildLimitsText } from "../session/limits.js";
 import { recordMount } from "../session/mount-report.js";
 import { hostServices, type HostServices, type PromptContext } from "../session/services.js";
 import { resolveWorkspace } from "../session/workspace.js";
@@ -149,7 +147,6 @@ const mountNanoFlow = (target: Context, host: Context, config: NanoFlowConfig): 
     const assetsRoot = locateAssetsRoot();
     const fixedPrompt = readPromptText(assetsRoot);
     const userPrompt = readUserPromptText(assetsRoot);
-    const limitTemplate = readLimitTemplate(assetsRoot);
     const settings = createSettingsReader(services);
     const domainRoot = config.domainRoot ?? DEFAULT_DOMAIN_ROOT;
     const runtime = createToolRuntime({
@@ -189,8 +186,7 @@ const mountNanoFlow = (target: Context, host: Context, config: NanoFlowConfig): 
     const turnByAgent = new WeakMap<object, number>();
     const promptText = (context: PromptContext): string => {
       const guide = guideOf(context.agent).trim();
-      const limits = buildLimitsText(limitTemplate, settings());
-      return [fixedPrompt, guide, limits].filter((part) => part.trim() !== "").join("\n\n");
+      return [fixedPrompt, guide].filter((part) => part.trim() !== "").join("\n\n");
     };
     const userText = (context: PromptContext): string => {
       const agent = context.agent;

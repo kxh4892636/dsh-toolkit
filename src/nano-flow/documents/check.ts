@@ -58,7 +58,7 @@ const executeCheck = async (
 export const createCheckTool = (runtime: ToolRuntime): ToolDefinitionLike => ({
   name: "nano_flow_check",
   description:
-    "校验 Nano Flow 的领域文档（YAML 头、三位数字 name、篇幅、status/reason/related_noted、Plan 状态派生），自动修复可确定的问题（spec 状态派生、name 对齐文件名、非 blocked 的 reason、多行头字段折成单行、缺 questions 目录），并自动创建/更新 CONTEXT-MAP.md、questions/adr/workflows 的 index.md、notes_index.md 与 spec 的 ## 追踪 Note。domain 过滤只校验该域且不重写 CONTEXT-MAP；plan 过滤只校验该 Plan。本工具不写 Plan 绑定。",
+    "校验 Nano Flow 的领域文档（YAML 头、三位数字 name、篇幅、status/reason/related_noted、Plan 状态派生、active Plan 的 note 数量上限），自动修复可确定的问题（spec 状态派生、name 对齐文件名、非 blocked 的 reason、多行头字段折成单行、缺 questions 目录），并自动创建/更新 CONTEXT-MAP.md、questions/adr/workflows 的 index.md、notes_index.md 与 spec 的 ## 追踪 Note。domain 过滤只校验该域且不重写 CONTEXT-MAP；plan 过滤只校验该 Plan。本工具不写 Plan 绑定。",
   parameters: {
     type: "object",
     additionalProperties: false,

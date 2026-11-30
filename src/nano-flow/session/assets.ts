@@ -11,7 +11,6 @@ import { fileURLToPath } from "node:url";
 const ASSETS = {
   system: ["prompts/system.md", "session/prompts/system.md"],
   user: ["prompts/user.md", "session/prompts/user.md"],
-  limit: ["prompts/limit.md", "session/prompts/limit.md"],
   templates: ["templates", "documents/templates"],
   skills: ["skills", "skills"],
   checkScript: ["scripts/check-domain.mjs", "documents/check-domain.mjs"],
@@ -54,10 +53,6 @@ export const readPromptText = (assetsRoot: string): string =>
 /** 读取每次用户输入后追加的提示词。 */
 export const readUserPromptText = (assetsRoot: string): string =>
   readFileSync(pickAsset(assetsRoot, ASSETS.user), "utf8").trim();
-
-/** 读取篇幅限制的静态模板；具体值由 `limits.ts` 追加。 */
-export const readLimitTemplate = (assetsRoot: string): string =>
-  readFileSync(pickAsset(assetsRoot, ASSETS.limit), "utf8").trim();
 
 /** 动态注入的 skill 根目录。 */
 export const assetsSkillsRoot = (assetsRoot: string): string =>

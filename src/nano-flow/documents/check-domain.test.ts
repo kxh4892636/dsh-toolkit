@@ -181,6 +181,70 @@ describe("checkWorkspace", () => {
     expect(spec).not.toContain("其余");
   });
 
+  it("rejects an active plan above the note count limit", async () => {
+    const root = await makeRoot();
+    await domain(root, "demo", "演示");
+    const addPlan = async (lifecycle: string, name: string, count: number): Promise<string> => {
+      const plan = `.agents/domains/demo/plans/${lifecycle}/${name}`;
+      await write(
+        root,
+        `${plan}/spec.md`,
+        [
+          "---",
+          `name: '${name}'`,
+          `description: '${name}。'`,
+          "status: pending",
+          "---",
+          "",
+          `# ${name}`,
+          "",
+        ].join("\n"),
+      );
+      for (let index = 1; index <= count; index += 1) {
+        const id = String(index).padStart(3, "0");
+        await write(
+          root,
+          `${plan}/${id}-任务${index}.md`,
+          [
+            "---",
+            `name: '${id}-任务${index}'`,
+            `description: '任务 ${index}。'`,
+            "status: pending",
+            "reason:",
+            "related_noted: []",
+            "next_step: '继续'",
+            "---",
+            "",
+            `# ${id}-任务${index}`,
+            "",
+          ].join("\n"),
+        );
+      }
+      return plan;
+    };
+
+    const active = await addPlan("active", "2026-11-30-超限", 90);
+    const over = checkWorkspace(root);
+    expect(over.ok).toBe(false);
+    expect(
+      over.errors.some(
+        (issue) =>
+          issue.path === active &&
+          issue.message.includes("90") &&
+          issue.message.includes("89") &&
+          issue.message.includes("保鲜"),
+      ),
+    ).toBe(true);
+
+    await rm(join(root, active, "090-任务90.md"));
+    expect(checkWorkspace(root).ok).toBe(true);
+
+    const reference = await addPlan("reference", "2026-11-30-历史", 90);
+    const relaxed = checkWorkspace(root);
+    expect(relaxed.ok).toBe(true);
+    expect(relaxed.errors.some((issue) => issue.path === reference)).toBe(false);
+  });
+
   it("does not cap the number of ADRs", async () => {
     const root = await makeRoot();
     await domain(root, "demo", "演示");
@@ -354,12 +418,15 @@ describe("checkWorkspace", () => {
   it("enforces the GUIDE budget from limits", async () => {
     const root = await makeRoot();
     await domain(root, "demo", "演示");
-    await write(root, ".agents/domains/GUIDE.md", "x".repeat(22 * 1024));
+    await write(root, ".agents/domains/GUIDE.md", "x".repeat(34 * 1024));
+    expect(checkWorkspace(root).ok).toBe(true);
+
+    await write(root, ".agents/domains/GUIDE.md", "x".repeat(34 * 1024 + 1));
     const over = checkWorkspace(root);
     expect(over.ok).toBe(false);
     expect(over.errors.some((issue) => issue.message.includes("GUIDE.md"))).toBe(true);
 
-    const raised = checkWorkspace(root, { limits: { guideMaxBytes: 23 * 1024 } });
+    const raised = checkWorkspace(root, { limits: { guideMaxBytes: 35 * 1024 } });
     expect(raised.ok).toBe(true);
   });
 

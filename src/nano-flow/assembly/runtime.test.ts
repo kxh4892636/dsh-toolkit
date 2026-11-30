@@ -12,7 +12,6 @@ import {
   assetsSkillsRoot,
   assetsTemplatesRoot,
   locateAssetsRoot,
-  readLimitTemplate,
   readPromptText,
   readUserPromptText,
 } from "../session/assets.js";
@@ -74,7 +73,8 @@ describe("assets", () => {
     const assetsRoot = locateAssetsRoot();
     expect(readPromptText(assetsRoot)).toContain("# 领域文档");
     expect(readUserPromptText(assetsRoot)).toContain("Keep it simple, stupid");
-    expect(readLimitTemplate(assetsRoot)).toContain("## 篇幅限制");
+    expect(existsSync(join(assetsRoot, "prompts", "limit.md"))).toBe(false);
+    expect(existsSync(join(assetsRoot, "session", "prompts", "limit.md"))).toBe(false);
     const templatesRoot = assetsTemplatesRoot(assetsRoot);
     expect((await stat(join(templatesRoot, "spec.md"))).isFile()).toBe(true);
     expect((await stat(join(templatesRoot, "guide.md"))).isFile()).toBe(true);
@@ -229,11 +229,12 @@ describe("settings", () => {
       specMaxBytes: 34816,
       noteMaxBytes: 13312,
       noteDescriptionMaxChars: 144,
+      planMaxNotes: 89,
       contextMaxBytes: 91136,
       questionMaxBytes: 13312,
       adrMaxBytes: 8192,
       workflowMaxBytes: 34816,
-      guideMaxBytes: 21504,
+      guideMaxBytes: 34816,
       rotateAt: 0.55,
     });
   });

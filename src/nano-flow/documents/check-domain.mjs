@@ -269,6 +269,15 @@ const scanPlan = (ctx, planDirectory, planName, lifecycle) => {
     });
   }
   notes.sort(sortByName);
+  if (lifecycle === "active" && notes.length > ctx.limits.planMaxNotes) {
+    addIssue(
+      ctx.errors,
+      ctx.rootDir,
+      planDirectory,
+      "notes",
+      `Plan 有 ${notes.length} 条 note，超过上限 ${ctx.limits.planMaxNotes}；先保鲜：合并同一交付单元的 note、删除已被证据覆盖的 note`,
+    );
+  }
   const renames = new Map();
   for (const note of notes) {
     if (note.renamedFrom !== "") renames.set(note.renamedFrom, note.name);

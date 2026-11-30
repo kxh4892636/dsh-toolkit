@@ -182,6 +182,9 @@ describe("ToolkitPanel", () => {
     expect((screen.getByLabelText("描述字数 字") as HTMLInputElement).value).toBe(
       String(DEFAULT_NANO_FLOW_SETTINGS.noteDescriptionMaxChars),
     );
+    expect((screen.getByLabelText("Plan note 数 条") as HTMLInputElement).value).toBe(
+      String(DEFAULT_NANO_FLOW_SETTINGS.planMaxNotes),
+    );
     expect(posts).toHaveLength(0);
   });
 

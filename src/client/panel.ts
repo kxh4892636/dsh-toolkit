@@ -38,6 +38,7 @@ const SETTING_FIELDS: readonly {
   { key: "specMaxBytes", label: "spec.md", unit: "KB", scale: KB, integer: true },
   { key: "noteMaxBytes", label: "单条 note", unit: "KB", scale: KB, integer: true },
   { key: "noteDescriptionMaxChars", label: "描述字数", unit: "字", scale: 1, integer: true },
+  { key: "planMaxNotes", label: "Plan note 数", unit: "条", scale: 1, integer: true },
   { key: "contextMaxBytes", label: "CONTEXT.md", unit: "KB", scale: KB, integer: true },
   { key: "questionMaxBytes", label: "单个 question", unit: "KB", scale: KB, integer: true },
   { key: "adrMaxBytes", label: "单个 ADR", unit: "KB", scale: KB, integer: true },

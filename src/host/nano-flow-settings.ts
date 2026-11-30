@@ -11,6 +11,7 @@ const INTEGER_KEYS = [
   "specMaxBytes",
   "noteMaxBytes",
   "noteDescriptionMaxChars",
+  "planMaxNotes",
   "contextMaxBytes",
   "questionMaxBytes",
   "adrMaxBytes",
