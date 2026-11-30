@@ -236,6 +236,9 @@ describe("checkWorkspace", () => {
       ),
     ).toBe(true);
 
+    const raised = checkWorkspace(root, { limits: { planMaxNotes: 90 } });
+    expect(raised.ok).toBe(true);
+
     await rm(join(root, active, "090-任务90.md"));
     expect(checkWorkspace(root).ok).toBe(true);
 
