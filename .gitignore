@@ -1,5 +1,6 @@
 # build output and local state
 node_modules
+.temp
 dist
 dist-ssr
 coverage
