@@ -275,7 +275,7 @@ const scanPlan = (ctx, planDirectory, planName, lifecycle) => {
       ctx.rootDir,
       planDirectory,
       "notes",
-      `Plan 有 ${notes.length} 条 note，超过上限 ${ctx.limits.planMaxNotes}；先保鲜：合并同一交付单元的 note、删除已被证据覆盖的 note`,
+      `Plan 有 ${notes.length} 条 note，超过上限 ${ctx.limits.planMaxNotes}；调用 compress-notes 技能保鲜：合并同一交付单元的 note、删除已被证据覆盖的 note`,
     );
   }
   const renames = new Map();

@@ -232,6 +232,7 @@ describe("checkWorkspace", () => {
           issue.path === active &&
           issue.message.includes("90") &&
           issue.message.includes("89") &&
+          issue.message.includes("compress-notes") &&
           issue.message.includes("保鲜"),
       ),
     ).toBe(true);

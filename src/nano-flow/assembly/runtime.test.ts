@@ -93,7 +93,8 @@ describe("assets", () => {
     expect(prettyDoc).toContain("larkify_svg.py");
     expect(names).toEqual(
       expect.arrayContaining([
-        "to-skill",
+        "writing-for-agents",
+        "compress-notes",
         "code-spec",
         "learning",
         "ponytail",
@@ -101,6 +102,15 @@ describe("assets", () => {
         "pretty-doc",
       ]),
     );
+    expect(names).not.toContain("to-skill");
+    const compressNotes = Array.isArray(listed)
+      ? listed.find((candidate) => candidate.name === "compress-notes")
+      : undefined;
+    expect(compressNotes?.invocation.modelInvocable).toBe(true);
+    const writing = await readFile(join(skillsRoot, "writing-for-agents", "SKILL.md"), "utf8");
+    expect(writing).toContain("Context pointers");
+    const source = await readFile(join(skillsRoot, "writing-for-agents", "SOURCE.md"), "utf8");
+    expect(source).toContain("255351f0a1d3a3a1b6fcf87200c1110f5e8c5777");
     const prettyDocCandidate = Array.isArray(listed)
       ? listed.find((candidate) => candidate.name === "pretty-doc")
       : undefined;
