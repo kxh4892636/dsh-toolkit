@@ -95,6 +95,7 @@ describe("assets", () => {
       expect.arrayContaining([
         "writing-for-agents",
         "compress-notes",
+        "hallmark",
         "code-spec",
         "learning",
         "ponytail",
@@ -111,6 +112,8 @@ describe("assets", () => {
     expect(writing).toContain("Context pointers");
     const source = await readFile(join(skillsRoot, "writing-for-agents", "SOURCE.md"), "utf8");
     expect(source).toContain("255351f0a1d3a3a1b6fcf87200c1110f5e8c5777");
+    const hallmarkSource = await readFile(join(skillsRoot, "hallmark", "SOURCE.md"), "utf8");
+    expect(hallmarkSource).toContain("04977e15f3dfd6ee4b74c887dac3eb52665d6c92");
     const compress = await readFile(join(skillsRoot, "compress-notes", "SKILL.md"), "utf8");
     expect(compress).toContain("压缩后重排");
     const prettyDocCandidate = Array.isArray(listed)

@@ -32,12 +32,16 @@ export default defineConfig({
     },
   ],
   lint: {
+    // hallmark 是原样导入的第三方技能：脚本与夹具不按本仓规则改写。
+    ignorePatterns: ["src/nano-flow/skills/hallmark/**"],
     options: {
       typeAware: true,
       typeCheck: true,
     },
   },
-  fmt: {},
+  fmt: {
+    ignorePatterns: ["src/nano-flow/skills/hallmark/**"],
+  },
   test: {
     // 宿主的 ui-primitives 只存在于浏览器模块表，单测用本地替身渲染组件树。
     alias: {
