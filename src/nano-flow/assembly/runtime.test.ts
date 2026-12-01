@@ -97,6 +97,7 @@ describe("assets", () => {
         "compress-notes",
         "hallmark",
         "code-spec",
+        "code-implement",
         "learning",
         "ponytail",
         "dream",
@@ -120,6 +121,12 @@ describe("assets", () => {
       ? listed.find((candidate) => candidate.name === "pretty-doc")
       : undefined;
     expect(prettyDocCandidate?.invocation.modelInvocable).toBe(false);
+    const codeImplement = await readFile(join(skillsRoot, "code-implement", "SKILL.md"), "utf8");
+    expect(codeImplement).toContain("/ponytail-review");
+    const codeImplementCandidate = Array.isArray(listed)
+      ? listed.find((candidate) => candidate.name === "code-implement")
+      : undefined;
+    expect(codeImplementCandidate?.invocation.modelInvocable).toBe(false);
   });
 });
 
