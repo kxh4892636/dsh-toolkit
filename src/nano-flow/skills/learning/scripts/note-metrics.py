@@ -5,10 +5,11 @@
     python3 note-metrics.py <目录或文件>... [--detail] [--json] [--exclude <路径子串>]
 
 口径与 NOTE.md 一致:
+    - 每篇行数: 知识笔记整份 Markdown 的行数, 上限 233; 速查卡按版面规则限制, 不计;
     - 每节条数: 笔记按 H2 计数, 速查卡 ( 000-cheatsheet.md 或 *.cheatsheet.md ) 按 H3 计数;
     - 参考值固定写在本文件，改动需同步 NOTE.md。
 
-分位数用线性插值，保留 1 位小数；超限阈值是每节 8 条。
+分位数用线性插值，保留 1 位小数；超限阈值是单篇 233 行、每节 8 条。
 """
 
 from __future__ import annotations
@@ -22,8 +23,8 @@ import unicodedata
 # NOTE.md 里的每节条数分布数值；这里是唯一实现，脚本与文档要保持一致。
 REFERENCE = {"section": {"mean": 3.5, "p50": 3.0, "p90": 6.0, "over8": 2.2}}
 
-# 超长阈值: 每节 8 条。
-LIMITS = {"section": 8}
+# 超长阈值: 知识笔记单篇 233 行、每节 8 条。
+LIMITS = {"line": 233, "section": 8}
 
 BULLET = re.compile(r"^\s*[-*] ")
 FENCE = re.compile(r"^\s*```")
@@ -117,7 +118,13 @@ def read_note(file: str) -> dict:
     if current is not None:
         sections.append(current)
 
-    return {"file": file, "bullets": bullets, "section": sections}
+    return {
+        "file": file,
+        "lines": len(rows),
+        "cheatsheet": is_cheatsheet(file),
+        "bullets": bullets,
+        "section": sections,
+    }
 
 
 def quantile(values: list[float], percent: float) -> float:
@@ -140,13 +147,18 @@ def percent(count: int, total: int) -> float:
 
 
 def summarize(notes: list[dict]) -> dict:
-    """汇总每节条数分布。"""
+    """汇总单篇行数与每节条数分布。"""
+    knowledge = [note for note in notes if not note["cheatsheet"]]
     sections = [value for note in notes for value in note["section"]]
     rnd = lambda value: round(value, 1)  # noqa: E731
     return {
         "files": len(notes),
         "bulletCount": sum(note["bullets"] for note in notes),
         "sectionCount": len(sections),
+        "line": {
+            "max": max((note["lines"] for note in knowledge), default=0),
+            "over": sum(1 for note in knowledge if note["lines"] > LIMITS["line"]),
+        },
         "section": {
             "mean": rnd(mean(sections)),
             "p50": rnd(quantile(sections, 50)),
@@ -159,6 +171,8 @@ def summarize(notes: list[dict]) -> dict:
 def rows(summary: dict) -> list[list[str]]:
     one = lambda value: f"{value:.1f}"  # noqa: E731
     return [
+        ["每篇行数", "最长", f"<= {LIMITS['line']}", str(summary["line"]["max"])],
+        ["", "超限篇数", "0", str(summary["line"]["over"])],
         ["每节条数", "均值", one(REFERENCE["section"]["mean"]), one(summary["section"]["mean"])],
         ["", "P50", one(REFERENCE["section"]["p50"]), one(summary["section"]["p50"])],
         ["", "P90", one(REFERENCE["section"]["p90"]), one(summary["section"]["p90"])],
@@ -225,16 +239,26 @@ def main(argv: list[str]) -> int:
         payload = {"summary": summary}
         if detail:
             payload["notes"] = [
-                {"file": note["file"], "bullets": note["bullets"], "sections": len(note["section"])}
+                {
+                    "file": note["file"],
+                    "lines": note["lines"],
+                    "cheatsheet": note["cheatsheet"],
+                    "bullets": note["bullets"],
+                    "sections": len(note["section"]),
+                }
                 for note in notes
             ]
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 0
     sys.stdout.write(render(summary) + "\n")
     if detail:
-        sys.stdout.write("\n逐篇现状（小节数 / 条目数）\n")
-        for note in sorted(notes, key=lambda item: len(item["section"]), reverse=True):
-            sys.stdout.write(f"{len(note['section']):>3} / {note['bullets']:>3}  {note['file']}\n")
+        sys.stdout.write("\n逐篇现状（行数 / 小节数 / 条目数）\n")
+        for note in sorted(notes, key=lambda item: item["lines"], reverse=True):
+            over = not note["cheatsheet"] and note["lines"] > LIMITS["line"]
+            sys.stdout.write(
+                f"{note['lines']:>4} / {len(note['section']):>3} / {note['bullets']:>3}  {note['file']}"
+                f"{'  超限' if over else ''}\n"
+            )
     return 0
 
 
