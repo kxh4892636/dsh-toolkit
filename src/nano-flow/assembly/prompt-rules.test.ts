@@ -33,6 +33,12 @@ describe("固定提示词的硬规则", () => {
     expect(prompt).toContain("nano_flow_check");
   });
 
+  it("workflow 目录结构与 skill 一致，入口之外可放引用文件、脚本与静态文件", () => {
+    expect(prompt).toContain("目录结构同 skill");
+    expect(prompt).toContain("reference/");
+    expect(prompt).toContain("scripts/");
+  });
+
   it("用户提示词仍是每轮注入的短文本，且带批量写与 plain language", () => {
     expect(userPrompt.length).toBeGreaterThan(0);
     expect(userPrompt.length).toBeLessThan(2_000);

@@ -30,6 +30,8 @@ disable-model-invocation: true
 
 按 [五个 pass](reference/领域文档.md) 走：纠错与提炼以新证据为主，建链、晋升、剪枝每轮都跑。无增量轮次做复核 pass：补缺、纠错、去重，即这五个 pass 里不依赖新证据的部分。
 
+领域文档的更新一律遵循 `writing-for-agents`：动手前用 `skill` 工具加载它（不拿读文件代替调用），加载失败就停。
+
 多个域要处理时按 [并行](reference/并行.md) 分派 `subagent`，父会话汇总。
 
 每条改动带出处（note 名或 `sessionId/turn`）。准入：有证据 + 未来会再用 + 不与现有重复。

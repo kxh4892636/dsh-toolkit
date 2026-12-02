@@ -351,7 +351,7 @@ const readDocument = (ctx, file, kind, options = {}) => {
               : kind === "context"
                 ? "；CONTEXT 上限足够大，请压缩，不拆分"
                 : kind === "workflow"
-                  ? "；workflow 放不下时拆成多个独立 workflow（各自新的 NNN 编号）"
+                  ? "；workflow 放不下时把细节下沉到同目录的 reference 文档，入口只留步骤"
                   : "；请先压缩";
     addIssue(ctx.errors, ctx.rootDir, file, "size", `${size} 字节，超过 ${limit}${advice}`);
   }

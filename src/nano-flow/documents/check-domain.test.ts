@@ -434,6 +434,27 @@ describe("checkWorkspace", () => {
     expect(raised.ok).toBe(true);
   });
 
+  it("suggests sinking workflow details into the sibling reference docs", async () => {
+    const root = await makeRoot();
+    await domain(root, "demo", "演示");
+    await write(
+      root,
+      ".agents/domains/demo/workflows/001-中文工作流/001-中文工作流.md",
+      [
+        "---",
+        "name: '001-中文工作流'",
+        "description: '演示。'",
+        "---",
+        "",
+        "x".repeat(34 * 1024 + 1),
+        "",
+      ].join("\n"),
+    );
+    const over = checkWorkspace(root);
+    expect(over.ok).toBe(false);
+    expect(over.errors.some((issue) => issue.message.includes("reference"))).toBe(true);
+  });
+
   it("keeps Chinese file names readable in generated index links", async () => {
     const root = await makeRoot();
     await domain(root, "demo", "演示");

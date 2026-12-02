@@ -85,6 +85,7 @@ describe("assets", () => {
     expect(dream).toContain("nano_flow_dream");
     expect(dream).toContain("python3");
     expect(dream).toContain("subagent");
+    expect(dream).toContain("writing-for-agents");
     const provider = createAssetSkillProvider(skillsRoot);
     const listed = await provider.list({ signal: new AbortController().signal });
     const names = Array.isArray(listed) ? listed.map((candidate) => candidate.name) : [];
