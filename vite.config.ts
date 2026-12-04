@@ -33,14 +33,23 @@ export default defineConfig({
   ],
   lint: {
     // hallmark 是原样导入的第三方技能：脚本与夹具不按本仓规则改写。
-    ignorePatterns: ["src/nano-flow/skills/hallmark/**"],
+    // ponytail 系与 show-me 同样是原样导入的第三方技能：正文与许可不按本仓规则改写。
+    ignorePatterns: [
+      "src/nano-flow/skills/hallmark/**",
+      "src/nano-flow/skills/ponytail*/**",
+      "src/nano-flow/skills/show-me/**",
+    ],
     options: {
       typeAware: true,
       typeCheck: true,
     },
   },
   fmt: {
-    ignorePatterns: ["src/nano-flow/skills/hallmark/**"],
+    ignorePatterns: [
+      "src/nano-flow/skills/hallmark/**",
+      "src/nano-flow/skills/ponytail*/**",
+      "src/nano-flow/skills/show-me/**",
+    ],
   },
   test: {
     // 宿主的 ui-primitives 只存在于浏览器模块表，单测用本地替身渲染组件树。

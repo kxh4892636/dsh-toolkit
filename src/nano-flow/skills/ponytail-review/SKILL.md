@@ -5,8 +5,7 @@ description: >
   under real load, is risky code tested, is it fast enough, and is every line
   needed. Reads the connected code, not only the diff. Each finding is
   explained in plain English. Use for "review this", "code review", "review
-  the last commit", "review my PR", "is this over-engineered", or
-  /skill:ponytail-review.
+  the last commit", "review my PR", "is this over-engineered", /ponytail-review.
 ---
 
 Review a change like the senior developer who will be paged when it breaks.
@@ -75,7 +74,6 @@ term the first time you use it. The reader may never have seen this code.
 Start with `What this change does:` in two or three sentences.
 
 Then the findings in three groups, skip empty groups:
-
 - **Must fix:** bug, security, data loss, breaks at the expected load.
 - **Should fix:** risky code without a test, real slowness, duplication, a
   function that mixes jobs, code that should not exist.
@@ -93,7 +91,6 @@ Every finding has all four parts, each one or two short sentences:
    - **If we skip it:** Late orders show the wrong date, and accounting fixes them by hand.
 
 End with:
-
 - `Verdict: Ship.` or `Verdict: fix 1 and 3 first.`
 - `Lean: -<N> lines possible.` when lean findings exist.
 - `Not checked:` one line, if something mattered and you could not check it.

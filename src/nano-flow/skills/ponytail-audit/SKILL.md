@@ -4,8 +4,8 @@ description: >
   Quality audit of a whole repo: bugs, security holes, what breaks under real
   load, risky code without tests, slow paths, and what to delete, merge or
   split. Ranked, each finding explained in plain English. One-shot report,
-  changes nothing. Only runs when the user invokes it directly with
-  /skill:ponytail-audit.
+  changes nothing. Use for "audit this codebase", "review the whole repo",
+  "find bloat", "what can I delete", /ponytail-audit.
 disable-model-invocation: true
 ---
 
@@ -76,7 +76,6 @@ Start with `What this repo does:` in two or three sentences, and the load
 you assumed.
 
 Then the findings in three groups, most important first, skip empty groups:
-
 - **Must fix:** bug, security, data loss, breaks at the expected load.
 - **Should fix:** risky code without a test, real slowness, duplication, a
   function that mixes jobs, code that should not exist.
@@ -95,7 +94,6 @@ Every finding has all four parts, each one or two short sentences:
    - **If we skip it:** Late orders show the wrong date, and accounting fixes them by hand.
 
 End with:
-
 - `Verdict:` one line: healthy, or what to fix first.
 - `Lean: -<N> lines, -<M> dependencies possible.` when lean findings exist.
 - `Not checked:` the parts you did not read or could not run.

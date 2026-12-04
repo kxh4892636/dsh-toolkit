@@ -101,6 +101,7 @@ describe("assets", () => {
         "code-implement",
         "learning",
         "ponytail",
+        "show-me",
         "dream",
         "pretty-doc",
       ]),
@@ -128,6 +129,22 @@ describe("assets", () => {
       ? listed.find((candidate) => candidate.name === "code-implement")
       : undefined;
     expect(codeImplementCandidate?.invocation.modelInvocable).toBe(false);
+    const showMeCandidate = Array.isArray(listed)
+      ? listed.find((candidate) => candidate.name === "show-me")
+      : undefined;
+    expect(showMeCandidate?.invocation.modelInvocable).toBe(false);
+    const ponytailAuditCandidate = Array.isArray(listed)
+      ? listed.find((candidate) => candidate.name === "ponytail-audit")
+      : undefined;
+    expect(ponytailAuditCandidate?.invocation.modelInvocable).toBe(false);
+    for (const vendored of ["ponytail", "ponytail-audit", "ponytail-review", "show-me"]) {
+      const vendoredSource = await readFile(join(skillsRoot, vendored, "SOURCE.md"), "utf8");
+      expect(vendoredSource).toContain(
+        vendored === "show-me"
+          ? "4d69d20f6e9b57b4fcf0d501ccfb1be961f0f329"
+          : "ebd8654c2c627f721eb8f9c0d1bd4090a29f9e10",
+      );
+    }
   });
 });
 
