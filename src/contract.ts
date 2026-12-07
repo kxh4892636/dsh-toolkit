@@ -58,7 +58,7 @@ export interface NanoFlowSettings {
   readonly rotateAt: number;
 }
 
-/** 默认值（面板按 KB 显示）：34 / 13 KB，144 字，单个 Plan 89 条 note，CONTEXT 89 KB，13 / 8 / 34 KB，GUIDE 34 KB，轮转阈值 0.55。 */
+/** 默认值（面板按 KB 显示）：34 / 13 KB，144 字，单个 Plan 89 条 note，CONTEXT 89 KB，13 / 8 / 34 KB，GUIDE 21 KB，轮转阈值 0.55。 */
 export const DEFAULT_NANO_FLOW_SETTINGS: NanoFlowSettings = {
   specMaxBytes: 34 * 1024,
   noteMaxBytes: 13 * 1024,
@@ -68,7 +68,7 @@ export const DEFAULT_NANO_FLOW_SETTINGS: NanoFlowSettings = {
   questionMaxBytes: 13 * 1024,
   adrMaxBytes: 8 * 1024,
   workflowMaxBytes: 34 * 1024,
-  guideMaxBytes: 34 * 1024,
+  guideMaxBytes: 21 * 1024,
   rotateAt: 0.55,
 };
 

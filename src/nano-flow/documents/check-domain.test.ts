@@ -246,15 +246,15 @@ describe("checkWorkspace", () => {
   it("enforces the GUIDE budget from limits", async () => {
     const root = await makeRoot();
     await setupDomain(root, "demo", "演示");
-    await writeDoc(root, ".agents/domains/GUIDE.md", "x".repeat(34 * 1024));
+    await writeDoc(root, ".agents/domains/GUIDE.md", "x".repeat(21 * 1024));
     expect(checkWorkspace(root).ok).toBe(true);
 
-    await writeDoc(root, ".agents/domains/GUIDE.md", "x".repeat(34 * 1024 + 1));
+    await writeDoc(root, ".agents/domains/GUIDE.md", "x".repeat(21 * 1024 + 1));
     const over = checkWorkspace(root);
     expect(over.ok).toBe(false);
     expect(over.errors.some((issue) => issue.message.includes("GUIDE.md"))).toBe(true);
 
-    expect(checkWorkspace(root, { limits: { guideMaxBytes: 35 * 1024 } }).ok).toBe(true);
+    expect(checkWorkspace(root, { limits: { guideMaxBytes: 22 * 1024 } }).ok).toBe(true);
   });
 
   it("suggests sinking workflow details into the sibling reference docs", async () => {

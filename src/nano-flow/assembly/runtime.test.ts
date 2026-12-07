@@ -95,7 +95,7 @@ describe("settings", () => {
       questionMaxBytes: 13312,
       adrMaxBytes: 8192,
       workflowMaxBytes: 34816,
-      guideMaxBytes: 34816,
+      guideMaxBytes: 21504,
       rotateAt: 0.55,
     });
   });
