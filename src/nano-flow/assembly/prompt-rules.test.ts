@@ -8,28 +8,26 @@ const userPrompt = readUserPromptText(assetsRoot);
 
 /** 固定提示词就是行为规范：改文本时这些断言会先红，避免实现与口径悄悄分叉。 */
 describe("固定提示词的硬规则", () => {
-  it("保留一个会话一个绑定的约束", () => {
-    expect(prompt).toContain("一个会话只有一个 plan 绑定");
-    expect(prompt).toContain("默认复用当前绑定 plan");
+  it("运行时规则置顶，保留单一绑定与新建确认约束", () => {
+    expect(prompt.indexOf("## 运行时规则")).toBeLessThan(prompt.indexOf("## 领域文档"));
+    expect(prompt).toContain("一个会话只绑定一个 Plan");
+    expect(prompt).toContain("nano_flow_bind");
+    expect(prompt).toContain("默认复用当前绑定 Plan");
+    expect(prompt).toContain("新建 Plan 前显式向用户确认");
   });
 
-  it("保留新建 Plan 必须确认的约束", () => {
-    expect(prompt).toContain("新建 plan 显式向用户确认");
-  });
-
-  it("保留 note 按交付单元划分与 related_noted 口径", () => {
+  it("保留 note 按交付单元划分、开工即推进与 related_noted 口径", () => {
     expect(prompt).toContain("可独立验收的交付单元");
+    expect(prompt).toContain("nano_flow_create");
+    expect(prompt).toContain("in_progress");
     expect(prompt).toContain("related_noted");
-    expect(prompt).toContain("## 互链");
+    expect(prompt).toContain("## 相关");
   });
 
-  it("note 开工即 in_progress", () => {
-    expect(prompt).toContain("开工即 `in_progress`");
-  });
-
-  it("保留维护循环与 nano_flow_check", () => {
+  it("保留维护循环收敛判据与 nano_flow_check", () => {
     expect(prompt).toContain("维护循环");
     expect(prompt).toContain("nano_flow_check");
+    expect(prompt).toContain("0 报错、0 自动修复");
   });
 
   it("workflow 目录结构与 skill 一致，入口之外可放引用文件、脚本与静态文件", () => {
@@ -38,10 +36,13 @@ describe("固定提示词的硬规则", () => {
     expect(prompt).toContain("scripts/");
   });
 
-  it("用户提示词仍是每轮注入的短文本，且带每轮运行时规则与 plain language", () => {
+  it("用户提示词仍是每轮注入的短文本，含条件触发运行时规则、subagent 边界与 plain language", () => {
     expect(userPrompt.length).toBeGreaterThan(0);
-    expect(userPrompt.length).toBeLessThan(2_000);
-    expect(userPrompt).toContain("每个会话轮次开始和结束各执行一次");
+    expect(userPrompt.length).toBeLessThan(1_000);
+    expect(userPrompt).toContain("## 运行时规则");
+    expect(userPrompt).toContain("纯问答或只读查询无需跑");
+    expect(userPrompt).toContain("subagent");
+    expect(userPrompt).toContain("send_message");
     expect(userPrompt).toContain("ISO 24495-1:2023");
   });
 });

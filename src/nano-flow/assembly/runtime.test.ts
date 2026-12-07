@@ -35,8 +35,8 @@ const createTools = (workspace: string) => {
 describe("assets", () => {
   it("locates prompts, templates, check script and all 13 bundled skills", async () => {
     const assetsRoot = locateAssetsRoot();
-    expect(readPromptText(assetsRoot)).toContain("# 领域文档");
-    expect(readUserPromptText(assetsRoot)).toContain("Keep it simple, stupid");
+    expect(readPromptText(assetsRoot)).toContain("## 运行时规则");
+    expect(readUserPromptText(assetsRoot)).toContain("处理用户输入时");
     const templatesRoot = assetsTemplatesRoot(assetsRoot);
     expect((await stat(join(templatesRoot, "spec.md"))).isFile()).toBe(true);
     expect((await stat(join(templatesRoot, "guide.md"))).isFile()).toBe(true);

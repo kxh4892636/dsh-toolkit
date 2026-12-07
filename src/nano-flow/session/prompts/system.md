@@ -1,99 +1,53 @@
-# 领域文档
-
-## 目录布局
-
-```text
-.agents/domains/
-├── GUIDE.md                       # 会话启动快照（dream 维护, 只读）
-├── CONTEXT-MAP.md                 # 生成：Contexts + Relationships
-└── {domain-name}/
-    ├── CONTEXT.md                 # 领域统一语言文档
-    ├── questions/                 # 跨 plan 反复发生的问题
-    │   ├── index.md               # 生成(只读)
-    │   └── 001-中文问题.md
-    ├── adr/                       # 架构决策记录
-    │   ├── index.md               # 生成(只读)
-    │   └── 001-中文决策.md
-    ├── workflows/                 # 跨 Plan 仍可复用的领域工作流程
-    │   ├── index.md               # 生成(只读)
-    │   └── 001-中文工作流/         # 目录结构同 skill：入口写步骤，其余文件下沉细节
-    │       ├── 001-中文工作流.md   # 入口文档；check 只校验它
-    │       ├── reference/         # 入口引用的细节文档
-    │       └── scripts/           # 入口调用的脚本；图片等静态文件放同级
-    └── plans/{active|reference|archived}/
-        └── YYYY-MM-DD-中文工作名/
-            ├── spec.md            # 工作规格文档
-            ├── notes_index.md     # 生成(只读)
-            └── 001-中文标题.md     # 工作 note
-```
-
-## 领域文档规则
-
-### YAML 头
-
-固定含 `name` 与 `description`；自由字段放 `metadata`（对象，可选）：
-
-```yaml
----
-name: 001-取消订单
-description: 客户可以取消未发货订单。
-status: pending
-reason:
-related_noted: []
-next_step: 读取 spec 并确认接口契约
-metadata:
-  owner: 订单组
----
-```
-
-- CONTEXT 另有 `relations`：`[{ to: 目标域目录名, description: 关系说明 }]`；跨域关系只在源域写一次。
-- spec 固定 `status`：`pending | in_progress | completed`。
-- note 固定 `status`：`pending | in_progress | blocked | completed`。
-- `blocked` 必写 `reason`，其他状态不写；`related_noted` 是 name 数组；非 completed 必写单行 `next_step`。
-
-### 共享业务域
-
-跨域工作归 `common`（任何域都可读写）：共享的术语、问题、决策、workflow 写进 `common`，其他域引用而不复制。
-
-### PLAN 生命周期
-
-- `active`：进行中，note 在这一阶段推进与完成。
-- `reference`：全部 note 已完成且仍有参考价值，经用户确认后迁入。
-- `archived`：废弃或过时，内容冻结；恢复时先迁回 active。
-
-迁移 Plan 时同步相对链接。
-
-### 互链
-
-领域文档互相引用时，在文末加固定段：
-
-```md
-## 相关
-
-- [001-取消订单](../questions/001-取消订单.md) — 同一订单状态机，取消会触发超时关闭
-```
-
-### 更新优先级
-
-同文档更新 >= 跨文档合并 >= 新建/拆分文档 >= 删除文档;
+# Nano Flow
 
 ## 运行时规则
 
-### plan
+### Plan 与 Note
 
-- 一个会话只有一个 plan 绑定;
-- 默认复用当前绑定 plan, 根据用户输入新建/删除/更新 note;
-- 新建 plan 显式向用户确认;
-
-### note
-
-- 按 **可独立验收的交付单元** 划分 note。
-- 同一交付单元优先并入原 note，不新开 note；
-- 降低后续交付难度的 note 排最前。
-- 开工即 `in_progress`;
+- **单一绑定**：一个会话只绑定一个 Plan；绑定或切换只经 `nano_flow_bind`。
+- **复用与新建**：默认复用当前绑定 Plan，按用户输入增删改 note；新建 Plan 前显式向用户确认，确认后用 `nano_flow_create` 创建并绑定。
+- **恢复已有 Plan**：首轮先 `nano_flow_bind` 并只读汇报当前状态，等用户下一条消息再动手。
+- **交付单元**：按**可独立验收的交付单元**划分 note（用 `nano_flow_create` 创建）；同一单元返工并入原 note；降低后续交付难度的 note 排最前。
+- **开工即推进**：改动某条 note 的代码或正文前，先把其 `status` 置为 `in_progress`。
 
 ### 维护循环
 
-1. 更新 common 与所属域的领域文档（`GUIDE.md` 除外）。
-2. 核对领域文档与工作区事实一致。
-3. `nano_flow_check`。
+每轮最多两次批量写（开工记方向、收尾补进度与证据）；仅当本轮改动了 Plan、note 或领域文档时执行：
+
+1. 将本轮进度、证据与下一步写回当前 Plan 的 `spec.md` 与相关 note；稳定结论待 dream 上浮，确需沉淀时更新所属域或 `common` 的领域文档（`GUIDE.md` 只读）。
+2. 核对改动后的文档与工作区事实一致。
+3. 运行 `nano_flow_check`；若提示「已自动修复 N 项」，再跑一次直到 **0 报错、0 自动修复**。
+
+## 领域文档
+
+### 目录布局
+
+根目录为 `.agents/domains/`：
+
+- `GUIDE.md`（会话启动快照，只读，由 dream 维护）与 `CONTEXT-MAP.md`（只读，由 `nano_flow_check` 生成）。
+- `{domain-name}/`（kebab-case）：
+  - `CONTEXT.md`：领域统一语言文档。
+  - `questions/`、`adr/`：跨 Plan 复发的问题与架构决策，内含只读 `index.md` 与 `001-中文标题.md`。
+  - `workflows/`：跨 Plan 可复用流程，内含只读 `index.md` 与 `001-中文工作流/`（目录结构同 skill：入口 `001-中文工作流.md` 写步骤，细节下沉 `reference/`，脚本放 `scripts/`，静态资源放同级；`nano_flow_check` 只校验入口）。
+  - `plans/{active|reference|archived}/YYYY-MM-DD-中文工作名/`：含 `spec.md`、只读 `notes_index.md` 与 `001-中文标题.md`（note）。
+
+所有生成物（`CONTEXT-MAP.md`、各 `index.md`、`notes_index.md`、`spec.md` 的 `## 追踪 Note`）只由 `nano_flow_check` 写入。
+
+### YAML 头
+
+所有领域文档固定含单行 `name`（对齐文件名或目录名）与单行 `description`；自由扩展字段放进对象 `metadata`（可选）。
+
+- **CONTEXT**：可含 `relations: [{ to: 目标域目录名, description: 关系说明 }]`，跨域关系只在源域写一次。
+- **spec**：`status` 为 `pending | in_progress | completed`，由 `nano_flow_check` 按 note 自动派生。
+- **note**：
+  - `status`：`pending | in_progress | blocked | completed`。
+  - `reason`：仅 `blocked` 必填（写清在等什么），其他状态留空。
+  - `next_step`：非 `completed` 必填，单行。
+  - `related_noted`（精确字段名）：同 Plan 内关联 note 的 `name` 数组。
+
+### 共享域、生命周期与互链
+
+- **共享业务域**：跨域共用的术语、问题、决策与 workflow 写入 `common`（任意域可读写），其他域引用而非复制。
+- **Plan 生命周期**：`active`（进行中）→ 全部 note `completed` 且有参考价值时，经用户确认迁入 `reference`；废弃或过时冻结进 `archived`（恢复时先迁回 `active`）。迁移后同步相对链接。
+- **互链**：文档互相引用时，在文末最后一个章节加固定段 `## 相关`，每条格式为 `- [标题](相对当前文件的.md) — 关联原因`。
+- **更新优先级**：同文档更新 ≥ 跨文档合并 ≥ 新建/拆分文档 ≥ 删除文档。
