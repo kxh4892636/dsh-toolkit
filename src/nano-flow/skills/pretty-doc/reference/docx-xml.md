@@ -111,7 +111,7 @@ lark-cli skills read lark-doc/references/lark-doc-xml.md
 
 ```xml
 <table>
-  <colgroup><col width="360"/><col width="200"/><col width="200"/><col width="240"/></colgroup>
+  <colgroup><col width="280"/><col width="180"/><col width="180"/><col width="180"/></colgroup>
   <thead>
     <tr>
       <th background-color="light-gray"><p><b>指标</b></p></th>
@@ -131,7 +131,7 @@ lark-cli skills read lark-doc/references/lark-doc-xml.md
 </table>
 ```
 
-列宽合计约 1000；表头 `light-gray`；关键数字绿色加粗。3 个以上维度用表，不要塞进 grid。
+列宽合计约 820（与默认高亮块同宽；宽版约 1020）；表头 `light-gray`；关键数字绿色加粗。3 个以上维度用表，不要塞进 grid。
 
 ### 状态 callout
 
@@ -228,7 +228,7 @@ lark-cli skills read lark-doc/references/lark-doc-xml.md
 
 - callout 子块只能是 `p` / `ol` / `ul` / `checkbox` / `blockquote`；不能塞 `table` / `grid` / `whiteboard` / `img` / `pre`。
 - grid 各列 `width-ratio` 之和为 1；两列 callout 必须不同色。
-- 表格列宽合计约 1000；合并单元格只在起始格写 `rowspan` / `colspan`。
+- 表格列宽合计约 820（与默认高亮块同宽；宽版约 1020）；合并单元格只在起始格写 `rowspan` / `colspan`。
 - 标题层级连续，不跳级；长文 h1 → h2 → h3，h2 可用名词短语或问句。
 - 文本转义 `&`、`<`、`>`；换行用 `<br/>`；属性必须带引号。
 - 不用 Markdown：`**`、`#`、`>`、`- `、`| 表格`、代码围栏都不会被解析。
