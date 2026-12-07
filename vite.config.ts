@@ -33,8 +33,9 @@ export default defineConfig({
   ],
   lint: {
     // hallmark 是原样导入的第三方技能：脚本与夹具不按本仓规则改写。
-    // ponytail 系、show-me 与 writing-for-agents 同样是原样导入的第三方技能：正文与许可不按本仓规则改写。
+    // diagram-design、ponytail 系、show-me 与 writing-for-agents 同样是原样导入的第三方技能：正文与许可不按本仓规则改写。
     ignorePatterns: [
+      "src/nano-flow/skills/diagram-design/**",
       "src/nano-flow/skills/hallmark/**",
       "src/nano-flow/skills/ponytail*/**",
       "src/nano-flow/skills/show-me/**",
@@ -47,6 +48,7 @@ export default defineConfig({
   },
   fmt: {
     ignorePatterns: [
+      "src/nano-flow/skills/diagram-design/**",
       "src/nano-flow/skills/hallmark/**",
       "src/nano-flow/skills/ponytail*/**",
       "src/nano-flow/skills/show-me/**",

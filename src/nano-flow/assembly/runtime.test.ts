@@ -33,7 +33,7 @@ const createTools = (workspace: string) => {
 };
 
 describe("assets", () => {
-  it("locates prompts, templates, check script and all 12 bundled skills", async () => {
+  it("locates prompts, templates, check script and all 13 bundled skills", async () => {
     const assetsRoot = locateAssetsRoot();
     expect(readPromptText(assetsRoot)).toContain("# 领域文档");
     expect(readUserPromptText(assetsRoot)).toContain("Keep it simple, stupid");
@@ -53,6 +53,7 @@ describe("assets", () => {
       "code-implement",
       "code-spec",
       "compress-notes",
+      "diagram-design",
       "dream",
       "hallmark",
       "learning",
@@ -67,6 +68,7 @@ describe("assets", () => {
     const invocable = (name: string): boolean | undefined =>
       candidates.find((candidate) => candidate.name === name)?.invocation.modelInvocable;
     expect(invocable("compress-notes")).toBe(true);
+    expect(invocable("diagram-design")).toBe(true);
     expect(invocable("dream")).toBe(false);
     expect(invocable("pretty-doc")).toBe(false);
     expect(invocable("code-implement")).toBe(false);
@@ -76,7 +78,7 @@ describe("assets", () => {
     const dream = await readFile(join(skillsRoot, "dream", "SKILL.md"), "utf8");
     expect(dream).toContain("nano_flow_dream");
     const prettyDoc = await readFile(join(skillsRoot, "pretty-doc", "SKILL.md"), "utf8");
-    expect(prettyDoc).toContain("larkify_svg.py");
+    expect(prettyDoc).toContain("diagram-design");
   });
 });
 
