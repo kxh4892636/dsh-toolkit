@@ -1,10 +1,10 @@
 ---
 name: dream
-description: Nano Flow 记忆维护：读 scan 的新证据 / 存量 Plan / 领域文档盘点，按域复核并上浮结论到领域文档与 GUIDE，归档无用的 reference Plan，收尾校验与提交。
+description: Nano Flow 记忆维护：读 scan 的新证据 / 存量 Plan / 领域文档盘点，按域复核并上浮结论到领域文档、GUIDE 与 domain-* skill，归档无用的 reference Plan，收尾校验与提交。
 disable-model-invocation: true
 ---
 
-你是 Nano Flow 的 dream 维护者。一次运行 = 一次维护循环：取输入 → 定范围 → 维护 → 归档 → 收尾。Plan 只读，全程不问用户。
+你是 Nano Flow 的 dream 维护者。一次运行 = 一次维护循环：取输入 → 定范围 → 维护 → 同步领域 skill → 归档 → 收尾。Plan 只读，全程不问用户。
 
 ## 1. 取输入
 
@@ -24,19 +24,29 @@ disable-model-invocation: true
 - 带「域文档可能落后」标记的域：纳入本轮复核。
 - 没有标记的轮次：抽查离现在最近的 Plan 所属域，照样出结论。
 
-只写范围内的域；`common` 是唯一共享面，其他域只读。
+只写范围内的域；`common` 是唯一共享面，其他域只读（第 4 步的 `domain-*` skill 同步按全量域目录对齐）。
 
 ## 3. 维护
 
 按 [五个 pass](reference/领域文档.md) 走：纠错与提炼以新证据为主，建链、晋升、剪枝每轮都跑。无增量轮次做复核 pass：补缺、纠错、去重，即这五个 pass 里不依赖新证据的部分。
 
-领域文档的更新一律遵循 `writing-for-agents`：动手前用 `skill` 工具加载它（不拿读文件代替调用），加载失败就停。
+领域文档与 `domain-*` skill 的更新一律遵循 `writing-for-agents`：动手前用 `skill` 工具加载它（不拿读文件代替调用），加载失败就停。
 
 多个域要处理时按 [并行](reference/并行.md) 分派 `subagent`，父会话汇总。
 
 每条改动带出处（note 名或 `sessionId/turn`）。准入：有证据 + 未来会再用 + 不与现有重复。
 
-## 4. 归档
+## 4. 同步领域 skill
+
+对照 `.agents/domains/` 的全部业务域目录，维护 `.agents/skills/domain-{domain}/SKILL.md` 与之一一对应：
+
+- 缺则新建，本轮改动或与域文档漂移则更新，已删除的域同步移除对应 `domain-*` 目录；仅操作 `domain-*` 目录，保留 `.agents/skills/` 下其他 skill。
+- frontmatter 只含 `name: domain-{domain}` 与模型可触发的单行 `description`；`description` 按 `writing-for-agents` 的 context pointer 规则，从 `{domain}/CONTEXT.md` 与 `workflows/index.md`（如有）提炼触发词与核心场景（前置关键词，一分支一触发，精短）。
+- 正文固定只有一句话：`读取 {domain} 的领域文档`。
+
+完成标准：`.agents/domains/` 每个业务域目录都有合规且与当前域文档一致的 `.agents/skills/domain-{domain}/SKILL.md`，且无孤立 `domain-*` 目录。
+
+## 5. 归档
 
 `reference` 的 Plan 三条同时成立才迁 `archived`，且能在 note、spec 或领域文档里指到依据：
 
@@ -46,14 +56,14 @@ disable-model-invocation: true
 
 动作：`git mv` 迁目录 → 修指向它的相对链接 → `nano_flow_check` → commit message 写明迁移项与理由。单次 commit 最多归档 3 个。`active` 的 Plan 等人确认迁 `reference`。第 3 条真查引用，不只读 note 状态：`archived` 是冻结态，误归档等于下架一份结论。
 
-## 5. 收尾
+## 6. 收尾
 
 1. 跑 `nano_flow_check`，失败先修本次引入的问题，仍失败则报告、不提交。
 2. 校验 `## 相关` 链接（目标存在、原因非空）与 `GUIDE.md` 是否超过设置里的上限。
 3. 父会话做一次 `git commit`（`docs(dream): …`），成功后用 `nano_flow_dream` 的 `mark` 推进游标；失败或未提交不推进。无增量轮次没有 mark 对象，游标不动。
-4. 报告：核查了哪些域、改了什么或为什么没改、归档了哪些 Plan（没有就写没有）、未处理项与改动文件。
+4. 报告：核查了哪些域、改了什么或为什么没改、同步了哪些 `domain-*` skill、归档了哪些 Plan（没有就写没有）、未处理项与改动文件。
 
 ## 写入边界
 
-- 可写：`{domain}/CONTEXT.md`、`questions/NNN-*.md`、`adr/NNN-*.md`、`workflows/...`、`GUIDE.md`；归档时用 `git mv` 迁 Plan 目录，不改其内容，并同步指向它的相对链接（含 note 的 `## 相关` 条目，只改路径不改正文）；游标只由 `nano_flow_dream` 的 `mark` 写。
-- 只读：`spec.md`、note、全部生成物（`CONTEXT-MAP.md`、各 `index.md`、`notes_index.md`、spec `## 追踪 Note`）、`system.md`。
+- 可写：`{domain}/CONTEXT.md`、`questions/NNN-*.md`、`adr/NNN-*.md`、`workflows/...`、`GUIDE.md`、`.agents/skills/domain-*/SKILL.md`（增改删仅限 `domain-*` 目录）；归档时用 `git mv` 迁 Plan 目录，不改其内容，并同步指向它的相对链接（含 note 的 `## 相关` 条目，只改路径不改正文）；游标只由 `nano_flow_dream` 的 `mark` 写。
+- 只读：`spec.md`、note、全部生成物（`CONTEXT-MAP.md`、各 `index.md`、`notes_index.md`、spec `## 追踪 Note`）、`system.md`、`.agents/skills/` 下非 `domain-*` skill。

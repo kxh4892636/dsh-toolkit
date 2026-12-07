@@ -182,7 +182,7 @@ metadata:
   宿主每天 08:00 的定时任务只投一句「调用 dream 技能」，指令本体在技能里；
   输入由 `nano_flow_dream` 工具的 `scan` 提供（实现是随包 `scripts/dream-scan.mjs`，
   按「Plan + 会话」记游标于 `$DSH_HOME/toolkit/nano-flow-dream.json`），只输出新 turn；
-  dream 处理后跑 check 并 commit，成功后用同工具的 `mark` 推进游标。五 pass 写回领域文档与 `GUIDE.md`。互链写在页面文末
+  dream 处理后跑 check 并 commit，成功后用同工具的 `mark` 推进游标。五 pass 写回领域文档与 `GUIDE.md`，并同步 `.agents/skills/domain-*`。互链写在页面文末
   `## 相关` 段（`- [链接](相对.md) — 原因`），check 校验目标与原因。
 - 预设挂 `@deepseek-ai/dsh-compaction-basic`（`auto: false`，且**不挂** `dsh-command-compact`）：
   没有 `/compact` 命令，也不按步或按模型切换自动压缩。轮转只在压力达阈值时手动调一次

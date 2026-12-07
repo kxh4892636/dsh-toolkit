@@ -77,6 +77,8 @@ describe("assets", () => {
 
     const dream = await readFile(join(skillsRoot, "dream", "SKILL.md"), "utf8");
     expect(dream).toContain("nano_flow_dream");
+    expect(dream).toContain(".agents/skills/domain-{domain}/SKILL.md");
+    expect(dream).toContain("读取 {domain} 的领域文档");
     const prettyDoc = await readFile(join(skillsRoot, "pretty-doc", "SKILL.md"), "utf8");
     expect(prettyDoc).toContain("diagram-design");
   });
