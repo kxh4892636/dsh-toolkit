@@ -1,12 +1,13 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 
 import { parse as parseYaml } from "yaml";
 
 import { PANEL_STATUSES, type NotesSnapshot, type PanelNote } from "../../contract.js";
+import { toPosixRelative } from "../session/workspace.js";
 
 const isPanelStatus = (value: unknown): value is PanelNote["status"] =>
-  typeof value === "string" && (PANEL_STATUSES as readonly string[]).includes(value);
+  typeof value === "string" && PANEL_STATUSES.some((status) => status === value);
 
 /** 取一行可选文本：缺失、非字符串或空白一律视为没有。 */
 const optionalLine = (value: unknown): string | undefined => {
@@ -77,7 +78,7 @@ export const readPanelNotes = (planDirectory: string): PanelNote[] => {
  */
 export const buildNotesSnapshot = (workspace: string, planDirectory: string): NotesSnapshot => {
   const notes = readPanelNotes(planDirectory);
-  const planPath = relative(workspace, planDirectory).replaceAll("\\", "/");
+  const planPath = toPosixRelative(workspace, planDirectory);
   const segments = planPath.split("/");
   const planName = segments[segments.length - 1] ?? planPath;
   return { planName, planPath, notes };

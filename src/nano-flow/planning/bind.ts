@@ -1,5 +1,4 @@
-import { isPlanLifecycle, listPlans, PLAN_LIFECYCLES, planRefOf, type PlanRef } from "./plan.js";
-import type { ToolDefinitionLike } from "../session/services.js";
+import type { ToolDefinitionLike, ToolExecContext } from "../session/services.js";
 import {
   asArguments,
   optionalString,
@@ -7,6 +6,7 @@ import {
   textBlocks,
   type ToolRuntime,
 } from "../session/tool-runtime.js";
+import { isPlanLifecycle, listPlans, PLAN_LIFECYCLES, planRefOf, type PlanRef } from "./plan.js";
 
 /** 按目录名解析 Plan；可通过 domain / lifecycle 消歧。 */
 const resolvePlan = async (
@@ -26,7 +26,8 @@ const resolvePlan = async (
       (domain === undefined || plan.domain === domain) &&
       (lifecycle === undefined || plan.lifecycle === lifecycle),
   );
-  if (matches.length === 0) {
+  const [first] = matches;
+  if (first === undefined) {
     throw new Error(
       `找不到 Plan: ${name}${domain === undefined ? "" : `（domain=${domain}）`}${lifecycle === undefined ? "" : `（lifecycle=${lifecycle}）`}`,
     );
@@ -36,15 +37,14 @@ const resolvePlan = async (
       `找到多个同名 Plan，请补 domain 或 lifecycle：${matches.map(planRefOf).join("、")}`,
     );
   }
-  return matches[0] as PlanRef;
+  return first;
 };
 
 const executeBind = async (
   runtime: ToolRuntime,
   args: Record<string, unknown>,
-  exec: { signal: AbortSignal; agent?: unknown },
+  exec: ToolExecContext,
 ): Promise<string> => {
-  if (runtime.rebind === undefined) throw new Error("当前宿主未提供 Plan 绑定能力");
   const workspace = await runtime.workspace(exec);
   const plan = await resolvePlan(runtime, workspace, args);
   await runtime.rebind(exec, plan.directory, workspace);
@@ -79,7 +79,6 @@ export const createBindTool = (runtime: ToolRuntime): ToolDefinitionLike => ({
     required: ["plan"],
   },
   output: { schema: { type: "string" }, render: (_args, value) => textBlocks(value) },
-  async execute(raw, exec) {
-    return executeBind(runtime, asArguments(raw), exec);
-  },
+  execute: async (raw: unknown, exec: ToolExecContext): Promise<string> =>
+    executeBind(runtime, asArguments(raw), exec),
 });

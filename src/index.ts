@@ -4,48 +4,44 @@ import type { Context } from "@deepseek-ai/cordis";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import z from "@deepseek-ai/schemastery";
 import type Schema from "@deepseek-ai/schemastery";
-import type { NanoFlowSettings, NotesSnapshot } from "./contract.js";
-import { createNanoFlowSettingsStore, nodeNanoFlowSettingsIo } from "./host/nano-flow-settings.js";
+import { NANO_FLOW_PRESET_ID, type NanoFlowSettings, type NotesSnapshot } from "./contract.js";
 import { NANO_FLOW_SERVICE, type ToolkitNanoFlowFacade } from "./host/nano-flow-facade.js";
-import { createNanoFlowTool } from "./host/tools/nano-flow.js";
-import { applyCompactionBridge, applyNanoFlow } from "./nano-flow/assembly/plugin.js";
-import { recordMount, restoreMountReport } from "./nano-flow/session/mount-report.js";
-import { buildNotesSnapshot } from "./nano-flow/planning/notes.js";
-import { NANO_FLOW_PRESET_ID, nanoFlowEntryUrl } from "./nano-flow/assembly/preset.js";
-import {
-  createRotation,
-  type RotationSession,
-  type WaitForTurnEnd,
-} from "./nano-flow/session/rotate.js";
-import { createPlanLogService } from "./nano-flow/planning/plan-log-service.js";
-import {
-  BINDINGS_FILE,
-  planRelativePath,
-  pruneBindings,
-  readBindings,
-  readBindingsSync,
-  resolvePlanDirectory,
-  writeBindings,
-} from "./nano-flow/planning/plan-log.js";
-import { resolveWorkspace } from "./nano-flow/session/workspace.js";
-import { hostServices } from "./nano-flow/session/services.js";
-import { createNestedSkillTool } from "./host/tools/nested-skill.js";
-import { createOfficeSkillsTool } from "./host/tools/office-skills.js";
-import { registerToolkitRoutes, type ToolkitRouteRegistry } from "./host/toolkit-routes.js";
-import { ToolkitRegistry } from "./host/toolkit-registry.js";
-import { nodeToolkitStateIo, ToolkitStateStore } from "./host/toolkit-state.js";
+import { createNanoFlowSettingsStore } from "./host/nano-flow-settings.js";
+import { createWaitForTurnEnd } from "./host/rotation/turn-wait.js";
 import {
   hasMethod,
   serviceOf,
   type HostSessionPersistence,
   type HostSessionStore,
 } from "./host/services.js";
+import { createSerialQueue, nodeTextFileIo } from "./host/storage/text-file-io.js";
+import { ToolkitRegistry } from "./host/toolkit-registry.js";
+import { registerToolkitRoutes, type ToolkitRouteRegistry } from "./host/toolkit-routes.js";
+import { ToolkitStateStore } from "./host/toolkit-state.js";
+import { createNanoFlowTool } from "./host/tools/nano-flow.js";
+import { createNestedSkillTool } from "./host/tools/nested-skill.js";
+import { createOfficeSkillsTool } from "./host/tools/office-skills.js";
+import { applyCompactionBridge, applyNanoFlow } from "./nano-flow/assembly/plugin.js";
+import { nanoFlowEntryUrl } from "./nano-flow/assembly/preset.js";
+import { buildNotesSnapshot } from "./nano-flow/planning/notes.js";
+import { createPlanLogService } from "./nano-flow/planning/plan-log-service.js";
+import {
+  BINDINGS_FILE,
+  pruneBindings,
+  readBindings,
+  readBindingsSync,
+  resolvePlanDirectory,
+  writeBindings,
+} from "./nano-flow/planning/bindings.js";
+import { recordMount } from "./nano-flow/session/mount-report.js";
+import { createRotation, type RotationSession } from "./nano-flow/session/rotate.js";
+import { hostServices } from "./nano-flow/session/services.js";
+import { resolveWorkspace, toPosixRelative } from "./nano-flow/session/workspace.js";
 import { DEFAULT_EXCLUDED_DIRS, type NestedSkillOptions } from "./nested-skill/provider.js";
-
-export { NESTED_SKILL_RANKS, nestedRank, PROVIDER_NAME } from "./nested-skill/provider.js";
-export type { NestedSkillSource } from "./nested-skill/provider.js";
-export { TOOL_IDS } from "./contract.js";
 import { describeError } from "./shared/errors.js";
+import { isRecord } from "./shared/record.js";
+
+export { TOOL_IDS } from "./contract.js";
 
 /** 插件配置：嵌套 skill 工具的选项 + 状态文件位置覆盖。 */
 export type Config = NestedSkillOptions & {
@@ -92,7 +88,7 @@ const replaceBinding = async (
 ): Promise<void> => {
   const table = await readBindings(file);
   table[sessionId] = {
-    planPath: planRelativePath(workspace, planDirectory),
+    planPath: toPosixRelative(workspace, planDirectory),
     cwd: workspace,
     boundAt: new Date().toISOString(),
   };
@@ -154,7 +150,7 @@ export const name = "toolkit";
 export const inject = ["skills"];
 
 /**
- * 挂载工具集：注册路由并按持久状态启停工具。
+ * 挂载工具集：按配置分流到压缩桥、Nano Flow 预设半，或宿主根插件。
  * @param ctx - 插件所在 cordis 上下文。
  * @param config - 插件配置；全部字段可选。
  */
@@ -173,7 +169,6 @@ export const apply = (ctx: Context, config: Config = {}): void => {
     applyNanoFlow(ctx, config);
     return;
   }
-  // Plan 轨迹日志先建：runtime 删除会话时要靠它关掉该会话的读句柄。
   const planLog = createPlanLogService({
     home: resolveDshHome(),
     bindingsFile: bindingsFilePath(config),
@@ -182,7 +177,13 @@ export const apply = (ctx: Context, config: Config = {}): void => {
   ctx.effect(() => () => void planLog.dispose(), "toolkit: plan log");
   const runtime = createRuntime(ctx, config);
   ctx.effect(() => () => void runtime.dispose(), "toolkit: runtime");
-  restoreMountReport();
+  attachToolkitRoutes(ctx, runtime);
+  attachRotation(ctx, runtime);
+  attachPlanLog(ctx, planLog);
+  void runtime.start();
+};
+
+const attachToolkitRoutes = (ctx: Context, runtime: ToolkitRuntime): void => {
   ctx.inject(["connection"], (child: Context) => {
     const connection = serviceOf<ToolkitRouteRegistry>(child, "connection");
     if (!hasRouteRegistry(connection)) return;
@@ -200,61 +201,24 @@ export const apply = (ctx: Context, config: Config = {}): void => {
     });
     child.effect(() => disposeRoutes, "toolkit: routes");
   });
-  // 上下文轮转挂在宿主层：预设行看不到 `ctx.agent`（cordis 的 inject 守卫），只能由这里按
-  // 会话日志里的预设选择判定，再包装 `sessionController.prompt`。触发时先注入一轮把检查点
-  // 写回磁盘，再让预设作用域里的压缩引擎摘要旧历史，然后注入一轮读回并校验，最后放行用户的
-  // 消息；压缩在会话内完成，因此子 agent、后台 job 与 Plan 绑定原样存活。
+};
+
+/**
+ * 上下文轮转挂在宿主层：预设行看不到 `ctx.agent`（cordis 的 inject 守卫），只能由这里按
+ * 会话日志里的预设选择判定，再包装 `sessionController.prompt`。触发时先注入一轮把检查点
+ * 写回磁盘，再让预设作用域里的压缩引擎摘要旧历史，然后注入一轮读回并校验，最后放行用户的
+ * 消息；压缩在会话内完成，因此子 agent、后台 job 与 Plan 绑定原样存活。
+ */
+const attachRotation = (ctx: Context, runtime: ToolkitRuntime): void => {
   ctx.inject(["sessionController"], (child: Context) => {
     child.effect(() => {
-      /**
-       * 等某会话的下一个 `turn/end`。
-       *
-       * 插件注入的那一轮走的是真实 `prompt`：准入即返回（只入 inbox），所以「这一轮跑完了」
-       * 只能由会话事件判定，宿主没有提供「某条消息跑完」的 promise。超时与取消都以 reject
-       * 表达，由轮转方按失败处理（只 warn，不阻断用户消息）。
-       */
-      const waitForTurnEnd: WaitForTurnEnd = ({ sessionId, signal, afterTurn, timeoutMs }) =>
-        new Promise<void>((resolve, reject) => {
-          let settled = false;
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          let unsubscribe: () => void = () => {};
-          const finish = (error?: unknown): void => {
-            if (settled) return;
-            settled = true;
-            if (timer !== undefined) clearTimeout(timer);
-            signal.removeEventListener("abort", onAbort);
-            unsubscribe();
-            if (error === undefined) resolve();
-            else reject(error);
-          };
-          function onAbort(): void {
-            finish(signal.reason ?? new Error("rotation wait aborted"));
-          }
-          timer = setTimeout(
-            () => finish(new Error(`no turn/end within ${timeoutMs} ms`)),
-            timeoutMs,
-          );
-          unsubscribe = child.on(
-            "session/event",
-            (session: unknown, event: unknown) => {
-              if ((session as { id?: unknown } | null)?.id !== sessionId) return;
-              if ((event as { type?: unknown } | null)?.type !== "turn/end") return;
-              // 只认注入之后那一轮：更早的轮次结束时开跑压缩会撞上 busy。
-              const turn = (event as { data?: { turn?: unknown } } | null)?.data?.turn;
-              if (afterTurn !== undefined && typeof turn === "number" && turn <= afterTurn) return;
-              finish();
-            },
-            { global: true },
-          ) as () => void;
-          if (signal.aborted) onAbort();
-          else signal.addEventListener("abort", onAbort, { once: true });
-        });
-
       const rotation = createRotation({
         services: hostServices(child),
         config: { presetId: NANO_FLOW_PRESET_ID },
         settings: () => runtime.nanoFlow.get(),
-        waitForTurnEnd,
+        waitForTurnEnd: createWaitForTurnEnd(
+          (listener) => child.on("session/event", listener, { global: true }) as () => void,
+        ),
         sessionOf: (sessionId: string) => {
           const sessions = serviceOf<HostSessionStore>(child, "sessions");
           const session = sessions?.get(sessionId);
@@ -271,7 +235,10 @@ export const apply = (ctx: Context, config: Config = {}): void => {
       return disposeRotation;
     }, "toolkit: nano-flow rotation");
   });
-  // 订阅会话事件 firehose（seed 不触发），按轮把 compact 摘要追加到 Plan 的 log.jsonl。
+};
+
+/** 订阅会话事件 firehose（seed 不触发），按轮把 compact 摘要追加到 Plan 的 log.jsonl。 */
+const attachPlanLog = (ctx: Context, planLog: ReturnType<typeof createPlanLogService>): void => {
   ctx.inject(["sessionPersistence"], (child: Context) => {
     const persistence = serviceOf<{ open(id: string, mode: "read"): Promise<unknown> }>(
       child,
@@ -288,15 +255,12 @@ export const apply = (ctx: Context, config: Config = {}): void => {
     );
     child.effect(() => dispose as () => void, "toolkit: plan log subscription");
   });
-  void runtime.start();
 };
 
 /** 运行期：状态存储、工具注册表与宿主服务的懒查找。 */
 interface ToolkitRuntime {
   readonly registry: ToolkitRegistry;
   start(): Promise<void>;
-  /** 写入或切换会话↔Plan 绑定（只有 nano_flow_bind 调用）。 */
-  rebindSession(sessionId: string, planDirectory: string, workspace: string): Promise<void>;
   /** Nano Flow 上限设置（面板路由读写）。 */
   readonly nanoFlow: {
     get(): NanoFlowSettings;
@@ -307,14 +271,65 @@ interface ToolkitRuntime {
   dispose(): Promise<void>;
 }
 
+const provideNanoFlowFacade = (
+  ctx: Context,
+  facade: ToolkitNanoFlowFacade,
+  logger: { warn(message: string): void },
+): void => {
+  ctx.effect(() => {
+    try {
+      const disposer = (
+        ctx as unknown as { provide?: (serviceName: string, value: unknown) => unknown }
+      ).provide?.(NANO_FLOW_SERVICE, facade);
+      return typeof disposer === "function"
+        ? () => {
+            void (disposer as () => unknown)();
+          }
+        : () => {};
+    } catch (error) {
+      logger.warn(`toolkit: providing ${NANO_FLOW_SERVICE} failed: ${describeError(error)}`);
+      return () => {};
+    }
+  }, "toolkit: nano-flow service");
+};
+
+const createNotesReader = (
+  ctx: Context,
+  config: Config,
+  logger: { warn(message: string): void },
+): ((sessionId: string) => NotesSnapshot | null) => {
+  return (sessionId: string): NotesSnapshot | null => {
+    const sessions = serviceOf<HostSessionStore>(ctx, "sessions");
+    if (!hasMethod<HostSessionStore>(sessions, "get")) return null;
+    const session = sessions.get(sessionId);
+    const workspace = resolveWorkspace({
+      configured: config.workspace,
+      sessionCwd: session?.header?.cwd,
+    });
+    if (workspace === undefined) return null;
+    // 面板只对已绑定 Plan 的会话显示；绑定由 nano_flow 工具执行时写入。
+    const binding = readBindingsSync(bindingsFilePath(config))[sessionId];
+    if (binding === undefined) return null;
+    // 绑定时的 cwd 可能已失效（换机器、迁移目录）：解析不到就算了，别指向不存在的目录。
+    const planDirectory = resolvePlanDirectory(binding, workspace);
+    if (!existsSync(planDirectory)) return null;
+    try {
+      return buildNotesSnapshot(workspace, planDirectory);
+    } catch (error) {
+      logger.warn(`toolkit: notes snapshot failed: ${describeError(error)}`);
+      return null;
+    }
+  };
+};
+
 const createRuntime = (ctx: Context, config: Config): ToolkitRuntime => {
   const logger = ctx.logger;
   const home = resolveDshHome();
   const store = new ToolkitStateStore(
-    nodeToolkitStateIo(config.stateFile ?? join(home, "toolkit", "state.json")),
+    nodeTextFileIo(config.stateFile ?? join(home, "toolkit", "state.json")),
   );
   const settings = createNanoFlowSettingsStore(
-    nodeNanoFlowSettingsIo(config.nanoFlowFile ?? join(home, "toolkit", "nano-flow.json")),
+    nodeTextFileIo(config.nanoFlowFile ?? join(home, "toolkit", "nano-flow.json")),
     logger,
   );
   const tools = [
@@ -329,36 +344,19 @@ const createRuntime = (ctx: Context, config: Config): ToolkitRuntime => {
    * 顺带回收死条目。绑定表按 `$DSH_HOME` 共享，因此「存活」以各实例自己的
    * 持久化列表为准：同一 DSH_HOME 上跑多个宿主时，列表只覆盖本实例见过的会话。
    */
-  const rebindSession = async (
+  const enqueueBind = createSerialQueue();
+  const rebindSession = (
     sessionId: string,
     planDirectory: string,
     workspace: string,
-  ): Promise<void> => {
-    await pruneDeadBindings(ctx, bindingsFilePath(config), logger).catch((error: unknown) => {
-      logger.warn(`toolkit: pruning bindings failed: ${describeError(error)}`);
+  ): Promise<void> =>
+    enqueueBind(async () => {
+      await pruneDeadBindings(ctx, bindingsFilePath(config), logger).catch((error: unknown) => {
+        logger.warn(`toolkit: pruning bindings failed: ${describeError(error)}`);
+      });
+      await replaceBinding(bindingsFilePath(config), sessionId, planDirectory, workspace);
     });
-    await replaceBinding(bindingsFilePath(config), sessionId, planDirectory, workspace);
-  };
-  const nanoFlow: ToolkitNanoFlowFacade = {
-    settings: () => settings.current(),
-    updateSettings: (patch: unknown) => settings.update(patch),
-    rebindSession,
-  };
-  ctx.effect(() => {
-    try {
-      const disposer = (
-        ctx as unknown as { provide?: (name: string, value: unknown) => unknown }
-      ).provide?.(NANO_FLOW_SERVICE, nanoFlow);
-      return typeof disposer === "function"
-        ? () => {
-            void (disposer as () => unknown)();
-          }
-        : () => {};
-    } catch (error) {
-      logger.warn(`toolkit: providing ${NANO_FLOW_SERVICE} failed: ${describeError(error)}`);
-      return () => {};
-    }
-  }, "toolkit: nano-flow service");
+  provideNanoFlowFacade(ctx, { settings: () => settings.current(), rebindSession }, logger);
 
   return {
     registry,
@@ -366,7 +364,7 @@ const createRuntime = (ctx: Context, config: Config): ToolkitRuntime => {
       get: () => settings.current(),
       update: (patch: unknown) => settings.update(patch),
     },
-    async start() {
+    start: async (): Promise<void> => {
       try {
         await settings.load();
         await registry.initialize();
@@ -374,41 +372,18 @@ const createRuntime = (ctx: Context, config: Config): ToolkitRuntime => {
         logger.warn(`toolkit: start failed: ${describeError(error)}`);
       }
     },
-    rebindSession,
-    async dispose() {
+    dispose: async (): Promise<void> => {
       await registry.dispose();
     },
-    notesOf(sessionId) {
-      const sessions = serviceOf<HostSessionStore>(ctx, "sessions");
-      if (!hasMethod<HostSessionStore>(sessions, "get")) return null;
-      const session = sessions.get(sessionId);
-      const workspace = resolveWorkspace({
-        configured: config.workspace,
-        sessionCwd: session?.header?.cwd,
-      });
-      if (workspace === undefined) return null;
-      // 面板只对已绑定 Plan 的会话显示；绑定由 nano_flow 工具执行时写入。
-      const binding = readBindingsSync(bindingsFilePath(config))[sessionId];
-      if (binding === undefined) return null;
-      // 绑定时的 cwd 可能已失效（换机器、迁移目录）：解析不到就算了，别指向不存在的目录。
-      const planDirectory = resolvePlanDirectory(binding, workspace);
-      if (!existsSync(planDirectory)) return null;
-      try {
-        return buildNotesSnapshot(workspace, planDirectory);
-      } catch (error) {
-        logger.warn(`toolkit: notes snapshot failed: ${describeError(error)}`);
-        return null;
-      }
-    },
+    notesOf: createNotesReader(ctx, config, logger),
   };
 };
 
 /** `ctx.connection.fetch` 是对象而不是函数，因此单独判断其 `register` 成员。 */
 const hasRouteRegistry = (service: unknown): service is ToolkitRouteRegistry => {
-  if (typeof service !== "object" || service === null) return false;
-  const fetch = (service as { fetch?: unknown }).fetch;
-  if (typeof fetch !== "object" || fetch === null) return false;
-  return typeof (fetch as { register?: unknown }).register === "function";
+  if (!isRecord(service)) return false;
+  const fetch = service["fetch"];
+  return isRecord(fetch) && typeof fetch["register"] === "function";
 };
 
 /** 只把嵌套 skill 工具认识的字段传下去，避免工具集选项被当成 provider 选项。 */

@@ -25,11 +25,13 @@ const sourceFiles = (): string[] => {
   return files;
 };
 
+const toPosix = (path: string): string => path.replaceAll("\\", "/");
+
 /** 取出一个文件里所有相对 import 的目标（绝对路径）。 */
 const importsOf = (file: string): string[] => {
   const text = readFileSync(file, "utf8");
   const targets: string[] = [];
-  for (const match of text.matchAll(/from "([^"]+)"/g)) {
+  for (const match of text.matchAll(/from ["']([^"']+)["']/g)) {
     const specifier = match[1] ?? "";
     if (!specifier.startsWith(".")) continue;
     targets.push(join(file, "..", specifier.replace(/\.m?js$/u, ".ts")));
@@ -41,7 +43,7 @@ const violations = (predicate: (from: string, to: string) => string | undefined)
   const found: string[] = [];
   for (const file of sourceFiles()) {
     for (const target of importsOf(file)) {
-      const reason = predicate(relative(SRC, file), relative(SRC, target));
+      const reason = predicate(toPosix(relative(SRC, file)), toPosix(relative(SRC, target)));
       if (reason !== undefined) found.push(reason);
     }
   }
@@ -49,9 +51,18 @@ const violations = (predicate: (from: string, to: string) => string | undefined)
 };
 
 describe("分层依赖", () => {
-  it("shared 不依赖 host / client / nano-flow", () => {
+  it("shared 不依赖 host / client / nano-flow / nested-skill", () => {
     const bad = violations((from, to) => {
       if (!from.startsWith("shared/")) return undefined;
+      if (/^(host|client|nano-flow|nested-skill)\//u.test(to)) return `${from} -> ${to}`;
+      return undefined;
+    });
+    expect(bad).toEqual([]);
+  });
+
+  it("nested-skill 不依赖 host / client / nano-flow", () => {
+    const bad = violations((from, to) => {
+      if (!from.startsWith("nested-skill/")) return undefined;
       if (/^(host|client|nano-flow)\//u.test(to)) return `${from} -> ${to}`;
       return undefined;
     });

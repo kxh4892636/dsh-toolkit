@@ -1,11 +1,16 @@
 import { readFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 import type { Context } from "@deepseek-ai/cordis";
 
 import { DEFAULT_NANO_FLOW_SETTINGS, type NanoFlowSettings } from "../../contract.js";
 import { NANO_FLOW_SERVICE, type ToolkitNanoFlowFacade } from "../../host/nano-flow-facade.js";
 import { serviceOf } from "../../host/services.js";
+import { describeError } from "../../shared/errors.js";
+import { createCheckTool } from "../documents/check.js";
+import { createDreamTool } from "../dream/tool.js";
+import { createBindTool } from "../planning/bind.js";
+import { createCreateTool } from "../planning/create.js";
 import {
   assetsSkillsRoot,
   assetsTemplatesRoot,
@@ -16,17 +21,10 @@ import {
 import { DEFAULT_DOMAIN_ROOT, type Config as NanoFlowConfig } from "../session/config.js";
 import { recordMount } from "../session/mount-report.js";
 import { hostServices, type HostServices, type PromptContext } from "../session/services.js";
-import { resolveWorkspace } from "../session/workspace.js";
-import { createAssetSkillProvider } from "../skills.js";
-import { createBindTool } from "../planning/bind.js";
-import { createCheckTool } from "../documents/check.js";
-import { createCreateTool } from "../planning/create.js";
-import { createDreamTool } from "../dream/tool.js";
 import { createToolRuntime } from "../session/tool-runtime.js";
+import { resolveDomainsDirectory, resolveWorkspace } from "../session/workspace.js";
+import { createAssetSkillProvider } from "../skills.js";
 import { setCompactionBridge } from "./compaction-bridge.js";
-
-export { createAssetSkillProvider, ASSET_SKILL_RANK } from "../skills.js";
-import { describeError } from "../../shared/errors.js";
 
 /** 固定提示词段的排序位：紧跟 harness identity 与 persona，早于任务内容。 */
 const PROMPT_ORDER = 1;
@@ -41,12 +39,14 @@ export const USER_CONTEXT_NAME = "nano-flow:input";
 export const USER_CONTEXT_ORDER = 1;
 
 interface AgentLike {
-  readonly id?: string;
   readonly session?: {
-    readonly id?: string;
     readonly header?: { readonly cwd?: string };
   };
-  readonly parent?: unknown;
+}
+
+/** 压缩引擎的最小形状：轮转只用到 `compactNow`。 */
+interface CompactionEngineLike {
+  compactNow(agent: unknown, signal: AbortSignal): Promise<unknown>;
 }
 
 /**
@@ -56,7 +56,7 @@ interface AgentLike {
  * @returns 每次调用都重新读取的设置访问器。
  */
 export const createSettingsReader = (services: HostServices): (() => NanoFlowSettings) => {
-  return () => {
+  return (): NanoFlowSettings => {
     const facade = services.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade | undefined;
     if (facade === undefined || typeof facade.settings !== "function") {
       return DEFAULT_NANO_FLOW_SETTINGS;
@@ -80,9 +80,81 @@ const workspaceOf = (agent: unknown, config: NanoFlowConfig): string => {
   );
 };
 
-const guideFileOf = (workspace: string, domainRoot: string): string => {
-  const root = isAbsolute(domainRoot) ? domainRoot : join(workspace, domainRoot);
-  return join(resolve(root), "GUIDE.md");
+const guideFileOf = (workspace: string, domainRoot: string): string =>
+  join(resolve(resolveDomainsDirectory(workspace, domainRoot)), "GUIDE.md");
+
+/** 通过宿主提供的 `ToolkitNanoFlowFacade` 写入或切换当前会话的 Plan 绑定。 */
+const createRebindCallback = (
+  services: HostServices,
+): ((sessionId: string, planDirectory: string, workspace: string) => Promise<void>) => {
+  return async (sessionId: string, planDirectory: string, workspace: string): Promise<void> => {
+    const facade = services.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade | undefined;
+    if (facade === undefined || typeof facade.rebindSession !== "function") {
+      throw new Error("宿主未提供 Plan 绑定能力");
+    }
+    await facade.rebindSession(sessionId, planDirectory, workspace);
+  };
+};
+
+/** 构造系统提示词、每轮运行时上下文与 `agent/pre-step` 轮号跟踪回调（按 agent 缓存 GUIDE.md）。 */
+const createPromptBuilders = (options: {
+  readonly config: NanoFlowConfig;
+  readonly domainRoot: string;
+  readonly fixedPrompt: string;
+  readonly userPrompt: string;
+}): {
+  readonly promptText: (context: PromptContext) => string;
+  readonly userText: (context: PromptContext) => string;
+  readonly onPreStep: (...args: unknown[]) => Promise<unknown>;
+} => {
+  const { config, domainRoot, fixedPrompt, userPrompt } = options;
+  const guideCache = new WeakMap<object, string>();
+  const turnByAgent = new WeakMap<object, number>();
+
+  const guideOf = (agent: unknown): string => {
+    const key = typeof agent === "object" && agent !== null ? agent : undefined;
+    if (key !== undefined) {
+      const cached = guideCache.get(key);
+      if (cached !== undefined) return cached;
+    }
+    let text = "";
+    try {
+      text = readFileSync(guideFileOf(workspaceOf(agent, config), domainRoot), "utf8").trim();
+    } catch {
+      text = "";
+    }
+    if (key !== undefined) guideCache.set(key, text);
+    return text;
+  };
+
+  return {
+    promptText: (context: PromptContext): string => {
+      const guide = guideOf(context.agent).trim();
+      return [fixedPrompt, guide].filter((part) => part.trim() !== "").join("\n\n");
+    },
+    userText: (context: PromptContext): string => {
+      const agent = context.agent;
+      const turn = typeof agent === "object" && agent !== null ? turnByAgent.get(agent) : undefined;
+      if (turn === undefined) return userPrompt;
+      return `${userPrompt}\n\n<!-- nano-flow turn ${turn} -->`;
+    },
+    onPreStep: async (...args: unknown[]): Promise<unknown> => {
+      const payload = args[0] as { agent?: unknown; turn?: unknown; step?: unknown } | undefined;
+      const next = args[1];
+      const result =
+        typeof next === "function" ? await (next as () => Promise<unknown>)() : undefined;
+      if (
+        payload !== undefined &&
+        payload.step === 1 &&
+        typeof payload.turn === "number" &&
+        typeof payload.agent === "object" &&
+        payload.agent !== null
+      ) {
+        turnByAgent.set(payload.agent, payload.turn);
+      }
+      return result;
+    },
+  };
 };
 
 /**
@@ -96,18 +168,13 @@ const guideFileOf = (workspace: string, domainRoot: string): string => {
  */
 export const applyNanoFlow = (ctx: Context, config: NanoFlowConfig): void => {
   recordMount("apply", {
-    nanoFlowOnly: (config as { nanoFlowOnly?: boolean }).nanoFlowOnly === true,
+    nanoFlowOnly: config.nanoFlowOnly === true,
     services: serviceSnapshot(ctx),
   });
   ctx.inject(["tools", "systemPrompt"], (child: Context) => {
     mountNanoFlow(child, ctx, config);
   });
 };
-
-/** 压缩引擎的最小形状：轮转只用到 `compactNow`。 */
-interface CompactionEngineLike {
-  compactNow(agent: unknown, signal: AbortSignal): Promise<unknown>;
-}
 
 /**
  * 预设内「只挂压缩桥」的那一行（`config.compactBridgeOnly === true`）。
@@ -147,53 +214,21 @@ const mountNanoFlow = (target: Context, host: Context, config: NanoFlowConfig): 
     const assetsRoot = locateAssetsRoot();
     const fixedPrompt = readPromptText(assetsRoot);
     const userPrompt = readUserPromptText(assetsRoot);
-    const settings = createSettingsReader(services);
     const domainRoot = config.domainRoot ?? DEFAULT_DOMAIN_ROOT;
     const runtime = createToolRuntime({
       services,
       config,
-      settings,
+      settings: createSettingsReader(services),
       assetsRoot,
       domainRoot,
-      rebind: async (sessionId, planDirectory, workspace) => {
-        const facade = services.get(NANO_FLOW_SERVICE) as
-          | { rebindSession?: (id: string, plan: string, root: string) => Promise<void> }
-          | undefined;
-        if (facade === undefined || typeof facade.rebindSession !== "function") {
-          throw new Error("宿主未提供 Plan 绑定能力");
-        }
-        await facade.rebindSession(sessionId, planDirectory, workspace);
-      },
+      rebind: createRebindCallback(services),
     });
-
-    const guideCache = new WeakMap<object, string>();
-    const guideOf = (agent: unknown): string => {
-      const key = typeof agent === "object" && agent !== null ? agent : undefined;
-      if (key !== undefined) {
-        const cached = guideCache.get(key);
-        if (cached !== undefined) return cached;
-      }
-      let text = "";
-      try {
-        text = readFileSync(guideFileOf(workspaceOf(agent, config), domainRoot), "utf8").trim();
-      } catch {
-        text = "";
-      }
-      if (key !== undefined) guideCache.set(key, text);
-      return text;
-    };
-
-    const turnByAgent = new WeakMap<object, number>();
-    const promptText = (context: PromptContext): string => {
-      const guide = guideOf(context.agent).trim();
-      return [fixedPrompt, guide].filter((part) => part.trim() !== "").join("\n\n");
-    };
-    const userText = (context: PromptContext): string => {
-      const agent = context.agent;
-      const turn = typeof agent === "object" && agent !== null ? turnByAgent.get(agent) : undefined;
-      if (turn === undefined) return userPrompt;
-      return `${userPrompt}\n\n<!-- nano-flow turn ${turn} -->`;
-    };
+    const { promptText, userText, onPreStep } = createPromptBuilders({
+      config,
+      domainRoot,
+      fixedPrompt,
+      userPrompt,
+    });
 
     const disposers: Array<() => void> = [
       services.systemPrompt.section({
@@ -218,24 +253,7 @@ const mountNanoFlow = (target: Context, host: Context, config: NanoFlowConfig): 
         }),
       );
     }
-    disposers.push(
-      services.on("agent/pre-step", async (...args: unknown[]) => {
-        const payload = args[0] as { agent?: unknown; turn?: unknown; step?: unknown } | undefined;
-        const next = args[1];
-        const result =
-          typeof next === "function" ? await (next as () => Promise<unknown>)() : undefined;
-        if (
-          payload !== undefined &&
-          payload.step === 1 &&
-          typeof payload.turn === "number" &&
-          typeof payload.agent === "object" &&
-          payload.agent !== null
-        ) {
-          turnByAgent.set(payload.agent, payload.turn);
-        }
-        return result;
-      }),
-    );
+    disposers.push(services.on("agent/pre-step", onPreStep));
     host.effect(() => {
       return () => {
         for (const dispose of disposers) dispose();
@@ -259,17 +277,8 @@ const mountNanoFlow = (target: Context, host: Context, config: NanoFlowConfig): 
   }
 };
 
-/** 诊断用：本半依赖的服务当前是否可见（`ctx.get` 不受 inject 守卫约束）。 */
+/** 诊断用：预设半依赖的服务当前是否可见（`ctx.get` 不受 inject 守卫约束）。 */
 const serviceSnapshot = (ctx: Context): Record<string, boolean> => {
-  const names = [
-    "agent",
-    "tools",
-    "systemPrompt",
-    "skills",
-    "tokenMeter",
-    "sessionController",
-    "workspaceRegistry",
-    "agentPresets",
-  ];
+  const names = ["tools", "systemPrompt", "skills", "workingDirectory", NANO_FLOW_SERVICE];
   return Object.fromEntries(names.map((name) => [name, serviceOf(ctx, name) !== undefined]));
 };

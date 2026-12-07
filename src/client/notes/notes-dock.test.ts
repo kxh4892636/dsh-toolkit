@@ -2,13 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-
-import type { NotesSnapshot } from "../contract.js";
+import type { NotesSnapshot } from "../../contract.js";
 import { NotesDock } from "./notes-dock.js";
 
 const { fetchNotes } = vi.hoisted(() => ({ fetchNotes: vi.fn() }));
 
-vi.mock("./host-api.js", () => ({ fetchNanoFlowNotes: fetchNotes }));
+vi.mock("../host-api.js", () => ({ fetchNanoFlowNotes: fetchNotes }));
 
 const snapshot: NotesSnapshot = {
   planName: "2026-11-08-演示",
@@ -25,8 +24,8 @@ const useProjectionOf =
   (key: string): unknown =>
     values[key];
 
-const props = (preset: string): Record<string, unknown> => ({
-  sessionId: "session-1",
+const dockProps = (preset: string, sessionId = "session-1"): Record<string, unknown> => ({
+  sessionId,
   useProjection: useProjectionOf({ agentPreset: preset }),
 });
 
@@ -44,7 +43,7 @@ describe("NotesDock", () => {
   });
 
   it("does not fetch outside the nano-flow preset", async () => {
-    const { container } = render(createElement(NotesDock, props("default")));
+    const { container } = render(createElement(NotesDock, dockProps("default")));
     expect(container.firstChild).toBeNull();
     await Promise.resolve();
     expect(fetchNotes).not.toHaveBeenCalled();
@@ -52,14 +51,14 @@ describe("NotesDock", () => {
 
   it("renders nothing when the host returns no snapshot", async () => {
     fetchNotes.mockResolvedValue(null);
-    render(createElement(NotesDock, props("nano-flow")));
+    render(createElement(NotesDock, dockProps("nano-flow")));
     await waitFor(() => expect(fetchNotes).toHaveBeenCalled());
     expect(screen.queryByTestId("nano-flow-notes-panel")).toBeNull();
   });
 
   it("lists every unfinished note with the per-status counts", async () => {
     fetchNotes.mockResolvedValue(snapshot);
-    render(createElement(NotesDock, props("nano-flow")));
+    render(createElement(NotesDock, dockProps("nano-flow")));
     expect(await screen.findByTestId("nano-flow-notes-panel")).toBeDefined();
     for (const note of snapshot.notes) expect(screen.getByText(note.name)).toBeDefined();
     expect(screen.getByText("1 进行中 · 1 阻塞 · 1 待处理")).toBeDefined();
@@ -67,7 +66,7 @@ describe("NotesDock", () => {
 
   it("labels each row with the Chinese status name", async () => {
     fetchNotes.mockResolvedValue(snapshot);
-    render(createElement(NotesDock, props("nano-flow")));
+    render(createElement(NotesDock, dockProps("nano-flow")));
     await screen.findByTestId("nano-flow-notes-panel");
     expect(screen.getByText("阻塞")).toBeDefined();
     expect(screen.getByText("待处理")).toBeDefined();
@@ -92,7 +91,7 @@ describe("NotesDock", () => {
         },
       ],
     });
-    render(createElement(NotesDock, props("nano-flow")));
+    render(createElement(NotesDock, dockProps("nano-flow")));
     await screen.findByTestId("nano-flow-notes-panel");
     // 气泡标签：描述 + 有值时的原因/下一步；锚点是包含状态名与标题的整行。
     const anchorOf = (name: string): Element => {
@@ -110,7 +109,7 @@ describe("NotesDock", () => {
 
   it("stays visible with an empty state when every note is completed", async () => {
     fetchNotes.mockResolvedValue({ ...snapshot, notes: [] });
-    render(createElement(NotesDock, props("nano-flow")));
+    render(createElement(NotesDock, dockProps("nano-flow")));
     const panel = await screen.findByTestId("nano-flow-notes-panel");
     // 默认展开时「全部完成」同时出现在头部计数与空态行，分别断言。
     expect(panel.querySelector(".dshtk-notes-progress")?.textContent).toBe("全部完成");
@@ -119,11 +118,14 @@ describe("NotesDock", () => {
 
   it("starts expanded and collapses on header click", async () => {
     fetchNotes.mockResolvedValue(snapshot);
-    render(createElement(NotesDock, props("nano-flow")));
+    render(createElement(NotesDock, dockProps("nano-flow")));
     await screen.findByTestId("nano-flow-notes-panel");
+    const header = screen.getByRole("button", { name: /Note/u });
+    expect(header.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("001-进行中")).toBeDefined();
     expect(screen.getByText("收起")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: /Note/u }));
+    fireEvent.click(header);
+    expect(header.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByText("001-进行中")).toBeNull();
     expect(screen.getByText("展开")).toBeDefined();
   });
@@ -131,7 +133,7 @@ describe("NotesDock", () => {
   it("polls the host again after the refresh interval", async () => {
     vi.useFakeTimers();
     fetchNotes.mockResolvedValue(snapshot);
-    render(createElement(NotesDock, props("nano-flow")));
+    render(createElement(NotesDock, dockProps("nano-flow")));
     await act(async () => {
       await Promise.resolve();
     });
@@ -140,6 +142,86 @@ describe("NotesDock", () => {
       await vi.advanceTimersByTimeAsync(5_000);
     });
     expect(fetchNotes).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries after 1s when the initial snapshot is null", async () => {
+    vi.useFakeTimers();
+    fetchNotes.mockResolvedValueOnce(null).mockResolvedValueOnce(snapshot);
+    render(createElement(NotesDock, dockProps("nano-flow")));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("nano-flow-notes-panel")).toBeNull();
+    expect(fetchNotes).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(fetchNotes).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("nano-flow-notes-panel")).toBeDefined();
+  });
+
+  it("keeps the previous snapshot when a subsequent poll fails", async () => {
+    vi.useFakeTimers();
+    fetchNotes
+      .mockResolvedValueOnce(snapshot)
+      .mockRejectedValueOnce(new Error("temporary failure"));
+    render(createElement(NotesDock, dockProps("nano-flow")));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("001-进行中")).toBeDefined();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(fetchNotes).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("001-进行中")).toBeDefined();
+  });
+
+  it("resets the snapshot immediately when switching sessionId under the same preset", async () => {
+    const secondSnapshot: NotesSnapshot = {
+      planName: "2026-11-09-第二个",
+      planPath: ".agents/domains/dsh/plans/active/2026-11-09-第二个",
+      notes: [{ name: "001-新会话", status: "pending", description: "新概述" }],
+    };
+    let resolveSecond: ((value: NotesSnapshot | null) => void) | undefined;
+    fetchNotes.mockResolvedValueOnce(snapshot).mockImplementationOnce(
+      () =>
+        new Promise<NotesSnapshot | null>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+
+    const { rerender } = render(createElement(NotesDock, dockProps("nano-flow", "session-1")));
+    expect(await screen.findByText("001-进行中")).toBeDefined();
+
+    rerender(createElement(NotesDock, dockProps("nano-flow", "session-2")));
+    expect(screen.queryByTestId("nano-flow-notes-panel")).toBeNull();
+    expect(screen.queryByText("001-进行中")).toBeNull();
+
+    await act(async () => {
+      resolveSecond?.(secondSnapshot);
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("001-新会话")).toBeDefined();
+  });
+
+  it("degrades to null through NotesBoundary when rendering throws", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { container } = render(
+        createElement(NotesDock, {
+          sessionId: "session-1",
+          useProjection: (): unknown => {
+            throw new Error("projection crashed");
+          },
+        }),
+      );
+      expect(container.firstChild).toBeNull();
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("falls back to useSession when sessionId is not passed", async () => {

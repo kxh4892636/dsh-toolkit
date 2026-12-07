@@ -1,5 +1,4 @@
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import chokidar, { type ChokidarOptions, type FSWatcher } from "chokidar";
+import { dirname, join, resolve } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { resolveAgentsHome } from "@deepseek-ai/dsh-home-paths";
 import type {
@@ -12,6 +11,12 @@ import type {
 } from "@deepseek-ai/dsh-skill";
 import { defaultHostFs, type HostFs } from "./boundary.js";
 import { parseSkillText } from "./parse.js";
+import {
+  defaultWatchFactory,
+  NestedWatchManager,
+  type WatchFactory,
+  type WatchOptions,
+} from "./watch-manager.js";
 
 /** 嵌套 skill 的来源标签；与内建 filesystem provider 的来源名一致。 */
 export type NestedSkillSource = "project-agents" | "custom" | "user-agents";
@@ -54,11 +59,7 @@ export interface NestedSkillOptions {
   extraRoots?: string[];
 }
 
-interface ResolvedOptions {
-  watch: boolean;
-  watchUsePolling: boolean;
-  watchPollIntervalMs: number;
-  watchStabilityThresholdMs: number;
+interface ResolvedOptions extends WatchOptions {
   includeUserRoots: boolean;
   agentsHome: string | undefined;
   excluded: ReadonlySet<string>;
@@ -87,11 +88,6 @@ const resolveOptions = (options: NestedSkillOptions): ResolvedOptions => {
     extraRoots: options.extraRoots ?? [],
   };
 };
-
-/** 创建递归 watcher 的工厂；测试可注入以模拟启动失败。 */
-type WatchFactory = (path: string, options: ChokidarOptions) => FSWatcher;
-
-const defaultWatchFactory: WatchFactory = (path, options) => chokidar.watch(path, options);
 
 /**
  * 在 `.agents` 树内任意深度发现嵌套 SKILL.md 的 skill provider。内建
@@ -128,7 +124,7 @@ export class NestedSkillProvider implements SkillProvider {
   /**
    * 为工作区发现嵌套 skill。
    * @param options - 查找选项；`cwd` 选择项目的 `.agents` 根。
-   * @returns 按路径排序的候选，使同 provider 同名师冲突确定性解决；监听启动失败时
+   * @returns 按路径排序的候选，使同 provider 同名冲突确定性解决；监听启动失败时
    *   以 `complete: false` 标注本次目录不权威，交给注册表保留上一份结果。
    */
   async list(options: SkillLookupOptions): Promise<SkillCandidate[] | SkillProviderObservation> {
@@ -273,140 +269,4 @@ export const findProjectRoot = async (cwd: string, fs: HostFs): Promise<string> 
     if (parent === current) return cwd;
     current = parent;
   }
-};
-
-/** 持有当前根集的有界递归 watcher 与失效逻辑。 */
-class NestedWatchManager {
-  private readonly watches = new Map<string, FSWatcher>();
-  private readonly readiness = new Map<string, () => void>();
-  private readonly roots = new Set<string>();
-  private readonly logger: { warn(message: string): void };
-  private readonly invalidate: () => void;
-  private readonly options: ResolvedOptions;
-  private readonly createWatcher: WatchFactory;
-  private invalidationQueued = false;
-  private closing = false;
-
-  constructor(
-    logger: { warn(message: string): void },
-    invalidate: () => void,
-    options: ResolvedOptions,
-    createWatcher: WatchFactory,
-  ) {
-    this.logger = logger;
-    this.invalidate = invalidate;
-    this.options = options;
-    this.createWatcher = createWatcher;
-  }
-
-  async observeRoots(roots: readonly SkillRoot[]): Promise<void> {
-    if (this.closing) return;
-    const wanted = new Set(roots.map((root) => resolve(root.path)));
-    const removed = [...this.roots].filter((path) => !wanted.has(path));
-    const added = [...wanted].filter((path) => !this.roots.has(path));
-    this.roots.clear();
-    for (const path of wanted) this.roots.add(path);
-    for (const path of removed) await this.closeWatch(path);
-    for (const path of added) await this.openWatch(path);
-  }
-
-  observeHostMutation(path: string): void {
-    if (this.closing) return;
-    const normalized = resolve(path);
-    for (const root of this.roots) {
-      if (isWithin(root, normalized)) {
-        this.queueInvalidation();
-        return;
-      }
-    }
-  }
-
-  async dispose(): Promise<void> {
-    this.closing = true;
-    const closing: Promise<void>[] = [];
-    for (const path of this.watches.keys()) closing.push(this.closeWatch(path));
-    await Promise.allSettled(closing);
-    this.roots.clear();
-  }
-
-  private async openWatch(path: string): Promise<void> {
-    if (!this.options.watch || this.watches.has(path)) return;
-    const watcher = this.createWatcher(path, {
-      ignoreInitial: true,
-      persistent: true,
-      followSymlinks: true,
-      usePolling: this.options.watchUsePolling,
-      interval: this.options.watchPollIntervalMs,
-      awaitWriteFinish: {
-        stabilityThreshold: this.options.watchStabilityThresholdMs,
-        pollInterval: this.options.watchPollIntervalMs,
-      },
-    });
-    this.watches.set(path, watcher);
-    for (const event of ["add", "addDir", "change", "unlink", "unlinkDir"] as const) {
-      watcher.on(event, () => {
-        this.queueInvalidation();
-      });
-    }
-    watcher.on("error", (error) => {
-      this.logger.warn(`nested-skill: watcher for ${path} failed: ${String(error)}`);
-      this.queueInvalidation();
-    });
-    await this.awaitReady(path, watcher);
-  }
-
-  /**
-   * 等待首次扫描完成；启动期错误让等待失败，关闭中的等待直接结束。
-   * @param path - watcher 对应的扫描根。
-   * @param watcher - 已登记的 watcher。
-   * @returns 首次扫描完成后兑现的 promise。
-   */
-  private awaitReady(path: string, watcher: FSWatcher): Promise<void> {
-    return new Promise((settled, failed) => {
-      const finish = (error?: Error): void => {
-        this.readiness.delete(path);
-        watcher.off("ready", ready);
-        watcher.off("error", broken);
-        if (error === undefined) settled();
-        else failed(error);
-      };
-      const ready = (): void => {
-        finish();
-      };
-      const broken = (error: unknown): void => {
-        finish(error instanceof Error ? error : new Error(String(error)));
-      };
-      this.readiness.set(path, () => {
-        finish();
-      });
-      watcher.once("ready", ready);
-      watcher.on("error", broken);
-    });
-  }
-
-  private async closeWatch(path: string): Promise<void> {
-    this.readiness.get(path)?.();
-    this.readiness.delete(path);
-    const watcher = this.watches.get(path);
-    if (watcher === undefined) return;
-    this.watches.delete(path);
-    await watcher.close();
-  }
-
-  private queueInvalidation(): void {
-    if (this.closing || this.invalidationQueued) return;
-    this.invalidationQueued = true;
-    queueMicrotask(() => {
-      this.invalidationQueued = false;
-      if (this.closing) return;
-      this.invalidate();
-    });
-  }
-}
-
-const isWithin = (root: string, path: string): boolean => {
-  const child = relative(root, path);
-  if (child === "") return true;
-  if (child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child)) return false;
-  return true;
 };

@@ -22,7 +22,7 @@ export interface ToolkitStateRequest {
   readonly enabled: boolean;
 }
 
-/** 宿主路由的错误体；客户端据 `error` 选择本地化文案。 */
+/** 宿主路由的错误体；`error` 是机器错误码，`message` 供客户端透传展示。 */
 export interface ToolkitErrorBody {
   readonly error: string;
   readonly message: string;
@@ -71,6 +71,14 @@ export const DEFAULT_NANO_FLOW_SETTINGS: NanoFlowSettings = {
   guideMaxBytes: 34 * 1024,
   rotateAt: 0.55,
 };
+
+/** Nano Flow 设置的全部键名，由默认值派生以保持两端单一真源。 */
+export const NANO_FLOW_SETTING_KEYS: readonly (keyof NanoFlowSettings)[] = Object.keys(
+  DEFAULT_NANO_FLOW_SETTINGS,
+) as (keyof NanoFlowSettings)[];
+
+/** Nano Flow Agent 预设的稳定 id；宿主预设注册与轮转判定共用。 */
+export const NANO_FLOW_PRESET_ID = "nano-flow";
 
 /** `GET /api/toolkit/nano-flow` 的响应体。 */
 export interface NanoFlowSettingsResponse {

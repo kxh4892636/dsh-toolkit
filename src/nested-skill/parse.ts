@@ -1,5 +1,6 @@
 import type { SkillInvocationPolicy } from "@deepseek-ai/dsh-skill";
 import { parse as parseYaml } from "yaml";
+import { isRecord } from "../shared/record.js";
 
 /** 宿主 `isSkillName` 的同一模式：kebab-case。 */
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -34,10 +35,11 @@ export const parseSkillText = (raw: string): ParsedSkill | undefined => {
   } catch {
     return undefined;
   }
+  const whenToUse = dataString(parsed.data, "whenToUse");
   return {
     name,
     description,
-    ...optionalString(parsed.data, "whenToUse"),
+    ...(whenToUse === undefined ? {} : { whenToUse }),
     invocation,
     ...optionalMetadata(parsed.data),
     content: parsed.body.trim(),
@@ -60,8 +62,8 @@ const parseFrontmatter = (
   } catch {
     return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-  return { data: parsed as Record<string, unknown>, body: raw.slice(closing.bodyStart) };
+  if (!isRecord(parsed)) return undefined;
+  return { data: parsed, body: raw.slice(closing.bodyStart) };
 };
 
 const findClosingFrontmatter = (
@@ -106,7 +108,7 @@ const rejectLegacyInvocationKey = (
 
 const frontmatterBoolean = (data: Record<string, unknown>, key: string): boolean | undefined => {
   if (!Object.hasOwn(data, key)) return undefined;
-  const value = data[key] as unknown;
+  const value = data[key];
   if (typeof value === "boolean") return value;
   if (value === 1 || value === "1") return true;
   if (value === 0 || value === "0") return false;
@@ -130,17 +132,9 @@ const dataString = (data: Record<string, unknown>, key: string): string | undefi
   return typeof value === "string" && value.length > 0 ? value : undefined;
 };
 
-const optionalString = (data: Record<string, unknown>, key: string): Record<string, string> => {
-  const value = data[key];
-  return typeof value === "string" && value.length > 0 ? { [key]: value } : {};
-};
-
 const optionalMetadata = (
   data: Record<string, unknown>,
 ): { metadata?: Record<string, unknown> } => {
   const value = data["metadata"];
-  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    return { metadata: value as Record<string, unknown> };
-  }
-  return {};
+  return isRecord(value) ? { metadata: value } : {};
 };

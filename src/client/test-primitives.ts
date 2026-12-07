@@ -1,121 +1,113 @@
-import { createElement } from "react";
+import { createElement, type FC, type ReactElement, type ReactNode } from "react";
 
 /**
  * 测试替身：`@deepseek-ai/dsh-client-ui-primitives` 只存在于宿主的浏览器模块表里，
  * 单测通过 vite 的 test.alias 指向本文件，让组件树可以在 happy-dom 下渲染。
  */
 interface ButtonProps {
-  readonly variant?: string;
-  readonly size?: string;
-  readonly className?: string;
+  readonly variant?: "ghost" | "outline" | "primary";
+  readonly size?: "sm";
+  readonly type?: "button";
   readonly disabled?: boolean;
   readonly onClick?: () => void;
-  readonly children?: unknown;
+  readonly children?: ReactNode;
   readonly "aria-label"?: string;
   readonly "aria-expanded"?: boolean;
 }
 
-export const Button = (props: ButtonProps): unknown => {
+export const Button: FC<ButtonProps> = (props: ButtonProps): ReactElement => {
+  const {
+    disabled,
+    onClick,
+    children,
+    "aria-label": ariaLabel,
+    "aria-expanded": ariaExpanded,
+  } = props;
   return createElement(
     "button",
     {
-      type: "button",
-      className: props.className,
-      disabled: props.disabled,
-      onClick: props.onClick,
-      "aria-label": props["aria-label"],
-      "aria-expanded": props["aria-expanded"],
+      type: props.type ?? "button",
+      disabled,
+      onClick,
+      "aria-label": ariaLabel,
+      "aria-expanded": ariaExpanded,
     },
-    props.children as never,
+    children,
   );
 };
 
 interface InputProps {
   readonly type?: string;
   readonly value?: string;
-  readonly placeholder?: string;
   readonly className?: string;
-  readonly disabled?: boolean;
-  readonly inputMode?: string;
+  readonly inputMode?: "decimal";
   readonly "aria-label"?: string;
   readonly onChange?: (event: { target: { value: string } }) => void;
 }
 
-export const Input = (props: InputProps): unknown => {
+export const Input: FC<InputProps> = (props: InputProps): ReactElement => {
+  const { type = "text", value, className, inputMode, "aria-label": ariaLabel, onChange } = props;
   return createElement("input", {
-    type: props.type ?? "text",
-    value: props.value,
-    placeholder: props.placeholder,
-    className: props.className,
-    disabled: props.disabled,
-    inputMode: props.inputMode,
-    "aria-label": props["aria-label"],
-    onChange: (event: { target: { value: string } }) => props.onChange?.(event),
+    type,
+    value,
+    className,
+    inputMode,
+    "aria-label": ariaLabel,
+    onChange: (event: { target: { value: string } }): void => {
+      onChange?.(event);
+    },
   });
 };
 
 interface TooltipProps {
   readonly label: string;
-  readonly side?: string;
+  readonly side?: "top";
   readonly delayMs?: number;
-  readonly focusDelayMs?: number;
   readonly portal?: boolean;
-  readonly openOnClick?: boolean;
-  readonly children?: unknown;
+  readonly children?: ReactNode;
 }
 
-export const Tooltip = (props: TooltipProps): unknown => {
-  return createElement("span", { title: props.label }, props.children as never);
+export const Tooltip: FC<TooltipProps> = (props: TooltipProps): ReactElement => {
+  const { label, children } = props;
+  return createElement("span", { title: label }, children);
 };
 
 interface IconProps {
   readonly size?: number;
-  readonly className?: string;
 }
 
-export const IconChevronDownOutlineRegular = (props: IconProps): unknown => {
-  return createElement("svg", { width: props.size ?? 14, height: props.size ?? 14 });
+const makeIcon = (): FC<IconProps> => {
+  const Icon: FC<IconProps> = (props: IconProps): ReactElement => {
+    const { size = 14 } = props;
+    return createElement("svg", { width: size, height: size });
+  };
+  return Icon;
 };
 
-/** 恢复默认图标替身。 */
-export const IconRefreshOutlineRegular = (props: IconProps): unknown => {
-  return createElement("svg", { width: props.size ?? 14, height: props.size ?? 14 });
-};
-
-/** 面板标题图标替身。 */
-export const IconChecklistOutline14 = (props: IconProps): unknown => {
-  return createElement("svg", { width: props.size ?? 14, height: props.size ?? 14 });
-};
-
-/** 折叠按钮图标替身。 */
-export const IconChevronUpOutline14 = (props: IconProps): unknown => {
-  return createElement("svg", { width: props.size ?? 14, height: props.size ?? 14 });
-};
-
-export const IconChevronDownOutline14 = (props: IconProps): unknown => {
-  return createElement("svg", { width: props.size ?? 14, height: props.size ?? 14 });
-};
+export const IconChevronDownOutlineRegular: FC<IconProps> = makeIcon();
+export const IconRefreshOutlineRegular: FC<IconProps> = makeIcon();
 
 interface SwitchProps {
   readonly checked: boolean;
   readonly onChange: (checked: boolean) => void;
   readonly label: string;
   readonly disabled?: boolean;
-  readonly title?: string;
 }
 
 /** 替身开关：与宿主 `Switch` 一样输出 role="switch" 的按钮。 */
-export const Switch = (props: SwitchProps): unknown => {
+export const Switch: FC<SwitchProps> = (props: SwitchProps): ReactElement => {
+  const { checked, onChange, label, disabled } = props;
   return createElement(
     "button",
     {
       type: "button",
       role: "switch",
-      "aria-checked": props.checked,
-      "aria-label": props.label,
-      title: props.title,
-      disabled: props.disabled,
-      onClick: () => props.onChange(!props.checked),
+      "aria-checked": checked,
+      "aria-label": label,
+      disabled,
+      onClick: (): void => {
+        onChange(!checked);
+      },
     },
     createElement("span", null),
   );

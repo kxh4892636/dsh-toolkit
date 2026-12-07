@@ -11,14 +11,13 @@ import type {
 import { parseSkillText } from "../nested-skill/parse.js";
 
 /** 包内 skill 的优先级：略高于项目 `.agents/skills`（201），保证预设内的流程 skill 生效。 */
-export const ASSET_SKILL_RANK = 200;
+const ASSET_SKILL_RANK = 200;
 
 /** provider 名称；与 filesystem provider 区分。 */
 const ASSET_SKILL_PROVIDER = "nano-flow-assets";
 
 interface AssetLocator {
   readonly file: string;
-  readonly directory: string;
 }
 
 /**
@@ -62,7 +61,7 @@ export const createAssetSkillProvider = (root: string): SkillProvider => ({
         provider: ASSET_SKILL_PROVIDER,
         resourceBase: { kind: "directory", path: directory },
         rank: ASSET_SKILL_RANK,
-        locator: { file, directory } satisfies AssetLocator,
+        locator: { file } satisfies AssetLocator,
         ...(parsed.metadata === undefined ? {} : { metadata: parsed.metadata }),
       });
     }

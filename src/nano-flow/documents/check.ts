@@ -1,5 +1,6 @@
 import { assetsCheckScript } from "../session/assets.js";
-import { formatIssues, runCheck } from "./check-runner.js";
+import { formatText } from "./check-domain.mjs";
+import { runCheck } from "./check-runner.js";
 import {
   asArguments,
   optionalBoolean,
@@ -28,26 +29,7 @@ const executeCheck = async (
     ...(strict === undefined ? {} : { strict }),
   });
   // 校验不写绑定；绑定只由 nano_flow_bind 负责。
-  const lines: string[] = [];
-  if (result.ok) {
-    lines.push("领域文档校验通过。");
-  } else {
-    lines.push(`领域文档校验失败，共 ${result.errors.length} 项：`);
-    lines.push(formatIssues(result.errors));
-  }
-  if (result.warnings.length > 0) {
-    lines.push(`警告 ${result.warnings.length} 项：`);
-    lines.push(formatIssues(result.warnings));
-  }
-  if (result.fixed.length > 0) {
-    lines.push(`已自动修复 ${result.fixed.length} 项：`);
-    lines.push(formatIssues(result.fixed));
-  }
-  if (result.updated.length > 0) {
-    lines.push(`已更新索引 ${result.updated.length} 个：`);
-    lines.push(result.updated.map((file) => `- ${file}`).join("\n"));
-  }
-  return lines.join("\n");
+  return formatText(result);
 };
 
 /**

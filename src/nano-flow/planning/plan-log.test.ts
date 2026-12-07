@@ -1,37 +1,33 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
+
+import { createTempDirs } from "../session/test-support.js";
+import { toPosixRelative } from "../session/workspace.js";
 import {
-  appendJsonLine,
   BINDINGS_FILE,
-  buildTurnRecord,
-  groupByTurn,
-  inheritedPlanDirectory,
-  isNanoFlowPreset,
-  planLogPath,
-  planRelativePath,
   pruneBindings,
   readBindings,
   resolvePlanDirectory,
+  writeBindings,
+} from "./bindings.js";
+import {
+  appendJsonLine,
+  buildTurnRecord,
+  groupByTurn,
+  isNanoFlowPreset,
+  planLogPath,
   truncateText,
   USER_LIMIT,
-  writeBindings,
   type SessionEventLike,
 } from "./plan-log.js";
 
-const roots: string[] = [];
+const dirs = createTempDirs("nano-flow-plan-log-");
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await dirs.cleanup();
 });
-
-const makeRoot = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "nano-flow-plan-log-"));
-  roots.push(root);
-  return root;
-};
 
 const event = (
   type: string,
@@ -40,7 +36,12 @@ const event = (
   time = 1_700_000_000_000,
 ): SessionEventLike => ({ type, seq, time, data });
 
-const turnEvents = (turn: number, base: number, user: string, assistant: string) => [
+const turnEvents = (
+  turn: number,
+  base: number,
+  user: string,
+  assistant: string,
+): readonly SessionEventLike[] => [
   event("turn/start", base, { turn }),
   event("user/message", base + 1, { content: [{ type: "text", text: user }] }),
   event("assistant/message", base + 2, {
@@ -74,42 +75,10 @@ describe("truncateText", () => {
   });
 
   it("truncates long text and keeps the original byte count", () => {
-    const result = truncateText("一二三四五六七八", 6); // 每个汉字 3 字节
+    const result = truncateText("一二三四五六七八", 6);
     expect(result.truncated).toBe(true);
     expect(result.bytes).toBe(24);
     expect(Buffer.byteLength(result.text, "utf8")).toBeLessThanOrEqual(6);
-  });
-});
-
-describe("inheritedPlanDirectory", () => {
-  const table = {
-    "session-old": {
-      planPath: ".agents/domains/dsh/plans/active/x",
-      cwd: "C:\\work",
-      boundAt: "2026-11-08T00:00:00.000Z",
-    },
-  };
-
-  it("returns the previous session's bound plan when it still exists", () => {
-    expect(inheritedPlanDirectory(table, "session-old", "C:\\work", () => true)).toBe(
-      join("C:\\work", ".agents/domains/dsh/plans/active/x"),
-    );
-  });
-
-  it("ignores sessions without a binding and stale plan directories", () => {
-    expect(
-      inheritedPlanDirectory(table, "session-unknown", "C:\\work", () => true),
-    ).toBeUndefined();
-    expect(inheritedPlanDirectory(table, "session-old", "C:\\work", () => false)).toBeUndefined();
-  });
-
-  it("finds the plan in the new workspace after the old cwd disappeared", () => {
-    const newPlan = join("D:\\work", ".agents/domains/dsh/plans/active/x");
-    expect(inheritedPlanDirectory(table, "session-old", "D:\\work", (dir) => dir === newPlan)).toBe(
-      newPlan,
-    );
-    // 新旧路径都不存在：继承不出 Plan，seed 退回「没有绑定线索」。
-    expect(inheritedPlanDirectory(table, "session-old", "D:\\work", () => false)).toBeUndefined();
   });
 });
 
@@ -209,7 +178,7 @@ describe("isNanoFlowPreset", () => {
 
 describe("bindings", () => {
   it("round-trips the binding table", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const file = join(root, "toolkit", BINDINGS_FILE);
     await writeBindings(file, {
       "session-1": { planPath: ".agents/domains/dsh/plans/active/p", cwd: root, boundAt: "t" },
@@ -219,7 +188,7 @@ describe("bindings", () => {
   });
 
   it("returns an empty table for missing or broken files", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     expect(await readBindings(join(root, "missing.json"))).toEqual({});
     const broken = join(root, "broken.json");
     await writeFile(broken, "{not json", "utf8");
@@ -229,16 +198,10 @@ describe("bindings", () => {
 
 describe("paths", () => {
   it("resolves the log path under the bound plan", async () => {
-    const root = await makeRoot();
-    const binding = {
-      planPath: ".agents/domains/dsh/plans/active/demo",
-      cwd: root,
-      boundAt: "t",
-    };
-    expect(planLogPath(join(root, binding.planPath))).toBe(
-      join(root, binding.planPath, "log.jsonl"),
-    );
-    expect(planRelativePath(root, join(root, binding.planPath))).toBe(binding.planPath);
+    const root = await dirs.make();
+    const plan = join(root, ".agents", "domains", "dsh", "plans", "active", "demo");
+    expect(planLogPath(plan)).toBe(join(plan, "log.jsonl"));
+    expect(toPosixRelative(root, plan)).toBe(".agents/domains/dsh/plans/active/demo");
   });
 });
 
@@ -287,7 +250,7 @@ describe("pruneBindings", () => {
 
 describe("appendJsonLine", () => {
   it("appends one JSON line per call", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const file = join(root, "nested", "log.jsonl");
     await appendJsonLine(file, { a: 1 });
     await appendJsonLine(file, { a: 2 });

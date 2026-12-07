@@ -24,15 +24,34 @@ interface MountReport {
   readonly stages: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
 }
 
-let enabled = true;
+/** 测试环境默认关掉落盘，防止测试污染真机 `$DSH_HOME/toolkit/nano-flow-mount.json`。 */
+let enabled = process.env["VITEST"] !== "true";
 
-/** 测试里关掉落盘：诊断只面向真机。 */
+/** 是否已尝试从磁盘恢复同 PID 已有阶段。 */
+let restored = false;
+
+/** 测试里显式关掉落盘：诊断只面向真机。 */
 export const disableMountReport = (): void => {
   enabled = false;
 };
 
 /** 已经写过的阶段，避免每次都重读文件。 */
 let stages: Record<string, Record<string, unknown>> = {};
+
+/** 首次写盘前读回同 PID 已落盘的阶段，避免后续记录覆盖先前阶段。 */
+const restoreFromDisk = (path: string): void => {
+  restored = true;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as MountReport;
+    if (parsed.pid !== process.pid) {
+      stages = {};
+      return;
+    }
+    stages = { ...(parsed.stages as Record<string, Record<string, unknown>>) };
+  } catch {
+    stages = {};
+  }
+};
 
 /**
  * 记录一次挂载阶段；同一进程内按阶段合并，任何失败都吞掉。
@@ -43,6 +62,7 @@ export const recordMount = (stage: MountStage, detail: Readonly<Record<string, u
   if (!enabled) return;
   try {
     const path = join(resolveDshHome(), "toolkit", MOUNT_REPORT_FILE);
+    if (!restored) restoreFromDisk(path);
     stages = { ...stages, [stage]: { ...detail } };
     mkdirSync(dirname(path), { recursive: true });
     const report: MountReport = {
@@ -53,21 +73,5 @@ export const recordMount = (stage: MountStage, detail: Readonly<Record<string, u
     writeFileSync(path, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   } catch {
     // 诊断失败不影响挂载。
-  }
-};
-
-/** 读回已落盘的阶段（同一进程复用）；跨进程重启时从文件恢复。 */
-export const restoreMountReport = (): void => {
-  if (!enabled) return;
-  try {
-    const path = join(resolveDshHome(), "toolkit", MOUNT_REPORT_FILE);
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as MountReport;
-    if (parsed.pid !== process.pid) {
-      stages = {};
-      return;
-    }
-    stages = { ...(parsed.stages as Record<string, Record<string, unknown>>) };
-  } catch {
-    stages = {};
   }
 };

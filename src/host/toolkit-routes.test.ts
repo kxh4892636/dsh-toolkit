@@ -6,36 +6,14 @@ import {
   TOOLKIT_STATE_PATH,
   type NotesSnapshot,
 } from "../contract.js";
-import { createNanoFlowSettingsStore, type NanoFlowSettingsIo } from "./nano-flow-settings.js";
+import { createNanoFlowSettingsStore } from "./nano-flow-settings.js";
+import { memoryIo } from "./storage/test-support.js";
+import type { TextFileIo } from "./storage/text-file-io.js";
 import { registerToolkitRoutes, type ToolkitRouteRegistry } from "./toolkit-routes.js";
 import { ToolkitRegistry } from "./toolkit-registry.js";
-import { ToolkitStateStore, type ToolkitStateIo } from "./toolkit-state.js";
+import { ToolkitStateStore } from "./toolkit-state.js";
 
-const memoryIo = (): ToolkitStateIo => {
-  let text: string | undefined;
-  return {
-    async read() {
-      return text;
-    },
-    async write(next) {
-      text = next;
-    },
-  };
-};
-
-const memorySettingsIo = (): NanoFlowSettingsIo => {
-  let text: string | undefined;
-  return {
-    async read() {
-      return text;
-    },
-    async write(next) {
-      text = next;
-    },
-  };
-};
-
-const setup = async () => {
+const setup = async (options: { settingsIo?: TextFileIo } = {}) => {
   const routes = new Map<string, (request: Request) => Promise<Response>>();
   const connection: ToolkitRouteRegistry = {
     fetch: {
@@ -45,6 +23,7 @@ const setup = async () => {
       },
     },
   };
+  const logger = { warn: vi.fn() };
   const store = new ToolkitStateStore(memoryIo());
   const registry = new ToolkitRegistry({
     ctx: {} as never,
@@ -61,7 +40,7 @@ const setup = async () => {
     logger: { warn: vi.fn() },
   });
   await registry.initialize();
-  const settings = createNanoFlowSettingsStore(memorySettingsIo(), { warn: vi.fn() });
+  const settings = createNanoFlowSettingsStore(options.settingsIo ?? memoryIo(), { warn: vi.fn() });
   await settings.load();
   const notesSnapshot: NotesSnapshot = {
     planName: "2026-11-08-演示",
@@ -79,14 +58,14 @@ const setup = async () => {
       update: (patch: unknown) => settings.update(patch),
     },
     notes,
-    logger: { warn: vi.fn() },
+    logger,
   });
-  const call = (path: string, request: Request): Promise<Response> => {
+  const call = (path: string, req: Request): Promise<Response> => {
     const handler = routes.get(path);
     if (handler === undefined) throw new Error(`route ${path} not registered`);
-    return handler(request);
+    return handler(req);
   };
-  return { call, registry, settings, notes, dispose, routes };
+  return { call, registry, settings, notes, dispose, routes, logger };
 };
 
 const request = (
@@ -201,6 +180,7 @@ describe("toolkit routes", () => {
     dispose();
     expect(routes.size).toBe(0);
   });
+
   it("reads and saves nano-flow settings", async () => {
     const { call } = await setup();
     const read = await call(TOOLKIT_NANO_FLOW_PATH, request(TOOLKIT_NANO_FLOW_PATH));
@@ -222,5 +202,40 @@ describe("toolkit routes", () => {
     );
     expect(rejected.status).toBe(400);
     expect(((await rejected.json()) as { error: string }).error).toBe("invalid-settings");
+  });
+
+  it("rejects malformed JSON and missing patch on nano-flow settings route", async () => {
+    const { call } = await setup();
+    const badJson = await call(
+      TOOLKIT_NANO_FLOW_PATH,
+      request(TOOLKIT_NANO_FLOW_PATH, { method: "POST", body: "{broken" }),
+    );
+    expect(badJson.status).toBe(400);
+    expect(await badJson.json()).toMatchObject({ error: "invalid-body" });
+
+    const missingPatch = await call(
+      TOOLKIT_NANO_FLOW_PATH,
+      request(TOOLKIT_NANO_FLOW_PATH, { method: "POST", body: { noteMaxBytes: 2048 } }),
+    );
+    expect(missingPatch.status).toBe(400);
+    expect(await missingPatch.json()).toMatchObject({ error: "invalid-body" });
+  });
+
+  it("returns 500 internal and warns when saving nano-flow settings fails at IO layer", async () => {
+    const { call, logger } = await setup({
+      settingsIo: {
+        read: async () => undefined,
+        write: async () => {
+          throw new Error("EACCES: read-only filesystem");
+        },
+      },
+    });
+    const failed = await call(
+      TOOLKIT_NANO_FLOW_PATH,
+      request(TOOLKIT_NANO_FLOW_PATH, { method: "POST", body: { patch: { noteMaxBytes: 2048 } } }),
+    );
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toMatchObject({ error: "internal" });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("EACCES"));
   });
 });

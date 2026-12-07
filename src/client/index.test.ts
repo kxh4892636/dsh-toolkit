@@ -1,23 +1,23 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 import type { ClientContext, ClientSlotOptions } from "./contract.js";
 import { apply, inject } from "./index.js";
-import { toolkitClientState } from "./state.js";
-
-afterEach(() => {
-  toolkitClientState.reset();
-  vi.unstubAllGlobals();
-});
+import { NotesDock } from "./notes/notes-dock.js";
+import { ToolkitPanelIcon } from "./panel/panel-icon.js";
+import { ToolkitPanel } from "./panel/panel.js";
 
 interface Registration {
   readonly options: ClientSlotOptions;
   readonly component: unknown;
 }
 
-const harness = (services: Record<string, unknown> = {}) => {
+const harness = (): {
+  readonly ctx: ClientContext;
+  readonly registrations: Registration[];
+  readonly injections: string[];
+} => {
   const registrations: Registration[] = [];
   const injections: string[] = [];
-  const effects: string[] = [];
   const ctx = {
     slots: {
       inject: (key: string, contribute: () => (() => void) | void) => {
@@ -26,25 +26,15 @@ const harness = (services: Record<string, unknown> = {}) => {
       },
       register: (options: ClientSlotOptions, component: unknown) => {
         registrations.push({ options, component });
-        return () => {};
+        return (): void => {};
       },
     },
-    get: (key: string) => services[key],
-    effect: (callback: () => (() => void) | void, label?: string) => {
-      effects.push(label ?? "");
-      const dispose = callback();
-      return typeof dispose === "function" ? dispose : () => {};
-    },
   } satisfies ClientContext;
-  return { ctx, registrations, injections, effects };
+  return { ctx, registrations, injections };
 };
 
 describe("client plugin entry", () => {
-  it("declares the slots service and registers the sidebar entries", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("{}", { status: 500 })),
-    );
+  it("declares the slots service and registers the sidebar entries", () => {
     const { ctx, registrations, injections } = harness();
     expect(inject).toEqual(["slots"]);
     apply(ctx);
@@ -54,55 +44,17 @@ describe("client plugin entry", () => {
       "main",
       "conversation.input.dock",
     ]);
-    const panellist = registrations[0]?.options;
-    expect(panellist).toMatchObject({ id: "toolkit", order: 30, label: "toolkit" });
-    expect(registrations[1]?.options).toMatchObject({ key: "toolkit" });
-    expect(registrations[2]?.options).toMatchObject({ id: "nano-flow-notes", order: 5 });
-  });
-
-  it("publishes the host catalog to the shared store", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        Response.json({
-          tools: [
-            { id: "office-skills", title: "移除 office 技能", description: "d", enabled: false },
-          ],
-        }),
-      ),
-    );
-    const { ctx } = harness();
-    apply(ctx);
-    await vi.waitFor(() => expect(toolkitClientState.isEnabled("office-skills")).toBe(false));
-  });
-
-  it("keeps the defaults when the host route is unreachable", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => {
-        throw new Error("offline");
-      }),
-    );
-    const { ctx } = harness();
-    apply(ctx);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(toolkitClientState.isEnabled("office-skills")).toBe(true);
-    toolkitClientState.reset();
-  });
-
-  it("resets the shared store when the plugin unloads", () => {
-    const { ctx, effects } = harness();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("{}", { status: 500 })),
-    );
-    apply(ctx);
-    expect(effects).toContain("toolkit: client state");
-    toolkitClientState.publish([
-      { id: "office-skills", title: "移除 office 技能", description: "d", enabled: false },
-    ]);
-    const dispose = ctx.effect(() => () => toolkitClientState.reset());
-    dispose();
-    expect(toolkitClientState.isEnabled("office-skills")).toBe(true);
+    expect(registrations[0]).toMatchObject({
+      options: { id: "toolkit", order: 30, label: "toolkit" },
+      component: ToolkitPanelIcon,
+    });
+    expect(registrations[1]).toMatchObject({
+      options: { key: "toolkit" },
+      component: ToolkitPanel,
+    });
+    expect(registrations[2]).toMatchObject({
+      options: { id: "nano-flow-notes", order: 5 },
+      component: NotesDock,
+    });
   });
 });

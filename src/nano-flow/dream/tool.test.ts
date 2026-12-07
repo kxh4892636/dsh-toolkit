@@ -71,7 +71,7 @@ const tool = (workspace: string) => {
 const exec = { signal: new AbortController().signal };
 
 describe("nano_flow_dream", () => {
-  it("scans new turns with the default state path", async () => {
+  it("scans new turns with an explicit state path", async () => {
     const workspace = await makeRoot();
     await writeLog(workspace);
     const statePath = join(workspace, "cursor.json");
@@ -121,5 +121,40 @@ describe("nano_flow_dream", () => {
         exec,
       ),
     ).rejects.toThrow(/seq/u);
+    await expect(dream.execute({ action: "mark", statePath, marks: [] }, exec)).rejects.toThrow(
+      /至少传一条/u,
+    );
+  });
+
+  it("normalizes backslash planPath when marking and rejects missing DSH_HOME", async () => {
+    const workspace = await makeRoot();
+    await writeLog(workspace);
+    const dream = tool(workspace);
+    const statePath = join(workspace, "cursor.json");
+    const winPath = PLAN_PATH.replaceAll("/", "\\");
+    const marked = String(
+      await dream.execute(
+        {
+          action: "mark",
+          statePath,
+          marks: [{ planPath: winPath, sessionId: "session-a", seq: 533 }],
+        },
+        exec,
+      ),
+    );
+    expect(marked).toContain(`- ${PLAN_PATH}#session-a → 533`);
+
+    const saved = process.env["DSH_HOME"];
+    delete process.env["DSH_HOME"];
+    try {
+      await expect(
+        dream.execute(
+          { action: "mark", marks: [{ planPath: PLAN_PATH, sessionId: "session-a", seq: 533 }] },
+          exec,
+        ),
+      ).rejects.toThrow(/DSH_HOME/u);
+    } finally {
+      if (saved !== undefined) process.env["DSH_HOME"] = saved;
+    }
   });
 });

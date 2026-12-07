@@ -1,19 +1,8 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { memoryIo } from "./storage/test-support.js";
 import { ToolkitRegistry, UnknownToolError, type ToolkitTool } from "./toolkit-registry.js";
-import { ToolkitStateStore, type ToolkitStateIo } from "./toolkit-state.js";
-
-const memoryIo = (initial?: string): ToolkitStateIo => {
-  let text = initial;
-  return {
-    async read() {
-      return text;
-    },
-    async write(next) {
-      text = next;
-    },
-  };
-};
+import { ToolkitStateStore } from "./toolkit-state.js";
 
 const makeTool = (id: string, defaultEnabled = true): ToolkitTool & { disposer: () => void } => {
   const dispose = vi.fn();

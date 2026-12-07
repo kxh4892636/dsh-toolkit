@@ -10,21 +10,22 @@ import {
   type ToolkitStateRequest,
   type ToolkitStateResponse,
 } from "../contract.js";
-import { UnknownToolError, type ToolkitRegistry } from "./toolkit-registry.js";
 import { describeError } from "../shared/errors.js";
 import { isRecord } from "../shared/record.js";
+import { InvalidNanoFlowSettingsError } from "./nano-flow-settings.js";
+import { UnknownToolError, type ToolkitRegistry } from "./toolkit-registry.js";
 
 /** 宿主路由注册所需的能力。 */
 interface ToolkitRoutesOptions {
   readonly registry: ToolkitRegistry;
   readonly connection: ToolkitRouteRegistry;
-  /** Nano Flow 上限设置；缺省时设置路由返回 501。 */
-  readonly nanoFlow?: {
+  /** Nano Flow 上限设置读写。 */
+  readonly nanoFlow: {
     readonly get: () => NanoFlowSettings;
     readonly update: (patch: unknown) => Promise<NanoFlowSettings>;
   };
-  /** Nano Flow Note 面板快照；缺省时面板路由返回 501。 */
-  readonly notes?: {
+  /** Nano Flow Note 面板快照读取。 */
+  readonly notes: {
     readonly of: (sessionId: string) => NotesSnapshot | null;
   };
   readonly logger: { warn(message: string): void };
@@ -73,23 +74,18 @@ export const registerToolkitRoutes = (options: ToolkitRoutesOptions): (() => voi
   };
 };
 
-const handleNotes = (options: ToolkitRoutesOptions, request: Request): Promise<Response> => {
-  if (options.notes === undefined) {
-    return Promise.resolve(
-      failure(501, "unsupported-host", "nano-flow notes are not wired on this host"),
-    );
-  }
+const handleNotes = async (options: ToolkitRoutesOptions, request: Request): Promise<Response> => {
   const sessionId = new URL(request.url).searchParams.get("sessionId");
   if (sessionId === null || sessionId === "") {
-    return Promise.resolve(failure(400, "invalid-body", "missing sessionId query parameter"));
+    return failure(400, "invalid-body", "missing sessionId query parameter");
   }
   try {
-    return Promise.resolve(json<NanoFlowNotesResponse>({ snapshot: options.notes.of(sessionId) }));
+    return json<NanoFlowNotesResponse>({ snapshot: options.notes.of(sessionId) });
   } catch (error) {
     options.logger.warn(
       `toolkit: notes snapshot for "${sessionId}" failed: ${describeError(error)}`,
     );
-    return Promise.resolve(failure(500, "internal", "the notes snapshot could not be read"));
+    return failure(500, "internal", "the notes snapshot could not be read");
   }
 };
 
@@ -97,9 +93,6 @@ const handleNanoFlow = async (
   options: ToolkitRoutesOptions,
   request: Request,
 ): Promise<Response> => {
-  if (options.nanoFlow === undefined) {
-    return failure(501, "unsupported-host", "nano-flow settings are not wired on this host");
-  }
   if (request.method === "GET") {
     return json<NanoFlowSettingsResponse>({ settings: options.nanoFlow.get() });
   }
@@ -110,7 +103,11 @@ const handleNanoFlow = async (
   try {
     return json<NanoFlowSettingsResponse>({ settings: await options.nanoFlow.update(patch) });
   } catch (error) {
-    return failure(400, "invalid-settings", describeError(error));
+    if (error instanceof InvalidNanoFlowSettingsError) {
+      return failure(400, "invalid-settings", error.message);
+    }
+    options.logger.warn(`toolkit: updating nano-flow settings failed: ${describeError(error)}`);
+    return failure(500, "internal", "the nano-flow settings could not be saved");
   }
 };
 
@@ -162,9 +159,10 @@ const readJson = async (request: Request): Promise<unknown> => {
 
 /** 外部输入按字段逐项校验：不接受多余形状的猜测。 */
 const asStateRequest = (value: unknown): ToolkitStateRequest | undefined => {
-  if (typeof value !== "object" || value === null) return undefined;
-  const record = value as { id?: unknown; enabled?: unknown };
-  if (typeof record.id !== "string" || record.id === "") return undefined;
-  if (typeof record.enabled !== "boolean") return undefined;
-  return { id: record.id, enabled: record.enabled };
+  if (!isRecord(value)) return undefined;
+  const id = value["id"];
+  const enabled = value["enabled"];
+  if (typeof id !== "string" || id === "") return undefined;
+  if (typeof enabled !== "boolean") return undefined;
+  return { id, enabled };
 };

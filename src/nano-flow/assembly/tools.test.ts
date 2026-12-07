@@ -1,112 +1,138 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { DEFAULT_NANO_FLOW_SETTINGS } from "../../contract.js";
-import { locateAssetsRoot } from "../session/assets.js";
 import { createCheckTool } from "../documents/check.js";
 import { createCreateTool } from "../planning/create.js";
-import { createToolRuntime } from "../session/tool-runtime.js";
-import type { HostServices } from "../session/services.js";
+import { createTempDirs, makeToolExec, makeToolRuntime } from "../session/test-support.js";
 
-const roots: string[] = [];
+const dirs = createTempDirs("nano-flow-tools-");
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await dirs.cleanup();
 });
 
-const makeRoot = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "nano-flow-tools-"));
-  roots.push(root);
-  return root;
-};
-
-const services = {
-  tools: { register: () => () => {} },
-  systemPrompt: { section: () => () => {} },
-  logger: { warn: () => {} },
-  get: () => undefined,
-  on: () => () => {},
-} as unknown as HostServices;
-
-const tools = (
+const createTools = (
   workspace: string,
-  rebind?: (sessionId: string, planDirectory: string, workspace: string) => Promise<void>,
+  rebind?: (sessionId: string, planDirectory: string, root: string) => Promise<void>,
 ) => {
-  const runtime = createToolRuntime({
-    services,
-    config: { workspace },
-    settings: () => DEFAULT_NANO_FLOW_SETTINGS,
-    assetsRoot: locateAssetsRoot(),
-    domainRoot: ".agents/domains",
-    ...(rebind === undefined ? {} : { rebind }),
-  });
+  const runtime = makeToolRuntime(workspace, rebind);
   return { create: createCreateTool(runtime), check: createCheckTool(runtime) };
 };
 
-const exec = (sessionId?: string) => ({
-  signal: new AbortController().signal,
-  ...(sessionId === undefined ? {} : { agent: { session: { id: sessionId } } }),
-});
-
 describe("nano_flow_create", () => {
   it("rejects invalid kinds and domain names", async () => {
-    const { create } = tools(await makeRoot());
-    await expect(create.execute({ kind: "nope", domain: "demo" }, exec())).rejects.toThrow(/kind/u);
-    await expect(create.execute({ kind: "domain", domain: "Demo" }, exec())).rejects.toThrow(
-      /kebab-case/u,
+    const { create } = createTools(await dirs.make());
+    await expect(create.execute({ kind: "nope", domain: "demo" }, makeToolExec())).rejects.toThrow(
+      /kind/u,
     );
+    await expect(
+      create.execute({ kind: "domain", domain: "Demo" }, makeToolExec()),
+    ).rejects.toThrow(/kebab-case/u);
   });
 
   it("rejects an invalid or existing plan", async () => {
-    const workspace = await makeRoot();
-    const { create } = tools(workspace);
+    const workspace = await dirs.make();
+    const { create } = createTools(workspace);
     await expect(
-      create.execute({ kind: "plan", domain: "demo", name: "not-a-plan" }, exec()),
+      create.execute({ kind: "plan", domain: "demo", name: "not-a-plan" }, makeToolExec()),
     ).rejects.toThrow(/YYYY-MM-DD/u);
-    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-示例" }, exec());
+    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-示例" }, makeToolExec());
     await expect(
-      create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-示例" }, exec()),
+      create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-示例" }, makeToolExec()),
     ).rejects.toThrow(/已存在/u);
   });
 
   it("rejects a note without a name or title, and an existing note", async () => {
-    const workspace = await makeRoot();
-    const { create } = tools(workspace);
-    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-示例" }, exec());
-    await expect(create.execute({ kind: "note", domain: "demo" }, exec())).rejects.toThrow(
+    const workspace = await dirs.make();
+    const { create } = createTools(workspace);
+    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-示例" }, makeToolExec());
+    await expect(create.execute({ kind: "note", domain: "demo" }, makeToolExec())).rejects.toThrow(
       /name 或 title/u,
     );
     await create.execute(
       { kind: "note", domain: "demo", name: "001-甲", description: "甲。" },
-      exec(),
+      makeToolExec(),
     );
     await expect(
-      create.execute({ kind: "note", domain: "demo", name: "001-甲" }, exec()),
+      create.execute({ kind: "note", domain: "demo", name: "001-甲" }, makeToolExec()),
     ).rejects.toThrow(/已存在/u);
   });
 
+  it("escapes double quotes and backslashes in YAML frontmatter so check passes", async () => {
+    const workspace = await dirs.make();
+    const { create, check } = createTools(workspace);
+    await create.execute(
+      {
+        kind: "domain",
+        domain: "demo",
+        name: '演示 "引用" \\ 域',
+        description: '含 "双引号" 与 \\ 反斜杠。',
+      },
+      makeToolExec(),
+    );
+    await create.execute(
+      {
+        kind: "plan",
+        domain: "demo",
+        name: "2026-11-08-引号测试",
+        description: '规格含 "双引号" 与 \\ 路径。',
+      },
+      makeToolExec(),
+    );
+    await create.execute(
+      {
+        kind: "note",
+        domain: "demo",
+        title: "引号校验",
+        description: '说明含 "双引号"、C:\\work\n与换行\t制表符。',
+      },
+      makeToolExec(),
+    );
+    const result = String(await check.execute({}, makeToolExec()));
+    expect(result).toContain("领域文档校验通过");
+    expect(result).not.toContain("已自动修复");
+  });
+
+  it("ignores empty shell plan directories without spec.md when creating a note", async () => {
+    const workspace = await dirs.make();
+    const { create } = createTools(workspace);
+    await create.execute({ kind: "domain", domain: "demo" }, makeToolExec());
+    await mkdir(
+      join(workspace, ".agents", "domains", "demo", "plans", "active", "2026-11-08-空壳"),
+      { recursive: true },
+    );
+    await expect(
+      create.execute(
+        { kind: "note", domain: "demo", plan: "2026-11-08-空壳", title: "测试" },
+        makeToolExec(),
+      ),
+    ).rejects.toThrow(/找不到 Plan/u);
+    await expect(
+      create.execute({ kind: "note", domain: "demo", title: "测试" }, makeToolExec()),
+    ).rejects.toThrow(/没有 active 的 Plan/u);
+  });
+
   it("is idempotent for domain files and supports plan lifecycle and auto-numbered notes", async () => {
-    const workspace = await makeRoot();
-    const { create } = tools(workspace);
-    const first = String(await create.execute({ kind: "domain", domain: "demo" }, exec()));
+    const workspace = await dirs.make();
+    const { create } = createTools(workspace);
+    const first = String(await create.execute({ kind: "domain", domain: "demo" }, makeToolExec()));
     expect(first).toContain("新建");
-    const second = String(await create.execute({ kind: "domain", domain: "demo" }, exec()));
+    const second = String(await create.execute({ kind: "domain", domain: "demo" }, makeToolExec()));
     expect(second).toContain("已存在");
 
     const plan = String(
       await create.execute(
         { kind: "plan", domain: "demo", name: "2026-11-08-归档示例", lifecycle: "reference" },
-        exec(),
+        makeToolExec(),
       ),
     );
     expect(plan).toContain("reference");
     await expect(
       create.execute(
         { kind: "plan", domain: "demo", name: "2026-11-08-坏生命周期", lifecycle: "nope" },
-        exec(),
+        makeToolExec(),
       ),
     ).rejects.toThrow(/lifecycle/u);
 
@@ -120,7 +146,7 @@ describe("nano_flow_create", () => {
           title: "甲",
           description: "甲。",
         },
-        exec(),
+        makeToolExec(),
       ),
     );
     expect(firstNote).toContain("001-甲.md");
@@ -134,7 +160,7 @@ describe("nano_flow_create", () => {
           title: "乙",
           description: "乙。",
         },
-        exec(),
+        makeToolExec(),
       ),
     );
     expect(secondNote).toContain("002-乙.md");
@@ -143,47 +169,45 @@ describe("nano_flow_create", () => {
 
 describe("nano_flow_check", () => {
   it("reports an unknown domain or plan", async () => {
-    const workspace = await makeRoot();
-    const { create, check } = tools(workspace);
-    await create.execute({ kind: "domain", domain: "demo" }, exec());
-    const domain = String(await check.execute({ domain: "nope" }, exec()));
+    const workspace = await dirs.make();
+    const { create, check } = createTools(workspace);
+    await create.execute({ kind: "domain", domain: "demo" }, makeToolExec());
+    const domain = String(await check.execute({ domain: "nope" }, makeToolExec()));
     expect(domain).toContain("domain 不存在");
-    const plan = String(await check.execute({ plan: "2026-11-08-不存在" }, exec()));
+    const plan = String(await check.execute({ plan: "2026-11-08-不存在" }, makeToolExec()));
     expect(plan).toContain("Plan 不存在");
   });
 
   it("does not write a Plan binding itself", async () => {
-    const workspace = await makeRoot();
+    const workspace = await dirs.make();
     const calls: [string, string, string][] = [];
-    const { create, check } = tools(workspace, async (sessionId, planDirectory, root) => {
+    const { create, check } = createTools(workspace, async (sessionId, planDirectory, root) => {
       calls.push([sessionId, planDirectory, root]);
     });
-    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-甲" }, exec());
-    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-乙" }, exec());
+    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-甲" }, makeToolExec());
+    await create.execute({ kind: "plan", domain: "demo", name: "2026-11-08-乙" }, makeToolExec());
     await create.execute(
       { kind: "plan", domain: "demo", name: "2026-11-08-丙", lifecycle: "reference" },
-      exec(),
+      makeToolExec(),
     );
 
-    // 不带 plan 的唯一 active 启发式不再绑定。
-    await check.execute({}, exec("session-a"));
-    // 显式 plan 也只校验，不绑定。
-    await check.execute({ plan: "2026-11-08-丙" }, exec("session-b"));
+    await check.execute({}, makeToolExec("session-a"));
+    await check.execute({ plan: "2026-11-08-丙" }, makeToolExec("session-b"));
     expect(calls).toEqual([]);
   });
 
   it("downgrades legacy documents to warnings in non-strict mode", async () => {
-    const workspace = await makeRoot();
-    const { check } = tools(workspace);
+    const workspace = await dirs.make();
+    const { check } = createTools(workspace);
     await mkdir(join(workspace, ".agents", "domains", "legacy", "questions"), { recursive: true });
     await writeFile(
       join(workspace, ".agents", "domains", "legacy", "CONTEXT.md"),
       "# 旧域\n\n没有 YAML 头。\n",
       "utf8",
     );
-    const strict = String(await check.execute({}, exec()));
+    const strict = String(await check.execute({}, makeToolExec()));
     expect(strict).toContain("校验失败");
-    const loose = String(await check.execute({ strict: false }, exec()));
+    const loose = String(await check.execute({ strict: false }, makeToolExec()));
     expect(loose).toContain("校验通过");
     expect(loose).toContain("警告");
   });

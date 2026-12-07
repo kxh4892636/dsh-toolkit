@@ -1,6 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { TOOL_IDS } from "../../contract.js";
 import { NestedSkillProvider, type NestedSkillOptions } from "../../nested-skill/provider.js";
+import { isRecord } from "../../shared/record.js";
 import type { ToolkitTool } from "../toolkit-registry.js";
 
 /**
@@ -31,7 +32,7 @@ export const createNestedSkillTool = (options: NestedSkillOptions): ToolkitTool 
 });
 
 const mutationToolName = (actor: unknown): "edit" | "write" | undefined => {
-  if (typeof actor !== "object" || actor === null || !("name" in actor)) return undefined;
-  const value = (actor as { name: unknown }).name;
+  if (!isRecord(actor)) return undefined;
+  const value = actor["name"];
   return value === "edit" || value === "write" ? value : undefined;
 };

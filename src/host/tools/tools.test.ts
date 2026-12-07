@@ -1,4 +1,9 @@
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import type { SkillProvider } from "@deepseek-ai/dsh-skill";
+import { flushTurns } from "../../nested-skill/test-support.js";
 import { createNanoFlowTool } from "./nano-flow.js";
 import { createNestedSkillTool } from "./nested-skill.js";
 import { createOfficeSkillsTool } from "./office-skills.js";
@@ -11,15 +16,20 @@ describe("nested-skill tool", () => {
   const toolContext = () => {
     const providerNames: string[] = [];
     const observers: ((...args: unknown[]) => void)[] = [];
+    const invalidate = vi.fn();
+    let provider: SkillProvider | undefined;
     const ctx = {
       logger: { warn: vi.fn() },
       get: () => undefined,
       skills: {
-        registerProvider: (create: (control: object) => { name: string }) => {
-          const provider = create({ signal: new AbortController().signal, invalidate: () => {} });
-          providerNames.push(provider.name);
+        registerProvider: (
+          create: (control: { signal: AbortSignal; invalidate: () => void }) => SkillProvider,
+        ) => {
+          const created = create({ signal: new AbortController().signal, invalidate });
+          provider = created;
+          providerNames.push(created.name);
           return () => {
-            providerNames.splice(providerNames.indexOf(provider.name), 1);
+            providerNames.splice(providerNames.indexOf(created.name), 1);
           };
         },
       },
@@ -31,7 +41,7 @@ describe("nested-skill tool", () => {
         };
       },
     };
-    return { ctx, providerNames, observers };
+    return { ctx, providerNames, observers, invalidate, provider: () => provider };
   };
 
   it("declares the catalog entry and registers a provider on apply", () => {
@@ -47,19 +57,35 @@ describe("nested-skill tool", () => {
     expect(observers).toHaveLength(0);
   });
 
-  it("only reacts to edit/write observations", () => {
-    const tool = createNestedSkillTool({ watch: false });
-    const { ctx, observers } = toolContext();
-    const dispose = tool.apply(ctx as never);
-    const handler = observers[0];
-    expect(() =>
-      handler?.({ displayPath: "C:/x/.agents/a" }, undefined, { name: "read" }),
-    ).not.toThrow();
-    expect(() =>
-      handler?.({ displayPath: "C:/x/.agents/a" }, undefined, { name: "edit" }),
-    ).not.toThrow();
-    expect(() => handler?.({ displayPath: "C:/x/.agents/a" }, undefined, undefined)).not.toThrow();
-    dispose();
+  it("invalidates only on edit/write observations inside a scanned root", async () => {
+    const project = await mkdtemp(join(tmpdir(), "dsh-nested-tool-"));
+    try {
+      await mkdir(join(project, ".git"), { recursive: true });
+      await mkdir(join(project, ".agents"), { recursive: true });
+      const tool = createNestedSkillTool({ watch: false, includeUserRoots: false });
+      const { ctx, observers, invalidate, provider } = toolContext();
+      const dispose = tool.apply(ctx as never);
+      await provider()?.list({ cwd: project });
+
+      const handler = observers[0];
+      const inside = { displayPath: join(project, ".agents", "a", "SKILL.md") };
+
+      handler?.(inside, undefined, { name: "read" });
+      handler?.(inside, undefined, undefined);
+      await flushTurns();
+      expect(invalidate).not.toHaveBeenCalled();
+
+      handler?.(inside, undefined, { name: "edit" });
+      await flushTurns();
+      expect(invalidate).toHaveBeenCalledTimes(1);
+
+      handler?.(inside, undefined, { name: "write" });
+      await flushTurns();
+      expect(invalidate).toHaveBeenCalledTimes(2);
+      dispose();
+    } finally {
+      await rm(project, { recursive: true, force: true });
+    }
   });
 });
 

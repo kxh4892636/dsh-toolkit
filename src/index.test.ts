@@ -6,6 +6,7 @@ import { apply, Config, inject, name, TOOL_IDS } from "./index.js";
 import { TOOLKIT_NANO_FLOW_NOTES_PATH, TOOLKIT_STATE_PATH } from "./contract.js";
 import { NANO_FLOW_SERVICE } from "./host/nano-flow-facade.js";
 import { serviceOf } from "./host/services.js";
+import { getCompactionBridge } from "./nano-flow/assembly/compaction-bridge.js";
 import { makeHarness, tempDir, post, enable, workspaces } from "./index.test-support.js";
 
 afterEach(async () => {
@@ -356,5 +357,89 @@ describe("toolkit plugin entry", () => {
     expect(() =>
       apply(ctx as never, { stateFile: join(tmpdir(), "x", "state.json") }),
     ).not.toThrow();
+  });
+
+  it("mounts only the compaction bridge when compactBridgeOnly is true", async () => {
+    const compactNow = vi.fn(async () => ({ ok: true }));
+    const disposers: (() => void)[] = [];
+    const routes = new Map<string, unknown>();
+    const provided: Record<string, unknown> = {};
+    const ctx = {
+      logger: { warn: vi.fn(), info: vi.fn() },
+      get: (key: string) => (key === "compaction" ? { compactNow } : undefined),
+      provide: (key: string, value: unknown) => {
+        provided[key] = value;
+      },
+      effect: (callback: () => (() => void) | void) => {
+        const dispose = callback();
+        if (typeof dispose === "function") disposers.push(dispose);
+      },
+      inject: (deps: string[], callback: (child: unknown) => void) => {
+        if (deps.includes("compaction")) callback(ctx);
+      },
+    };
+    apply(ctx as never, { compactBridgeOnly: true });
+    expect(routes.size).toBe(0);
+    expect(provided[NANO_FLOW_SERVICE]).toBeUndefined();
+    const bridge = getCompactionBridge();
+    expect(bridge).toBeDefined();
+    await bridge?.({ id: "agent-1" }, new AbortController().signal);
+    expect(compactNow).toHaveBeenCalledOnce();
+    for (const dispose of disposers) dispose();
+    expect(getCompactionBridge()).toBeUndefined();
+  });
+
+  it("mounts only the nano-flow preset half when nanoFlowOnly is true", () => {
+    const registeredTools: string[] = [];
+    const registeredSections: string[] = [];
+    const disposers: (() => void)[] = [];
+    const provided: Record<string, unknown> = {};
+    const toolsService = {
+      register: (tool: { name: string }) => {
+        registeredTools.push(tool.name);
+        return () => {};
+      },
+    };
+    const systemPrompt = {
+      section: (spec: { name: string }) => {
+        registeredSections.push(spec.name);
+        return () => {};
+      },
+      context: () => () => {},
+    };
+    const services: Record<string, unknown> = {
+      tools: toolsService,
+      systemPrompt,
+    };
+    const ctx = {
+      logger: { warn: vi.fn(), info: vi.fn() },
+      tools: toolsService,
+      systemPrompt,
+      get: (key: string) => services[key],
+      provide: (key: string, value: unknown) => {
+        provided[key] = value;
+      },
+      on: () => () => {},
+      effect: (callback: () => (() => void) | void) => {
+        const dispose = callback();
+        if (typeof dispose === "function") disposers.push(dispose);
+      },
+      inject: (deps: string[], callback: (child: unknown) => void) => {
+        if (deps.includes("tools") && deps.includes("systemPrompt")) callback(ctx);
+      },
+      skills: {
+        registerProvider: () => () => {},
+      },
+    };
+    apply(ctx as never, { nanoFlowOnly: true });
+    expect(provided[NANO_FLOW_SERVICE]).toBeUndefined();
+    expect(registeredSections).toEqual(["nano-flow:system"]);
+    expect(registeredTools.sort()).toEqual([
+      "nano_flow_bind",
+      "nano_flow_check",
+      "nano_flow_create",
+      "nano_flow_dream",
+    ]);
+    for (const dispose of disposers) dispose();
   });
 });

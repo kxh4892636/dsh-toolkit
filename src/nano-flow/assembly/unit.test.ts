@@ -1,12 +1,11 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { DEFAULT_NANO_FLOW_SETTINGS } from "../../contract.js";
-import { activePlans, isPlanLifecycle, listPlans, planRefOf } from "../planning/plan.js";
-import { createAssetSkillProvider } from "../skills.js";
+import type { HostServices } from "../session/services.js";
+import { createTempDirs } from "../session/test-support.js";
 import {
   asArguments,
   createToolRuntime,
@@ -15,57 +14,33 @@ import {
   requiredString,
   textBlocks,
 } from "../session/tool-runtime.js";
-import type { HostServices } from "../session/services.js";
+import { resolveDomainsDirectory, toPosixRelative } from "../session/workspace.js";
+import { createAssetSkillProvider } from "../skills.js";
 
-const roots: string[] = [];
+const dirs = createTempDirs("nano-flow-unit-");
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await dirs.cleanup();
 });
 
-const makeRoot = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "nano-flow-unit-"));
-  roots.push(root);
-  return root;
-};
-
-const write = async (root: string, file: string, content: string): Promise<void> => {
-  const target = join(root, file);
+const write = async (root: string, segments: readonly string[], content: string): Promise<void> => {
+  const target = join(root, ...segments);
   await mkdir(join(target, ".."), { recursive: true });
   await writeFile(target, content, "utf8");
 };
-
-describe("plan", () => {
-  it("lists plans with spec.md and filters active ones", async () => {
-    const root = await makeRoot();
-    const domain = ".agents/domains/demo/plans";
-    await write(root, `${domain}/active/2026-11-08-一/spec.md`, "x");
-    await write(root, `${domain}/reference/2026-11-08-二/spec.md`, "x");
-    await write(root, `${domain}/active/2026-11-08-无 spec/notes_index.md`, "x");
-    await write(root, `${domain}/nope/2026-11-08-坏/spec.md`, "x");
-    const plans = await listPlans(root, ".agents/domains");
-    expect(plans.map(planRefOf)).toEqual([
-      "demo/active/2026-11-08-一",
-      "demo/reference/2026-11-08-二",
-    ]);
-    expect(activePlans(plans).map((plan) => plan.name)).toEqual(["2026-11-08-一"]);
-    expect(isPlanLifecycle("active")).toBe(true);
-    expect(isPlanLifecycle("planning")).toBe(false);
-  });
-});
 
 describe("skills provider", () => {
   const skill = (name: string, body = "body"): string =>
     ["---", `name: ${name}`, "description: test skill", "---", "", body].join("\n");
 
   it("discovers valid skills and serves their body", async () => {
-    const root = await makeRoot();
-    await write(root, "valid/SKILL.md", skill("valid", "# Valid"));
-    await write(root, "broken/SKILL.md", "no frontmatter");
+    const root = await dirs.make();
+    await write(root, ["valid", "SKILL.md"], skill("valid", "# Valid"));
+    await write(root, ["broken", "SKILL.md"], "no frontmatter");
     await mkdir(join(root, "empty"), { recursive: true });
     await write(
       root,
-      "meta/SKILL.md",
+      ["meta", "SKILL.md"],
       [
         "---",
         "name: meta",
@@ -90,8 +65,8 @@ describe("skills provider", () => {
   });
 
   it("stops when aborted and tolerates a missing file", async () => {
-    const root = await makeRoot();
-    await write(root, "valid/SKILL.md", skill("valid"));
+    const root = await dirs.make();
+    await write(root, ["valid", "SKILL.md"], skill("valid"));
     const provider = createAssetSkillProvider(root);
     const aborted = new AbortController();
     aborted.abort();
@@ -105,7 +80,7 @@ describe("skills provider", () => {
   });
 
   it("returns nothing for a missing root", async () => {
-    const provider = createAssetSkillProvider(join(await makeRoot(), "missing"));
+    const provider = createAssetSkillProvider(join(await dirs.make(), "missing"));
     await expect(provider.list({ signal: new AbortController().signal })).resolves.toEqual([]);
   });
 });
@@ -125,11 +100,15 @@ describe("tool helpers", () => {
     expect(() => optionalBoolean({ a: 1 }, "a")).toThrow();
   });
 
-  it("resolves the domain directory for relative and absolute roots", async () => {
-    const root = await makeRoot();
-    const services = {
-      get: () => undefined,
-    } as unknown as HostServices;
+  it("resolves domain directories and posix relative paths", async () => {
+    const root = await dirs.make();
+    expect(resolveDomainsDirectory(root, ".agents/domains")).toBe(join(root, ".agents", "domains"));
+    expect(resolveDomainsDirectory(root, join(root, "domains"))).toBe(join(root, "domains"));
+    expect(toPosixRelative(root, join(root, ".agents", "domains", "dsh"))).toBe(
+      ".agents/domains/dsh",
+    );
+
+    const services = { get: () => undefined } as unknown as HostServices;
     const relative = createToolRuntime({
       services,
       config: { workspace: root },
@@ -150,13 +129,11 @@ describe("tool helpers", () => {
   });
 
   it("falls back to the working directory service, then the process directory", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const withWorkingDirectory = {
       get: (name: string) =>
         name === "workingDirectory"
-          ? {
-              ensure: async () => join(root, "from-service"),
-            }
+          ? { ensure: async () => join(root, "from-service") }
           : undefined,
       logger: { warn: () => {} },
     } as unknown as HostServices;

@@ -1,7 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile, appendFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative } from "node:path";
-import { asRecord, isRecord } from "../../shared/record.js";
+import { appendFile, mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+import { NANO_FLOW_PRESET_ID } from "../../contract.js";
+import { asRecord } from "../../shared/record.js";
 
 /** Plan 轨迹文件名：与 spec.md 同级。 */
 const PLAN_LOG_FILE = "log.jsonl";
@@ -13,13 +14,10 @@ const ARG_LIMIT = 4096;
 const RESULT_LIMIT = 4096;
 
 /** 单轮 assistant 文本上限（字节）。 */
-export const ASSISTANT_LIMIT = 8192;
+const ASSISTANT_LIMIT = 8192;
 
-/** 单轮 user 文本上限（字节）；上下文重置会把整段 seed 当 user 消息写进来。 */
+/** 单轮 user 文本上限（字节）；防止超长输入或粘贴撑爆轨迹日志。 */
 export const USER_LIMIT = 8192;
-
-/** 绑定表文件名。 */
-export const BINDINGS_FILE = "nano-flow-plan-bindings.json";
 
 /** 会话里的一条工具调用摘要。 */
 interface CompactTool {
@@ -56,49 +54,6 @@ export interface SessionHeader {
   readonly boundAt: string;
 }
 
-/** 一条绑定。 */
-export interface PlanBinding {
-  readonly planPath: string;
-  readonly cwd: string;
-  readonly boundAt: string;
-}
-
-/** 绑定表：sessionId → 绑定。 */
-export type BindingTable = Record<string, PlanBinding>;
-
-/** 判断一个绝对路径是不是可用的 Plan 目录（测试可注入）。 */
-export type DirectoryExists = (directory: string) => boolean;
-
-/**
- * 解析绑定指向的 Plan 目录。
- *
- * 绝对 `planPath` 直接用；相对路径优先绑定时的 `cwd`（换机器或迁移后可能已不存在），
- * 该目录不在了再退回当前工作区。
- * @param binding - 绑定条目。
- * @param workspace - 当前工作区根。
- * @param exists - 目录存在性判断。
- * @returns Plan 目录的绝对路径（不保证存在）。
- */
-export const resolvePlanDirectory = (
-  binding: PlanBinding,
-  workspace: string,
-  exists: DirectoryExists = existsSync,
-): string => {
-  if (isAbsolute(binding.planPath)) return binding.planPath;
-  const bound = binding.cwd === "" ? undefined : join(binding.cwd, binding.planPath);
-  if (bound !== undefined && exists(bound)) return bound;
-  return join(workspace, binding.planPath);
-};
-
-/**
- * 删掉绑定表里宿主已不存在的会话。
- * @param table - 当前绑定表。
- * @param alive - 仍然存在的会话 id。
- * @returns 只含存活会话的新表。
- */
-export const pruneBindings = (table: BindingTable, alive: ReadonlySet<string>): BindingTable =>
-  Object.fromEntries(Object.entries(table).filter(([sessionId]) => alive.has(sessionId)));
-
 /** 截断文本；`bytes` 是原文 UTF-8 字节数。 */
 export const truncateText = (
   text: string,
@@ -124,58 +79,71 @@ interface ContentBlock {
   readonly name?: string;
 }
 
+interface ToolCallEntry {
+  readonly name: string;
+  readonly arguments: string;
+}
+
+interface ToolResultEntry {
+  readonly text: string;
+  readonly isError: boolean;
+}
+
+interface TurnDraft {
+  readonly users: string[];
+  readonly assistants: string[];
+  readonly calls: Map<string, ToolCallEntry>;
+  readonly results: Map<string, ToolResultEntry>;
+  usage: Record<string, number>;
+  first: number;
+  last: number;
+  startedAt: number | undefined;
+  endedAt: number | undefined;
+}
+
 const blocksOf = (content: unknown): readonly ContentBlock[] =>
   Array.isArray(content) ? (content as readonly ContentBlock[]) : [];
 
 /** 取内容块里的全部文本（按块顺序、换行连接）。 */
-export const textOf = (content: unknown): string =>
+const textOf = (content: unknown): string =>
   blocksOf(content)
     .filter((block) => block.type === "text" && typeof block.text === "string")
     .map((block) => block.text)
     .join("\n");
 
-/**
- * 把一轮里的事件压成一条 compact 记录。
- * @param sessionId - 会话 id。
- * @param turn - 轮次号。
- * @param events - 该轮的已提交事件（含 turn/start 与 turn/end）。
- * @returns 记录；没有可识别内容时返回 `null`。
- */
-export const buildTurnRecord = (options: {
-  readonly sessionId: string;
-  readonly turn: number;
-  readonly events: readonly SessionEventLike[];
-}): CompactTurn | null => {
-  const { sessionId, turn } = options;
-  const users: string[] = [];
-  const assistants: string[] = [];
-  const calls = new Map<string, { name: string; arguments: string }>();
-  const results = new Map<string, { text: string; isError: boolean }>();
-  let usage: Record<string, number> = {};
-  let first = Number.POSITIVE_INFINITY;
-  let last = -1;
-  let startedAt: number | undefined;
-  let endedAt: number | undefined;
-  for (const event of options.events) {
+/** 归集一轮里的用户文本、助手文本、工具调用/结果、用量与 seq/时间边界。 */
+const collectTurnDraft = (events: readonly SessionEventLike[]): TurnDraft => {
+  const draft: TurnDraft = {
+    users: [],
+    assistants: [],
+    calls: new Map(),
+    results: new Map(),
+    usage: {},
+    first: Number.POSITIVE_INFINITY,
+    last: -1,
+    startedAt: undefined,
+    endedAt: undefined,
+  };
+  for (const event of events) {
     if (typeof event.seq === "number") {
-      first = Math.min(first, event.seq);
-      last = Math.max(last, event.seq);
+      draft.first = Math.min(draft.first, event.seq);
+      draft.last = Math.max(draft.last, event.seq);
     }
-    if (event.type === "turn/start") startedAt = event.time;
-    if (event.type === "turn/end") endedAt = event.time;
+    if (event.type === "turn/start") draft.startedAt = event.time;
+    if (event.type === "turn/end") draft.endedAt = event.time;
     const data = asRecord(event.data);
     if (event.type === "user/message") {
       const text = textOf(data["content"]);
-      if (text !== "") users.push(text);
+      if (text !== "") draft.users.push(text);
       continue;
     }
     if (event.type === "assistant/message") {
       const message = asRecord(data["message"]);
       const text = textOf(message["content"]);
-      if (text !== "") assistants.push(text);
+      if (text !== "") draft.assistants.push(text);
       const rawUsage = data["usage"];
       if (typeof rawUsage === "object" && rawUsage !== null) {
-        usage = Object.fromEntries(
+        draft.usage = Object.fromEntries(
           Object.entries(rawUsage as Record<string, unknown>).filter(
             (entry): entry is [string, number] => typeof entry[1] === "number",
           ),
@@ -186,7 +154,7 @@ export const buildTurnRecord = (options: {
     if (event.type === "tool/call") {
       const callId = typeof data["callId"] === "string" ? data["callId"] : undefined;
       if (callId !== undefined) {
-        calls.set(callId, {
+        draft.calls.set(callId, {
           name: typeof data["name"] === "string" ? data["name"] : "unknown",
           arguments: typeof data["arguments"] === "string" ? data["arguments"] : "",
         });
@@ -203,14 +171,21 @@ export const buildTurnRecord = (options: {
             ? message["toolCallId"]
             : undefined;
       if (callId !== undefined) {
-        results.set(callId, {
+        draft.results.set(callId, {
           text: textOf(message["content"]),
           isError: message["isError"] === true,
         });
       }
     }
   }
-  if (users.length === 0 && assistants.length === 0 && calls.size === 0) return null;
+  return draft;
+};
+
+/** 把归集好的工具调用与结果配对并截断为 `CompactTool[]`。 */
+const buildCompactTools = (
+  calls: ReadonlyMap<string, ToolCallEntry>,
+  results: ReadonlyMap<string, ToolResultEntry>,
+): readonly CompactTool[] => {
   const tools: CompactTool[] = [];
   for (const [callId, call] of calls) {
     const result = results.get(callId);
@@ -225,10 +200,28 @@ export const buildTurnRecord = (options: {
       resultBytes: output.bytes,
     });
   }
-  const assistant = truncateText(assistants.join("\n\n"), ASSISTANT_LIMIT);
-  const user = truncateText(users.join("\n\n"), USER_LIMIT);
-  const startMs = startedAt ?? (Number.isFinite(first) ? options.events[0]?.time : undefined);
-  const endMs = endedAt ?? options.events[options.events.length - 1]?.time;
+  return tools;
+};
+
+/**
+ * 把一轮里的事件压成一条 compact 记录。
+ * @param options - 会话 id、轮次号与该轮事件。
+ * @returns 记录；没有可识别内容时返回 `null`。
+ */
+export const buildTurnRecord = (options: {
+  readonly sessionId: string;
+  readonly turn: number;
+  readonly events: readonly SessionEventLike[];
+}): CompactTurn | null => {
+  const { sessionId, turn, events } = options;
+  const draft = collectTurnDraft(events);
+  if (draft.users.length === 0 && draft.assistants.length === 0 && draft.calls.size === 0) {
+    return null;
+  }
+  const assistant = truncateText(draft.assistants.join("\n\n"), ASSISTANT_LIMIT);
+  const user = truncateText(draft.users.join("\n\n"), USER_LIMIT);
+  const startMs = draft.startedAt ?? (Number.isFinite(draft.first) ? events[0]?.time : undefined);
+  const endMs = draft.endedAt ?? events[events.length - 1]?.time;
   return {
     type: "turn",
     v: 1,
@@ -238,9 +231,9 @@ export const buildTurnRecord = (options: {
     endedAt: new Date(endMs ?? startMs ?? 0).toISOString(),
     user: user.text,
     assistant: assistant.text,
-    tools,
-    usage,
-    seq: [Number.isFinite(first) ? first : 0, Math.max(last, 0)],
+    tools: buildCompactTools(draft.calls, draft.results),
+    usage: draft.usage,
+    seq: [Number.isFinite(draft.first) ? draft.first : 0, Math.max(draft.last, 0)],
   };
 };
 
@@ -279,7 +272,7 @@ export const groupByTurn = (
 export const isNanoFlowPreset = (events: readonly SessionEventLike[]): boolean => {
   for (const event of events) {
     if (event.type !== "agent-preset/selected") continue;
-    if (asRecord(event.data)["agentPreset"] === "nano-flow") return true;
+    if (asRecord(event.data)["agentPreset"] === NANO_FLOW_PRESET_ID) return true;
   }
   return false;
 };
@@ -289,65 +282,6 @@ export const appendJsonLine = async (file: string, value: unknown): Promise<void
   await mkdir(dirname(file), { recursive: true });
   await appendFile(file, `${JSON.stringify(value)}\n`, "utf8");
 };
-
-/** 解析绑定表文本；损坏或形状不对时返回空表。 */
-const parseBindings = (raw: string): BindingTable => {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return isRecord(parsed) ? (parsed as BindingTable) : {};
-  } catch {
-    return {};
-  }
-};
-
-/** 读取绑定表；文件缺失或损坏时返回空表。 */
-export const readBindings = async (file: string): Promise<BindingTable> => {
-  try {
-    return parseBindings(await readFile(file, "utf8"));
-  } catch {
-    return {};
-  }
-};
-
-/** 同步读取绑定表；文件缺失或损坏时返回空表（宿主路由是同步返回快照的）。 */
-export const readBindingsSync = (file: string): BindingTable => {
-  try {
-    return parseBindings(readFileSync(file, "utf8"));
-  } catch {
-    return {};
-  }
-};
-
-/** 写回绑定表（先建目录）。 */
-export const writeBindings = async (file: string, table: BindingTable): Promise<void> => {
-  await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, `${JSON.stringify(table, null, 2)}\n`, "utf8");
-};
-
-/**
- * 轮转时继承旧会话的 Plan：查绑定表里旧会话的 planPath，返回仍存在的 Plan 目录。
- * 与工作区有几个 active Plan 无关；旧会话无绑定或目录已不存在时返回 undefined。
- * @param table - 绑定表。
- * @param previousSessionId - 被轮转的旧会话 id。
- * @param workspace - 工作区根。
- * @param exists - 目录存在性判断（测试可注入）。
- * @returns 绝对 Plan 目录，或 undefined。
- */
-export const inheritedPlanDirectory = (
-  table: BindingTable,
-  previousSessionId: string,
-  workspace: string,
-  exists: DirectoryExists = existsSync,
-): string | undefined => {
-  const binding = table[previousSessionId];
-  if (binding === undefined) return undefined;
-  const directory = resolvePlanDirectory(binding, workspace, exists);
-  return exists(directory) ? directory : undefined;
-};
-
-/** 解析 Plan 目录的相对路径（相对工作区，正斜杠）。 */
-export const planRelativePath = (workspace: string, planDirectory: string): string =>
-  relative(workspace, planDirectory).replaceAll("\\", "/");
 
 /** 定位 Plan 目录下的 log.jsonl。 */
 export const planLogPath = (planDirectory: string): string => join(planDirectory, PLAN_LOG_FILE);

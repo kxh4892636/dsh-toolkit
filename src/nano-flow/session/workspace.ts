@@ -1,3 +1,5 @@
+import { isAbsolute, join, relative } from "node:path";
+
 /**
  * 解析当前工作区根目录。
  *
@@ -15,3 +17,11 @@ export const resolveWorkspace = (options: {
   if (options.sessionCwd !== undefined && options.sessionCwd !== "") return options.sessionCwd;
   return options.fallback;
 };
+
+/** 解析领域根路径（相对路径基于工作区根拼接，绝对路径原样返回）。 */
+export const resolveDomainsDirectory = (workspace: string, domainRoot: string): string =>
+  isAbsolute(domainRoot) ? domainRoot : join(workspace, domainRoot);
+
+/** 计算相对工作区根的正斜杠路径。 */
+export const toPosixRelative = (workspace: string, target: string): string =>
+  relative(workspace, target).replaceAll("\\", "/");

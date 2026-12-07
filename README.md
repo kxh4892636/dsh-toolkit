@@ -5,13 +5,13 @@
 
 当前工具:
 
-| 工具 id         | 名称                      | 默认 | 作用                                                         |
-| --------------- | ------------------------- | ---- | ------------------------------------------------------------ |
-| `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`(内建一层形态之外)   |
-| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office / office-* 技能(provider `dsh-office`) |
+| 工具 id         | 名称                      | 默认 | 作用                                                                                        |
+| --------------- | ------------------------- | ---- | ------------------------------------------------------------------------------------------- |
+| `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`(内建一层形态之外)                                  |
+| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office / office-* 技能(provider `dsh-office`)                                |
+| `nano-flow`     | Nano Flow 预设            | 关   | 在预设选择器注册「Nano Flow」预设(固定提示词、工具、随包 skill、Note 面板、Plan 日志与轮转) |
 
-另有一个 **Agent 预设 `nano-flow`**(不是面板开关):安装本插件后预设选择器里多出"Nano Flow",
-只有选中它的会话才挂载 Nano Flow 的提示词,工具与 skill.
+打开 `nano-flow` 开关后预设选择器里才会出现"Nano Flow",只有选中它的会话才挂载 Nano Flow 的提示词,工具与 skill.
 
 ## 安装
 
@@ -81,16 +81,16 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
 
 开关右侧的箭头按钮(`Nano Flow 设置`)只在开关打开时出现,点开是上限与轮转阈值的下拉面板.
 
-挂载后会话里多出五样东西:
+挂载后会话里多出六样东西:
 
-| 类别       | 内容                                                                                                                                                                              |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 固定提示词 | `prompts/system.md` 与 `.agents/domains/GUIDE.md` 的当前快照拼接, 作为系统提示词段 `order: 1` 注入                                                                                |
-| 每轮提示词 | `prompts/user.md`, 作为运行时上下文在每轮第一次 pre-step 后追加; 不冒充用户消息, UI 以 context 卡片显示                                                                           |
-| 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan) 与 `nano_flow_check`(校验 + 自动修复 + 生成全部索引)                                      |
-| skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`hallmark`,`code-spec`,`code-implement`,`learning`,`ponytail`,`ponytail-audit`,`ponytail-review`,`show-me`,`pretty-doc` |
-| Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由     |
-| Plan 日志  | 已绑定会话每轮把 `<plan>/log.jsonl` 追加一条 compact 轨迹(user/assistant/工具摘要/usage/seq), 绑定表在 `$DSH_HOME/toolkit/nano-flow-plan-bindings.json`                           |
+| 类别       | 内容                                                                                                                                                                                          |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 固定提示词 | `prompts/system.md` 与 `.agents/domains/GUIDE.md` 的当前快照拼接, 作为系统提示词段 `order: 1` 注入                                                                                            |
+| 每轮提示词 | `prompts/user.md`, 作为运行时上下文在每轮第一次 pre-step 后追加; 不冒充用户消息, UI 以 context 卡片显示                                                                                       |
+| 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan)、`nano_flow_check`(校验 + 自动修复 + 生成全部索引) 与 `nano_flow_dream`(按游标扫描新 turn 与推进游标) |
+| skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`dream`,`hallmark`,`code-spec`,`code-implement`,`learning`,`ponytail`,`ponytail-audit`,`ponytail-review`,`show-me`,`pretty-doc`     |
+| Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由                 |
+| Plan 日志  | 已绑定会话每轮把 `<plan>/log.jsonl` 追加一条 compact 轨迹(user/assistant/工具摘要/usage/seq), 绑定表在 `$DSH_HOME/toolkit/nano-flow-plan-bindings.json`                                       |
 
 `pretty-doc` 只可手调：把素材写成飞书文档；画板走 diagram-design 的 SVG，嵌入前用 `scripts/larkify_svg.py` 内联样式（飞书画板不认 CSS，ADR 017）。
 
@@ -165,6 +165,8 @@ metadata:
   同时生成/更新 `CONTEXT-MAP.md`、`questions/index.md`、`adr/index.md`、`workflows/index.md`、
   `notes_index.md` 与 spec 的 `## 追踪 Note`。可用 `domain` / `plan` 缩小范围，`strict=false`
   把旧格式文档记为警告并跳过。**check 不写 Plan 绑定**。
+- `nano_flow_dream`：dream 会话专用工具。`action=scan` 按「Plan + 会话」游标扫描 `log.jsonl`，
+  只列出游标之后的新 turn；`action=mark` 在 `nano_flow_check` 与 `git commit` 成功后推进游标（只进不退）。
 - 确定性自动修复（结果进「已自动修复 N 项」，只报不改的仍进 errors）：spec 状态按 note 派生、
   name 与文件名不一致时对齐并联动 `related_noted`、非 blocked 的 note 去掉 `reason`、
   多行头字段折成单行、域下缺 `questions/` 时建目录。
@@ -274,13 +276,16 @@ metadata:
 
 浏览器半通过连接服务的同源路由读写开关(`ctx.connection.fetch.register`,已鉴权):
 
-| 路由                 | 方法 | 请求              | 响应                                               |
-| -------------------- | ---- | ----------------- | -------------------------------------------------- |
-| `/api/toolkit/state` | GET  | -                 | `{ tools: [{ id, title, description, enabled }] }` |
-| `/api/toolkit/state` | POST | `{ id, enabled }` | 同上(切换后的目录)                                 |
+| 路由                           | 方法 | 请求                    | 响应                                               |
+| ------------------------------ | ---- | ----------------------- | -------------------------------------------------- |
+| `/api/toolkit/state`           | GET  | -                       | `{ tools: [{ id, title, description, enabled }] }` |
+| `/api/toolkit/state`           | POST | `{ id, enabled }`       | 同上(切换后的目录)                                 |
+| `/api/toolkit/nano-flow`       | GET  | -                       | `{ settings }`                                     |
+| `/api/toolkit/nano-flow`       | POST | `{ patch }`             | 同上(保存后的完整设置)                             |
+| `/api/toolkit/nano-flow/notes` | GET  | query `?sessionId=<id>` | `{ snapshot \| null }`                             |
 
 错误体为 `{ error, message }`:`invalid-body`(400),`unknown-tool`(400),
-`invalid-settings`(400),`internal`(500),`unsupported-host`(501).
+`invalid-settings`(400),`internal`(500).
 
 ## 兼容性
 

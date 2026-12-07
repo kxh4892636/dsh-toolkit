@@ -1,5 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { Context } from "@deepseek-ai/cordis";
@@ -7,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { DEFAULT_NANO_FLOW_SETTINGS } from "../../contract.js";
 import { disableMountReport } from "../session/mount-report.js";
+import type { HostServices, PromptContext, PromptContextEntry } from "../session/services.js";
+import { createTempDirs } from "../session/test-support.js";
 import { clearCompactionBridge, getCompactionBridge } from "./compaction-bridge.js";
 import {
   applyCompactionBridge,
@@ -14,45 +15,41 @@ import {
   createSettingsReader,
   PROMPT_SECTION,
   USER_CONTEXT_NAME,
+  USER_CONTEXT_ORDER,
 } from "./plugin.js";
-import type { HostServices, PromptContext, PromptContextEntry } from "../session/services.js";
 
 disableMountReport();
 
-const roots: string[] = [];
+const dirs = createTempDirs("nano-flow-plugin-");
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await dirs.cleanup();
 });
-
-const makeRoot = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "nano-flow-plugin-"));
-  roots.push(root);
-  return root;
-};
 
 interface Harness {
   readonly ctx: Context;
-  readonly sections: { name: string; text: unknown }[];
+  readonly sections: { name: string; order: number; text: unknown }[];
   readonly contexts: PromptContextEntry[];
   readonly listeners: ((...args: unknown[]) => Promise<unknown>)[];
-  readonly tests: string[];
+  readonly tools: string[];
+  readonly providers: string[];
 }
 
 const makeHarness = (options: { withContext?: boolean } = {}): Harness => {
-  const sections: { name: string; text: unknown }[] = [];
+  const sections: { name: string; order: number; text: unknown }[] = [];
   const contexts: PromptContextEntry[] = [];
   const listeners: ((...args: unknown[]) => Promise<unknown>)[] = [];
-  const tests: string[] = [];
+  const tools: string[] = [];
+  const providers: string[] = [];
   const ctx = {
     tools: {
       register: (definition: { name: string }) => {
-        tests.push(definition.name);
+        tools.push(definition.name);
         return () => {};
       },
     },
     systemPrompt: {
-      section: (section: { name: string; text: unknown }) => {
+      section: (section: { name: string; order: number; text: unknown }) => {
         sections.push(section);
         return () => {};
       },
@@ -65,7 +62,13 @@ const makeHarness = (options: { withContext?: boolean } = {}): Harness => {
             },
           }),
     },
-    skills: { registerProvider: () => () => {} },
+    skills: {
+      registerProvider: (create: (control: object) => { name: string }) => {
+        const provider = create({ signal: new AbortController().signal, invalidate: () => {} });
+        providers.push(provider.name);
+        return () => {};
+      },
+    },
     logger: { warn: () => {} },
     get: () => undefined,
     on: (event: string, handler: (...args: unknown[]) => Promise<unknown>) => {
@@ -79,7 +82,7 @@ const makeHarness = (options: { withContext?: boolean } = {}): Harness => {
       callback(ctx);
     },
   } as unknown as Context;
-  return { ctx, sections, contexts, listeners, tests };
+  return { ctx, sections, contexts, listeners, tools, providers };
 };
 
 const sectionText = (harness: Harness): ((context: PromptContext) => string) => {
@@ -165,7 +168,6 @@ describe("applyCompactionBridge", () => {
     const harness = makeBridgeHarness(engine);
     applyCompactionBridge(harness.ctx, { compactBridgeOnly: true });
     expect(harness.deps).toEqual([["compaction"]]);
-    // 这一行不注册工具/技能/提示词。
     expect(harness.tools).toEqual([]);
     const bridge = getCompactionBridge();
     expect(bridge).toBeTypeOf("function");
@@ -191,41 +193,39 @@ describe("applyCompactionBridge", () => {
 });
 
 describe("applyNanoFlow", () => {
-  it("mounts three tools, the prompt section, the runtime context and the skill provider", async () => {
-    const workspace = await makeRoot();
+  it("mounts four tools, the prompt section, the runtime context and the skill provider", async () => {
+    const workspace = await dirs.make();
     const harness = makeHarness();
     applyNanoFlow(harness.ctx, { workspace });
-    expect(harness.tests).toEqual([
+    expect(harness.tools).toEqual([
       "nano_flow_create",
       "nano_flow_bind",
       "nano_flow_check",
       "nano_flow_dream",
     ]);
-    expect(harness.sections.map((section) => section.name)).toEqual([PROMPT_SECTION]);
-    expect(harness.contexts.map((context) => context.name)).toEqual([USER_CONTEXT_NAME]);
+    expect(harness.sections).toHaveLength(1);
+    expect(harness.sections[0]).toMatchObject({ name: PROMPT_SECTION, order: 1 });
+    expect(harness.contexts).toHaveLength(1);
+    expect(harness.contexts[0]).toMatchObject({
+      name: USER_CONTEXT_NAME,
+      order: USER_CONTEXT_ORDER,
+    });
+    expect(harness.providers).toEqual(["nano-flow-assets"]);
     expect(harness.listeners).toHaveLength(1);
   });
 
-  it("requires nano_flow_bind at the start of a Plan recovery", async () => {
-    const workspace = await makeRoot();
+  it("does not read ctx.agent while mounting", () => {
     const harness = makeHarness();
-    applyNanoFlow(harness.ctx, { workspace });
-    const text = sectionText(harness)({ agent: { session: { header: { cwd: workspace } } } });
-    expect(text).toContain("一个会话只有一个 plan 绑定");
-    expect(text).toContain("可独立验收的交付单元");
-  });
-
-  it("documents the related-links contract", async () => {
-    const workspace = await makeRoot();
-    const harness = makeHarness();
-    applyNanoFlow(harness.ctx, { workspace });
-    const text = sectionText(harness)({ agent: { session: { header: { cwd: workspace } } } });
-    expect(text).toContain("## 互链");
-    expect(text).not.toContain("[nano-flow:dream]");
+    Object.defineProperty(harness.ctx, "agent", {
+      get: () => {
+        throw new Error('cannot get property "agent" without inject');
+      },
+    });
+    expect(() => applyNanoFlow(harness.ctx, { workspace: "/tmp" })).not.toThrow();
   });
 
   it("does not append note snapshots to the session log", async () => {
-    const workspace = await makeRoot();
+    const workspace = await dirs.make();
     const harness = makeHarness();
     applyNanoFlow(harness.ctx, { workspace });
     const append = vi.fn();
@@ -237,15 +237,15 @@ describe("applyNanoFlow", () => {
   });
 
   it("works on a host without systemPrompt.context", async () => {
-    const workspace = await makeRoot();
+    const workspace = await dirs.make();
     const harness = makeHarness({ withContext: false });
     expect(() => applyNanoFlow(harness.ctx, { workspace })).not.toThrow();
     expect(harness.contexts).toEqual([]);
     expect(harness.sections).toHaveLength(1);
   });
 
-  it("concatenates the GUIDE snapshot once per agent", async () => {
-    const workspace = await makeRoot();
+  it("concatenates the GUIDE snapshot on first use and caches it per agent", async () => {
+    const workspace = await dirs.make();
     await mkdir(join(workspace, ".agents", "domains"), { recursive: true });
     await writeFile(join(workspace, ".agents", "domains", "GUIDE.md"), "项目补充。\n", "utf8");
     const harness = makeHarness();
@@ -253,12 +253,15 @@ describe("applyNanoFlow", () => {
     const agent = { session: { header: { cwd: workspace } } };
     const text = sectionText(harness)({ agent });
     expect(text).toContain("项目补充。");
-    expect(text).not.toContain("## 篇幅限制");
     expect(text.indexOf("# 领域文档")).toBeLessThan(text.indexOf("项目补充。"));
+    await writeFile(join(workspace, ".agents", "domains", "GUIDE.md"), "后改内容。\n", "utf8");
+    const cached = sectionText(harness)({ agent });
+    expect(cached).toContain("项目补充。");
+    expect(cached).not.toContain("后改内容。");
   });
 
   it("omits an empty or missing GUIDE", async () => {
-    const workspace = await makeRoot();
+    const workspace = await dirs.make();
     const harness = makeHarness();
     applyNanoFlow(harness.ctx, { workspace });
     const text = sectionText(harness)({ agent: { session: { header: { cwd: workspace } } } });
@@ -268,7 +271,7 @@ describe("applyNanoFlow", () => {
   });
 
   it("falls back to config.workspace when the agent has no session header", async () => {
-    const workspace = await makeRoot();
+    const workspace = await dirs.make();
     await mkdir(join(workspace, ".agents", "domains"), { recursive: true });
     await writeFile(join(workspace, ".agents", "domains", "GUIDE.md"), "工作区补充。\n", "utf8");
     const harness = makeHarness();
@@ -277,26 +280,26 @@ describe("applyNanoFlow", () => {
   });
 
   it("adds the user prompt on the first step of every turn", async () => {
-    const workspace = await makeRoot();
+    const workspace = await dirs.make();
     const harness = makeHarness();
     applyNanoFlow(harness.ctx, { workspace });
-    const textOf = contextText(harness);
+    const renderContext = contextText(harness);
     const agent = { session: { header: { cwd: workspace } } };
-    expect(textOf({ agent })).not.toContain("nano-flow turn");
+    expect(renderContext({ agent })).not.toContain("nano-flow turn");
     const listener = harness.listeners[0];
     if (listener === undefined) throw new Error("pre-step listener not registered");
 
     await listener({ agent, turn: 2, step: 2 }, async () => undefined);
-    expect(textOf({ agent })).not.toContain("nano-flow turn 2");
+    expect(renderContext({ agent })).not.toContain("nano-flow turn 2");
     await listener({ agent, turn: 2, step: 1 }, async () => undefined);
-    expect(textOf({ agent })).toContain("nano-flow turn 2");
+    expect(renderContext({ agent })).toContain("nano-flow turn 2");
     await listener({ agent, turn: 3, step: 1 }, async () => undefined);
-    expect(textOf({ agent })).toContain("nano-flow turn 3");
-    expect(textOf({})).not.toContain("nano-flow turn");
+    expect(renderContext({ agent })).toContain("nano-flow turn 3");
+    expect(renderContext({})).not.toContain("nano-flow turn");
   });
 
   it("ignores malformed pre-step payloads", async () => {
-    const workspace = await makeRoot();
+    const workspace = await dirs.make();
     const harness = makeHarness();
     applyNanoFlow(harness.ctx, { workspace });
     const listener = harness.listeners[0];

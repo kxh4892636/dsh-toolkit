@@ -1,3 +1,5 @@
+import { isRecord } from "../shared/record.js";
+
 /**
  * 宿主服务的最小结构性契约。
  *
@@ -5,12 +7,11 @@
  * 出处见注释；形状漂移会在真机验收时暴露，而不是在编译期。
  */
 
-/** 存活会话：这里只用到会话头。 */
-export interface HostSession {
-  /** 会话头：`cwd` 是工作区根，`agentPreset` 是创建时的预设 id。 */
+/** 存活会话：这里只用到会话头里的工作区路径。 */
+interface HostSession {
+  /** 会话头：`cwd` 是工作区根。 */
   readonly header?: {
     readonly cwd?: string;
-    readonly agentPreset?: string;
   };
 }
 
@@ -36,9 +37,5 @@ export const serviceOf = <T>(ctx: { get(key: string): unknown }, key: string): T
 
 /** 结构性判断：对象上是否存在给定方法。 */
 export const hasMethod = <T>(service: unknown, method: string): service is T => {
-  return (
-    typeof service === "object" &&
-    service !== null &&
-    typeof (service as Record<string, unknown>)[method] === "function"
-  );
+  return isRecord(service) && typeof service[method] === "function";
 };

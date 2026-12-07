@@ -20,6 +20,28 @@ type Pressure = {
 
 type EventLike = { type: string; seq?: number; data?: unknown };
 
+/** 一次等待：由注入的那一轮「跑完」来 resolve，取消时 reject 并出队。 */
+type Pending = { resolve: () => void; reject: (error: unknown) => void };
+
+interface HarnessOptions {
+  session?: ReturnType<typeof makeSession>;
+  meter?: boolean;
+  agents?: boolean;
+  /** 预设里是否登记了压缩桥。 */
+  bridge?: boolean;
+  seam?: boolean;
+  /** 注入第几轮时 throw：0 = 压缩前，1 = 压缩后。 */
+  failInjectAt?: number;
+  /** 第几次等待直接 reject（超时）：0 = 压缩前，1 = 压缩后。 */
+  timeoutAt?: number;
+  /** compactNow 抛出的错误。 */
+  compactError?: unknown;
+  /** 注入第几轮时挂住不结束：0 = 压缩前，1 = 压缩后；由 release() 放行。 */
+  holdInjectAt?: number;
+  /** 放行用户消息时 throw：验证后台链路只 warn、不产生未处理的 rejection。 */
+  failRelease?: boolean;
+}
+
 const signal = new AbortController().signal;
 
 afterEach(() => {
@@ -55,52 +77,55 @@ const makeSession = (
   };
 };
 
-/** 一次等待：由注入的那一轮「跑完」来 resolve，取消时 reject 并出队。 */
-type Pending = { resolve: () => void; reject: (error: unknown) => void };
-
-const makeHarness = (
-  options: {
-    session?: ReturnType<typeof makeSession>;
-    meter?: boolean;
-    agents?: boolean;
-    /** 预设里是否登记了压缩桥。 */
-    bridge?: boolean;
-    seam?: boolean;
-    /** 注入第几轮时 throw：0 = 压缩前，1 = 压缩后。 */
-    failInjectAt?: number;
-    /** 第几次等待直接 reject（超时）：0 = 压缩前，1 = 压缩后。 */
-    timeoutAt?: number;
-    /** compactNow 抛出的错误。 */
-    compactError?: unknown;
-    /** 注入第几轮时挂住不结束：0 = 压缩前，1 = 压缩后；由 release() 放行。 */
-    holdInjectAt?: number;
-    /** 放行用户消息时 throw：验证后台链路只 warn、不产生未处理的 rejection。 */
-    failRelease?: boolean;
-  } = {},
-) => {
-  const session = options.session ?? makeSession();
-  /** 四步的执行顺序，测试的主断言。 */
-  const steps: string[] = [];
-  let pressure: Pressure = { pressureTokens: 10, contextWindow: 1000 };
-  let seq = 1000;
-  let injected = 0;
+const createWaitSeam = (timeoutAt: number | undefined) => {
   let waits = 0;
   const pending: Pending[] = [];
-  /** 挂在半路的那次注入的放行开关；配合 {@link holdInjectAt} 使用。 */
-  let release: (() => void) | undefined;
-  const warn = vi.fn();
-  const engine = {
-    compactNow: vi.fn(async (_agent: unknown, _signal: AbortSignal) => {
-      steps.push("compact");
-      if (options.compactError !== undefined) throw options.compactError;
-      return null;
-    }),
+  const waitForTurnEnd = vi.fn(
+    ({ signal: outer }: { sessionId: string; signal: AbortSignal; timeoutMs: number }) => {
+      const index = waits;
+      waits += 1;
+      if (timeoutAt === index) return Promise.reject(new Error("wait timed out"));
+      return new Promise<void>((resolve, reject) => {
+        const drop = (): void => {
+          const at = pending.indexOf(entry);
+          if (at >= 0) pending.splice(at, 1);
+        };
+        const entry: Pending = {
+          resolve: () => {
+            drop();
+            resolve();
+          },
+          reject: (error: unknown) => {
+            drop();
+            reject(error);
+          },
+        };
+        pending.push(entry);
+        outer.addEventListener("abort", () => entry.reject(new Error("aborted")), { once: true });
+      });
+    },
+  );
+  return {
+    waitForTurnEnd,
+    resolveNext: (): boolean => {
+      const waiter = pending.shift();
+      waiter?.resolve();
+      return waiter !== undefined;
+    },
   };
-  // 桥＝预设内 `compactBridgeOnly` 那一行：把该 realm 的引擎封成 (agent, signal) 的函数。
-  if (options.bridge !== false) {
-    setCompactionBridge((agent, inner) => engine.compactNow(agent, inner));
-  }
-  const agent = { id: session.id };
+};
+
+const createPromptStub = (params: {
+  readonly session: ReturnType<typeof makeSession>;
+  readonly steps: string[];
+  readonly resolveNext: () => boolean;
+  readonly options: HarnessOptions;
+}) => {
+  const { session, steps, resolveNext, options } = params;
+  let seq = 1000;
+  let injected = 0;
+  let release: (() => void) | undefined;
+
   const originalPrompt = vi.fn(async (request: PromptRequestLike, _signal?: AbortSignal) => {
     const text = String((request.content[0] as { text?: string } | undefined)?.text ?? "");
     if (request.requestId === "request-1") {
@@ -111,18 +136,13 @@ const makeHarness = (
     const stage = text === PRE_COMPACT_PROMPT ? "pre" : "post";
     steps.push(`inject:${stage}`);
     const index = injected;
-    if (options.failInjectAt === index) {
-      injected += 1;
-      throw new Error(`${stage} turn rejected`);
-    }
     injected += 1;
+    if (options.failInjectAt === index) throw new Error(`${stage} turn rejected`);
     // 模拟宿主：这一轮真的跑起来并结束。
     const finish = (): void => {
       for (const event of turnEvents(seq, index + 1)) session.log.push({ ...event });
       seq += 3;
-      const waiter = pending.shift();
-      waiter?.resolve();
-      if (waiter !== undefined) steps.push(`waited:${stage}`);
+      if (resolveNext()) steps.push(`waited:${stage}`);
     };
     if (options.holdInjectAt === index) {
       // 这一轮挂在半路，测试可以趁它没跑完去拆调用方的连接。
@@ -136,31 +156,29 @@ const makeHarness = (
     finish();
     return { accepted: true };
   });
-  const waitForTurnEnd = vi.fn(
-    ({ signal: outer }: { sessionId: string; signal: AbortSignal; timeoutMs: number }) => {
-      const index = waits;
-      waits += 1;
-      if (options.timeoutAt === index) return Promise.reject(new Error("wait timed out"));
-      return new Promise<void>((resolve, reject) => {
-        const entry: Pending = {
-          resolve: () => {
-            drop();
-            resolve();
-          },
-          reject: (error: unknown) => {
-            drop();
-            reject(error);
-          },
-        };
-        const drop = (): void => {
-          const at = pending.indexOf(entry);
-          if (at >= 0) pending.splice(at, 1);
-        };
-        pending.push(entry);
-        outer.addEventListener("abort", () => entry.reject(new Error("aborted")), { once: true });
-      });
-    },
-  );
+
+  return { originalPrompt, release: (): void => release?.() };
+};
+
+const makeHarness = (options: HarnessOptions = {}) => {
+  const session = options.session ?? makeSession();
+  const steps: string[] = [];
+  let pressure: Pressure = { pressureTokens: 10, contextWindow: 1000 };
+  const warn = vi.fn();
+  const engine = {
+    compactNow: vi.fn(async (_agent: unknown, _signal: AbortSignal) => {
+      steps.push("compact");
+      if (options.compactError !== undefined) throw options.compactError;
+      return null;
+    }),
+  };
+  if (options.bridge !== false) {
+    setCompactionBridge((agent, inner) => engine.compactNow(agent, inner));
+  }
+  const seam = createWaitSeam(options.timeoutAt);
+  const stub = createPromptStub({ session, steps, resolveNext: seam.resolveNext, options });
+  const agent = { id: session.id };
+  const controller = { prompt: stub.originalPrompt };
   const services = {
     get: (name: string) => {
       if (name === "tokenMeter" && options.meter !== false) {
@@ -174,13 +192,12 @@ const makeHarness = (
     },
     logger: { warn },
   } as unknown as HostServices;
-  const controller = { prompt: originalPrompt };
   const rotation = createRotation({
     services,
     config: { presetId: "nano-flow" },
     settings: () => ({ ...DEFAULT_NANO_FLOW_SETTINGS, rotateAt: 0.618 }),
     sessionOf: (id) => (id === session.id ? session : undefined),
-    ...(options.seam === false ? {} : { waitForTurnEnd }),
+    ...(options.seam === false ? {} : { waitForTurnEnd: seam.waitForTurnEnd }),
   });
   const dispose = rotation.attach();
   const request = (overrides: Partial<PromptRequestLike> = {}): PromptRequestLike => ({
@@ -196,16 +213,15 @@ const makeHarness = (
   ): Promise<{ accepted: boolean }> => controller.prompt(request(overrides), caller);
   return {
     controller,
-    originalPrompt,
+    originalPrompt: stub.originalPrompt,
     session,
     steps,
     engine,
     warn,
-    waitForTurnEnd,
+    waitForTurnEnd: seam.waitForTurnEnd,
     dispose,
     send,
-    /** 放行挂住的那次注入（没挂住时是空操作）。 */
-    release: () => release?.(),
+    release: stub.release,
     setPressure: (next: Pressure) => (pressure = next),
   };
 };
@@ -261,24 +277,19 @@ describe("rotation flow", () => {
     const harness = makeHarness();
     harness.setPressure({ projectedTokens: 700, contextWindow: 1000 });
     const accepted = await harness.send();
-    // 受理只回 accepted：此时注入链路还在后台，用户消息一条都没发出。
     expect(accepted).toEqual({ accepted: true });
     expect(harness.steps).not.toContain("user");
     await waitFlow(harness, FULL_FLOW);
-    // 两次注入都换新 requestId，继承原会话，不改用户那条消息。
     const calls = harness.originalPrompt.mock.calls;
     const injectedRequests = [calls[0]?.[0], calls[1]?.[0]];
     expect(injectedRequests.map(textsOf)).toEqual([[PRE_COMPACT_PROMPT], [POST_COMPACT_PROMPT]]);
     expect(injectedRequests.map((req) => req?.requestId)).not.toContain("request-1");
     expect(injectedRequests.map((req) => req?.sessionId)).toEqual(["session-1", "session-1"]);
-    // 用户消息原样发出，没有被改写。
     expect(textsOf(calls[2]?.[0])).toEqual(["用户消息"]);
-    // compactNow 拿到该会话的 agent 与一个未被取消的信号。
     expect(harness.engine.compactNow).toHaveBeenCalledWith(
       expect.objectContaining({ id: "session-1" }),
       expect.any(AbortSignal),
     );
-    // 这个夹具没有任何轮次，所以不带轮号下限。
     expect(harness.waitForTurnEnd.mock.calls[0]?.[0]).not.toHaveProperty("afterTurn");
     expect(harness.warn).not.toHaveBeenCalled();
   });
@@ -288,15 +299,12 @@ describe("rotation flow", () => {
     harness.setPressure({ projectedTokens: 700, contextWindow: 1000 });
     const caller = new AbortController();
     const sent = harness.send({}, caller.signal);
-    // 检查点那一轮还没跑完，浏览器先把这条 RPC 拆了。
     caller.abort();
     expect(await sent).toEqual({ accepted: true });
     harness.release();
     await waitFlow(harness, FULL_FLOW);
-    // 1) 压缩照旧执行，拿到的不是调用方那个已 abort 的信号。
     expect(harness.engine.compactNow).toHaveBeenCalledTimes(1);
     expect(harness.engine.compactNow.mock.calls[0]?.[1]?.aborted).toBe(false);
-    // 2) 恢复轮照样注入，两次等待的信号都没 abort。
     expect(harness.originalPrompt.mock.calls.map((call) => textsOf(call[0]))).toContainEqual([
       POST_COMPACT_PROMPT,
     ]);
@@ -304,7 +312,6 @@ describe("rotation flow", () => {
       false,
       false,
     ]);
-    // 3) 用户原消息被放行，且带着未 abort 的信号。
     const userCall = harness.originalPrompt.mock.calls.find((call) =>
       textsOf(call[0]).includes("用户消息"),
     );
@@ -318,7 +325,6 @@ describe("rotation flow", () => {
     const harness = makeHarness({ holdInjectAt: 0 });
     harness.setPressure({ projectedTokens: 700, contextWindow: 1000 });
     expect(await harness.send()).toEqual({ accepted: true });
-    // 压缩前那一轮还挂在半路：没压缩、没恢复轮、用户消息也没发出，受理已经返回。
     expect(harness.steps).toEqual(["inject:pre"]);
     expect(harness.engine.compactNow).not.toHaveBeenCalled();
     harness.release();
@@ -334,7 +340,6 @@ describe("rotation flow", () => {
       expect(await harness.send()).toEqual({ accepted: true });
       await waitFlow(harness, FULL_FLOW);
       expect(harness.warn).toHaveBeenCalledWith(expect.stringContaining("release failed"));
-      // Node 在事件循环末尾才上报未处理的 rejection，留两轮给它。
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(unhandled).not.toHaveBeenCalled();
     } finally {
@@ -364,7 +369,6 @@ describe("rotation flow", () => {
     expect(await harness.send()).toEqual({ accepted: true });
     await waitFlow(harness, ["inject:pre", "inject:post", "waited:post", "user"]);
     expect(harness.warn).toHaveBeenCalled();
-    // 轮次还在跑，压缩只会拿到 busy；不制造这一次假失败。
     expect(harness.engine.compactNow).not.toHaveBeenCalled();
   });
 
@@ -400,7 +404,7 @@ describe("rotation flow", () => {
 });
 
 describe("fallbacks", () => {
-  const run = async (options: Parameters<typeof makeHarness>[0]) => {
+  const run = async (options: HarnessOptions) => {
     const harness = makeHarness(options);
     harness.setPressure({ projectedTokens: 700, contextWindow: 1000 });
     await harness.send();
@@ -417,8 +421,10 @@ describe("fallbacks", () => {
     expectPassthrough(await run({ seam: false }));
   });
 
-  it("缺 agents 服务时原样放行", async () => {
-    expectPassthrough(await run({ agents: false }));
+  it("缺 agents 服务时静默原样放行，不误报缺压缩桥", async () => {
+    const harness = await run({ agents: false });
+    expectPassthrough(harness);
+    expect(harness.warn).not.toHaveBeenCalled();
   });
 
   it("预设没登记压缩桥时原样放行，并留一条 warn", async () => {
@@ -469,7 +475,6 @@ describe("fallbacks", () => {
     const harness = makeHarness();
     harness.setPressure({ projectedTokens: 700, contextWindow: 1000 });
     await Promise.all([harness.send(), harness.send()]);
-    // 第二条落进原样放行；后台那条链路走完后仍然只压缩过一次。
     await vi.waitFor(() => {
       expect(harness.steps.filter((step) => step === "compact")).toHaveLength(1);
       expect(harness.steps.filter((step) => step === "user")).toHaveLength(2);
@@ -486,7 +491,6 @@ describe("fallbacks", () => {
     expect(harness.steps.slice(afterFirst)).toEqual(["user"]);
     harness.session.log.push({ type: "assistant/message", seq: 5000, data: {} });
     await harness.send();
-    // 日志里新增了 assistant 输出：第三条重新走轮转，用户消息依旧最后放行。
     await vi.waitFor(() => expect(harness.steps.slice(afterFirst + 1)).toEqual(FULL_FLOW));
   });
 

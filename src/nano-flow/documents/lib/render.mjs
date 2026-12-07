@@ -118,20 +118,7 @@ const writeGenerated = (ctx, file, content) => {
     ctx.updated.push(relativePath(ctx.rootDir, path.resolve(file)));
   }
 };
-const renderContextMap = (ctx, contexts) => {
-  const sorted = [...contexts].sort((left, right) => {
-    if (left.domain === "common") return -1;
-    if (right.domain === "common") return 1;
-    return left.domain < right.domain ? -1 : left.domain > right.domain ? 1 : 0;
-  });
-  const contextLines =
-    sorted.length === 0
-      ? ["（暂无业务域）"]
-      : sorted.map((context) => {
-          const relative = relativePath(ctx.domainsRoot, context.file);
-          return `- [${normalizeCell(context.name)}](./${relative}) - ${normalizeCell(context.description)}`;
-        });
-
+const collectRelations = (ctx, sorted, contexts) => {
   const byDomain = new Map(contexts.map((context) => [context.domain, context]));
   const relations = [];
   const seen = new Set();
@@ -147,8 +134,7 @@ const renderContextMap = (ctx, contexts) => {
         addIssue(ctx.errors, ctx.rootDir, context.file, "relation", "relation 必须是对象");
         continue;
       }
-      const to = relation.to;
-      const description = relation.description;
+      const { to, description } = relation;
       if (typeof to !== "string" || !KEBAB.test(to)) {
         addIssue(
           ctx.errors,
@@ -193,6 +179,23 @@ const renderContextMap = (ctx, contexts) => {
     const from = left.from < right.from ? -1 : left.from > right.from ? 1 : 0;
     return from === 0 ? (left.to < right.to ? -1 : left.to > right.to ? 1 : 0) : from;
   });
+  return relations;
+};
+
+const renderContextMap = (ctx, contexts) => {
+  const sorted = [...contexts].sort((left, right) => {
+    if (left.domain === "common") return -1;
+    if (right.domain === "common") return 1;
+    return left.domain < right.domain ? -1 : left.domain > right.domain ? 1 : 0;
+  });
+  const contextLines =
+    sorted.length === 0
+      ? ["（暂无业务域）"]
+      : sorted.map((context) => {
+          const relative = relativePath(ctx.domainsRoot, context.file);
+          return `- [${normalizeCell(context.name)}](./${relative}) - ${normalizeCell(context.description)}`;
+        });
+  const relations = collectRelations(ctx, sorted, contexts);
   const relationLines =
     relations.length === 0
       ? ["（暂无关系）"]
@@ -258,9 +261,6 @@ const renderWorkflowsIndex = (workflows) => {
 };
 
 export {
-  linkTarget,
-  indexTable,
-  noteRow,
   renderTracked,
   renderNotesIndex,
   findTrackedRange,

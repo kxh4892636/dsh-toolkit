@@ -23,7 +23,7 @@ export default defineConfig({
       outDir: "dist/client",
       dts: false,
       sourcemap: false,
-      // 客户端产物必须在宿主宿主半之后构建，且不能清掉它。
+      // 客户端产物必须在宿主半之后构建，且不能清掉它。
       clean: false,
       deps: {
         // react / react-dom / UI 基座由宿主页面的模块表提供：自带一份会拆开 hook 上下文。
@@ -33,11 +33,12 @@ export default defineConfig({
   ],
   lint: {
     // hallmark 是原样导入的第三方技能：脚本与夹具不按本仓规则改写。
-    // ponytail 系与 show-me 同样是原样导入的第三方技能：正文与许可不按本仓规则改写。
+    // ponytail 系、show-me 与 writing-for-agents 同样是原样导入的第三方技能：正文与许可不按本仓规则改写。
     ignorePatterns: [
       "src/nano-flow/skills/hallmark/**",
       "src/nano-flow/skills/ponytail*/**",
       "src/nano-flow/skills/show-me/**",
+      "src/nano-flow/skills/writing-for-agents/**",
     ],
     options: {
       typeAware: true,
@@ -49,6 +50,7 @@ export default defineConfig({
       "src/nano-flow/skills/hallmark/**",
       "src/nano-flow/skills/ponytail*/**",
       "src/nano-flow/skills/show-me/**",
+      "src/nano-flow/skills/writing-for-agents/**",
     ],
   },
   test: {

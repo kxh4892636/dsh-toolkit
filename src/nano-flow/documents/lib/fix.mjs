@@ -18,11 +18,24 @@ const frontmatterRange = (content) => {
   return { end: match[0].length, text: match[1] };
 };
 
-/** 沿用原值的引号风格给新值加引号。 */
+/** 判断无引号 YAML 标量是否会破坏语法（如块标量折叠后含 `: ` 或前导指示符）。 */
+const needsYamlQuotes = (value) =>
+  value === "" ||
+  value !== value.trim() ||
+  value.includes(": ") ||
+  value.includes(" #") ||
+  value.endsWith(":") ||
+  /^[-?:,[\]{}#&*!|>'"%@`]/u.test(value);
+
+/** 沿用原值的引号风格给新值加引号；无引号但含危险语法时退回单引号。 */
 const quoteValue = (value, quote) => {
-  if (quote === "") return value;
-  const escaped = quote === "'" ? value.replaceAll("'", "''") : value.replaceAll('"', '\\"');
-  return `${quote}${escaped}${quote}`;
+  const effective = quote === "" && needsYamlQuotes(value) ? "'" : quote;
+  if (effective === "") return value;
+  const escaped =
+    effective === "'"
+      ? value.replaceAll("'", "''")
+      : value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+  return `${effective}${escaped}${effective}`;
 };
 
 /** 读现有值的引号风格。 */
@@ -140,18 +153,18 @@ const propagateRenames = (ctx, notes, renames) => {
       "related",
       `related_noted 随改名更新：${summary}`,
     );
-    note.content = written ? content : note.content;
-    note.related = related;
-    note.data.related_noted = related;
+    if (written) {
+      note.content = content;
+      note.related = related;
+      note.data.related_noted = related;
+    }
   }
 };
 
 export {
-  frontmatterRange,
   setFrontmatterScalar,
   removeFrontmatterKey,
   collapseToSingleLine,
-  replaceNameToken,
   writeFixed,
   propagateRenames,
 };

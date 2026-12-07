@@ -1,5 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { isRecord } from "../shared/record.js";
+import { createSerialQueue, type TextFileIo } from "./storage/text-file-io.js";
 
 /** 状态文件格式版本；读取到其它版本只保留可识别字段。 */
 const TOOLKIT_STATE_VERSION = 1;
@@ -10,37 +10,11 @@ interface ToolkitStateDoc {
   tools: Record<string, boolean>;
 }
 
-/** 状态文件的最小 I/O 边界；测试注入内存实现，生产用 node fs。 */
-export interface ToolkitStateIo {
-  read(): Promise<string | undefined>;
-  write(text: string): Promise<void>;
-}
-
 /** 空状态：没有任何开关记录。 */
 export const emptyToolkitState = (): ToolkitStateDoc => ({
   version: TOOLKIT_STATE_VERSION,
   tools: {},
 });
-
-/** node fs 实现：写入先落临时文件再 rename，避免半截文件。 */
-export const nodeToolkitStateIo = (path: string): ToolkitStateIo => {
-  const temporary = `${path}.tmp`;
-  return {
-    async read() {
-      try {
-        return await readFile(path, "utf8");
-      } catch (error) {
-        if (isMissing(error)) return undefined;
-        throw error;
-      }
-    },
-    async write(text) {
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(temporary, text, "utf8");
-      await rename(temporary, path);
-    },
-  };
-};
 
 /**
  * 解析状态文件文本；损坏或缺失一律回落空状态，不让配置问题阻断插件加载。
@@ -55,11 +29,10 @@ export const parseToolkitState = (text: string | undefined): ToolkitStateDoc => 
   } catch {
     return emptyToolkitState();
   }
-  if (typeof raw !== "object" || raw === null) return emptyToolkitState();
-  const record = raw as { tools?: unknown };
+  if (!isRecord(raw)) return emptyToolkitState();
   return {
     version: TOOLKIT_STATE_VERSION,
-    tools: parseTools(record.tools),
+    tools: parseTools(raw["tools"]),
   };
 };
 
@@ -76,25 +49,21 @@ export const serializeToolkitState = (doc: ToolkitStateDoc): string => {
 };
 
 const parseTools = (value: unknown): Record<string, boolean> => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  if (!isRecord(value)) return {};
   const tools: Record<string, boolean> = {};
-  for (const [id, enabled] of Object.entries(value as Record<string, unknown>)) {
+  for (const [id, enabled] of Object.entries(value)) {
     if (typeof enabled === "boolean") tools[id] = enabled;
   }
   return tools;
 };
 
-const isMissing = (error: unknown): boolean => {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
-};
-
 /** 串行化的状态读写：并发开关请求不会互相覆盖。 */
 export class ToolkitStateStore {
   private doc: ToolkitStateDoc = emptyToolkitState();
-  private chain: Promise<void> = Promise.resolve();
-  private readonly io: ToolkitStateIo;
+  private readonly enqueue = createSerialQueue();
+  private readonly io: TextFileIo;
 
-  constructor(io: ToolkitStateIo) {
+  constructor(io: TextFileIo) {
     this.io = io;
   }
 
@@ -117,15 +86,10 @@ export class ToolkitStateStore {
   /** 写入一个工具的开关并落盘。 */
   async setTool(id: string, enabled: boolean): Promise<ToolkitStateDoc> {
     await this.enqueue(async () => {
-      this.doc = { ...this.doc, tools: { ...this.doc.tools, [id]: enabled } };
-      await this.io.write(serializeToolkitState(this.doc));
+      const next: ToolkitStateDoc = { ...this.doc, tools: { ...this.doc.tools, [id]: enabled } };
+      await this.io.write(serializeToolkitState(next));
+      this.doc = next;
     });
     return this.snapshot();
-  }
-
-  private async enqueue(operation: () => Promise<void>): Promise<void> {
-    const next = this.chain.then(operation, operation);
-    this.chain = next.catch(() => {});
-    await next;
   }
 }

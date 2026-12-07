@@ -1,23 +1,18 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { createTempDirs } from "../session/test-support.js";
+import { toPosixRelative } from "../session/workspace.js";
+import { readBindings, writeBindings } from "./bindings.js";
 import { createPlanLogService, type PersistenceLike } from "./plan-log-service.js";
-import { planRelativePath, readBindings, writeBindings } from "./plan-log.js";
 
-const roots: string[] = [];
+const dirs = createTempDirs("nano-flow-plan-log-service-");
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await dirs.cleanup();
 });
-
-const makeRoot = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "nano-flow-plan-log-service-"));
-  roots.push(root);
-  return root;
-};
 
 const event = (
   type: string,
@@ -51,18 +46,25 @@ const nanoFlowToolCall = (turnNumber: number, seq: number, name = "nano_flow_che
     arguments: "{}",
   });
 
-const makePersistence = (events: { seq: number }[]): PersistenceLike => ({
-  async open() {
-    return {
-      async read(offset = 0, length?: number) {
-        return {
-          events: events.filter((item) => item.seq >= offset).slice(0, length) as never,
-        };
-      },
-      close() {},
-    };
-  },
-});
+const makePersistence = (
+  events: { seq: number }[],
+): PersistenceLike & { readonly reads: () => number } => {
+  let reads = 0;
+  return {
+    reads: () => reads,
+    async open() {
+      return {
+        async read(offset = 0, length?: number) {
+          reads += 1;
+          return {
+            events: events.filter((item) => item.seq >= offset).slice(0, length) as never,
+          };
+        },
+        close() {},
+      };
+    },
+  };
+};
 
 const makeService = (root: string): ReturnType<typeof createPlanLogService> =>
   createPlanLogService({
@@ -77,10 +79,9 @@ const bindingsFile = (root: string): string =>
 const BOUND_AT = "2020-01-01T00:00:00.000Z";
 
 const bindTo = async (root: string, plan: string): Promise<void> => {
-  // 真实绑定总指向已存在的 Plan 目录：目录不存在时服务会跳过写入（见 R3）。
   await mkdir(plan, { recursive: true });
   await writeBindings(bindingsFile(root), {
-    s1: { planPath: planRelativePath(root, plan), cwd: root, boundAt: BOUND_AT },
+    s1: { planPath: toPosixRelative(root, plan), cwd: root, boundAt: BOUND_AT },
   });
 };
 
@@ -88,14 +89,22 @@ const bindTo = async (root: string, plan: string): Promise<void> => {
 const bindToStaleCwd = async (root: string, plan: string): Promise<void> => {
   await mkdir(plan, { recursive: true });
   await writeBindings(bindingsFile(root), {
-    s1: { planPath: planRelativePath(root, plan), cwd: join(root, "gone"), boundAt: BOUND_AT },
+    s1: { planPath: toPosixRelative(root, plan), cwd: join(root, "gone"), boundAt: BOUND_AT },
   });
 };
 
 let planCounter = 0;
 const planFor = (root: string): string => {
   planCounter += 1;
-  return join(root, `.agents/domains/dsh/plans/active/2026-11-08-demo-${planCounter}`);
+  return join(
+    root,
+    ".agents",
+    "domains",
+    "dsh",
+    "plans",
+    "active",
+    `2026-11-08-demo-${planCounter}`,
+  );
 };
 
 const session = (root: string, header: Record<string, unknown> = {}) => ({
@@ -113,7 +122,7 @@ const turnsIn = async (plan: string): Promise<number[]> =>
 
 describe("createPlanLogService", () => {
   it("backfills a pre-existing binding and appends new turns", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const events = [...turn(1, 0), nanoFlowToolCall(2, 100)];
     const service = makeService(root);
@@ -140,7 +149,7 @@ describe("createPlanLogService", () => {
   });
 
   it("does not create a binding on its own", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const preset = event("agent-preset/selected", 0, { agentPreset: "nano-flow" });
     const events = [
@@ -157,14 +166,13 @@ describe("createPlanLogService", () => {
     service.attach(makePersistence([preset, ...events]));
     service.onEvent(session(root), preset);
     service.onEvent(session(root), events[events.length - 1]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await service.dispose();
     expect(await readBindings(bindingsFile(root))).toEqual({});
     await expect(readFile(join(plan, "log.jsonl"), "utf8")).rejects.toThrow();
-    await service.dispose();
   });
 
   it("ignores sessions whose selected preset is not nano-flow", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const preset = event("agent-preset/selected", 0, { agentPreset: "standard" });
     const events = [...turn(1, 1), nanoFlowToolCall(2, 100)];
@@ -172,14 +180,13 @@ describe("createPlanLogService", () => {
     service.attach(makePersistence([preset, ...events]));
     service.onEvent(session(root), preset);
     service.onEvent(session(root), events[events.length - 1]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await service.dispose();
     expect(await readBindings(bindingsFile(root))).toEqual({});
     await expect(readFile(join(plan, "log.jsonl"), "utf8")).rejects.toThrow();
-    await service.dispose();
   });
 
   it("keeps the binding turn whole and does not backfill earlier turns", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const preset = event("agent-preset/selected", -1, { agentPreset: "nano-flow" });
     const partial = [
@@ -224,7 +231,6 @@ describe("createPlanLogService", () => {
     await vi.waitFor(async () => {
       expect(await readFile(join(plan, "log.jsonl"), "utf8")).toContain('"turn":2');
     });
-    // 绑定发生在 turn 1 之后：turn 1 不属于该 Plan，只有整轮 turn 2 被写入。
     expect(await turnsIn(plan)).toEqual([2]);
     const lines = (await readFile(join(plan, "log.jsonl"), "utf8"))
       .trim()
@@ -240,27 +246,25 @@ describe("createPlanLogService", () => {
   });
 
   it("discards completed turns while unbound and starts logging after bind", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const events = [...turn(1, 0)];
+    const persistence = makePersistence(events);
     const service = makeService(root);
-    service.attach(makePersistence(events));
+    service.attach(persistence);
     service.onEvent(session(root), events[events.length - 1]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.waitFor(() => expect(persistence.reads()).toBe(1));
     await expect(readFile(join(plan, "log.jsonl"), "utf8")).rejects.toThrow();
 
     await bindTo(root, plan);
     events.push(...turn(2, 100));
     service.onEvent(session(root), events[events.length - 1]);
-    await vi.waitFor(async () => {
-      expect(await readFile(join(plan, "log.jsonl"), "utf8")).toContain('"turn":2');
-    });
-    expect(await turnsIn(plan)).toEqual([2]);
     await service.dispose();
+    expect(await turnsIn(plan)).toEqual([2]);
   });
 
   it("does not duplicate turns when the service restarts", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const events = [...turn(1, 0), nanoFlowToolCall(2, 100)];
     const file = join(plan, "log.jsonl");
@@ -268,52 +272,46 @@ describe("createPlanLogService", () => {
     const first = makeService(root);
     first.attach(makePersistence(events));
     first.onEvent(session(root), events[events.length - 1]);
-    await vi.waitFor(async () => {
-      expect(await readFile(file, "utf8")).toContain('"turn":1');
-    });
     await first.dispose();
+    expect(await readFile(file, "utf8")).toContain('"turn":1');
 
     const second = makeService(root);
     second.attach(makePersistence(events));
     second.onEvent(session(root), events[events.length - 1]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await second.dispose();
     const lines = (await readFile(file, "utf8"))
       .trim()
       .split("\n")
       .filter((line) => line !== "");
     expect(lines.filter((line) => line.includes('"type":"turn"'))).toHaveLength(1);
-    await second.dispose();
   });
 
   it("skips subagent sessions", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const events = [nanoFlowToolCall(1, 10)];
     const service = makeService(root);
     service.attach(makePersistence(events));
     service.onEvent(session(root, { origin: "subagent" }), events[0]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await service.dispose();
     await expect(readFile(join(plan, "log.jsonl"), "utf8")).rejects.toThrow();
     expect(await readBindings(bindingsFile(root))).toEqual({});
-    await service.dispose();
   });
 
   it("falls back to the session workspace when the bound cwd is gone", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const events = [...turn(1, 0), nanoFlowToolCall(2, 100)];
     const service = makeService(root);
     service.attach(makePersistence(events));
     await bindToStaleCwd(root, plan);
     service.onEvent(session(root), events[events.length - 1]);
-    await vi.waitFor(async () => {
-      expect(await readFile(join(plan, "log.jsonl"), "utf8")).toContain('"turn":1');
-    });
     await service.dispose();
+    expect(await readFile(join(plan, "log.jsonl"), "utf8")).toContain('"turn":1');
   });
 
   it("skips logging instead of recreating a plan directory that moved away", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = planFor(root);
     const events = [...turn(1, 0), nanoFlowToolCall(2, 100)];
     const warns: string[] = [];
@@ -327,23 +325,59 @@ describe("createPlanLogService", () => {
     await vi.waitFor(async () => {
       expect(await readFile(join(plan, "log.jsonl"), "utf8")).toContain('"turn":1');
     });
-    // 模拟 active → reference/archived：目录被移走，旧路径不该被重建。
     await rm(plan, { recursive: true, force: true });
     events.push(...turn(2, 200));
     service.onEvent(session(root), events[events.length - 1]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.waitFor(() =>
+      expect(warns.filter((line) => line.includes("plan directory missing"))).toHaveLength(1),
+    );
     await expect(readFile(join(plan, "log.jsonl"), "utf8")).rejects.toThrow();
-    // 再跑一轮：告警只报一次，目录仍不被重建。
     events.push(...turn(3, 300));
     service.onEvent(session(root), events[events.length - 1]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await service.dispose();
     await expect(readFile(join(plan, "log.jsonl"), "utf8")).rejects.toThrow();
     expect(warns.filter((line) => line.includes("plan directory missing"))).toHaveLength(1);
+  });
+
+  it("recovers from a flush error so dispose and later turns still succeed", async () => {
+    const root = await dirs.make();
+    const plan = planFor(root);
+    const events = [...turn(1, 0)];
+    const warns: string[] = [];
+    let failFirst = true;
+    const persistence: PersistenceLike = {
+      async open() {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("transient open error");
+        }
+        return {
+          async read(offset = 0, length?: number) {
+            return {
+              events: events.filter((item) => item.seq >= offset).slice(0, length) as never,
+            };
+          },
+          close() {},
+        };
+      },
+    };
+    const service = createPlanLogService({
+      home: root,
+      logger: { warn: (message: string) => warns.push(message) },
+    });
+    service.attach(persistence);
+    await bindTo(root, plan);
+    service.onEvent(session(root), events[events.length - 1]);
+    await vi.waitFor(() => expect(warns).toHaveLength(1));
+    events.push(...turn(2, 100));
+    service.onEvent(session(root), events[events.length - 1]);
     await service.dispose();
+    expect(warns[0]).toContain("transient open error");
+    expect(await turnsIn(plan)).toEqual([1, 2]);
   });
 
   it("moves later turns to the new plan after an explicit binding switch", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const planA = planFor(root);
     const planB = planFor(root);
     const events = [...turn(1, 0)];
@@ -365,12 +399,9 @@ describe("createPlanLogService", () => {
     await bindTo(root, planB);
     events.push(...turn(3, 200));
     service.onEvent(session(root), events[events.length - 1]);
-    await vi.waitFor(async () => {
-      expect(await readFile(join(planB, "log.jsonl"), "utf8")).toContain('"turn":3');
-    });
+    await service.dispose();
 
     expect(await turnsIn(planA)).toEqual([1, 2]);
     expect(await turnsIn(planB)).toEqual([3]);
-    await service.dispose();
   });
 });

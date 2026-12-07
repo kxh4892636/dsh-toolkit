@@ -1,18 +1,18 @@
 import {
+  NANO_FLOW_SETTING_KEYS,
   PANEL_STATUSES,
   TOOLKIT_NANO_FLOW_NOTES_PATH,
   TOOLKIT_NANO_FLOW_PATH,
   TOOLKIT_STATE_PATH,
+  type NanoFlowNotesResponse,
   type NanoFlowSettings,
   type NanoFlowSettingsRequest,
-  type NanoFlowSettingsResponse,
-  type NotesSnapshot,
   type PanelNote,
-  type ToolkitErrorBody,
+  type PanelNoteStatus,
   type ToolkitStateRequest,
-  type ToolkitStateResponse,
   type ToolkitToolInfo,
 } from "../contract.js";
+import { isRecord } from "../shared/record.js";
 
 /** 宿主路由按文档相对地址挂载，绝对路径要被去掉（同 `api/file` 的用法）。 */
 const relative = (path: string): string => path.replace(/^\/+/u, "");
@@ -30,6 +30,13 @@ export class HostApiError extends Error {
   }
 }
 
+/** 将宿主调用异常格式化为界面可读文案。 */
+export const describeHostError = (reason: unknown): string => {
+  const message =
+    reason instanceof HostApiError || reason instanceof Error ? reason.message : String(reason);
+  return `操作失败：${message}`;
+};
+
 /** 一次宿主调用的入参；`body` 以 JSON 发送，缺省即 GET。 */
 interface SendOptions {
   readonly method?: "GET" | "POST";
@@ -42,8 +49,7 @@ export const fetchToolkitState = async (
   signal?: AbortSignal,
 ): Promise<readonly ToolkitToolInfo[]> => {
   const response = await send(relative(TOOLKIT_STATE_PATH), optionalSignal(signal));
-  const body = (await readJson(response)) as unknown;
-  const tools = parseState(body);
+  const tools = parseState(await readJson(response));
   if (tools === undefined) throw new HostApiError("invalid-response", "unexpected state payload");
   return tools;
 };
@@ -60,44 +66,15 @@ export const setToolEnabled = async (
     method: "POST",
     body: payload,
   });
-  const body = (await readJson(response)) as unknown;
-  const tools = parseState(body);
+  const tools = parseState(await readJson(response));
   if (tools === undefined) throw new HostApiError("invalid-response", "unexpected state payload");
   return tools;
-};
-
-const SETTING_KEYS = [
-  "specMaxBytes",
-  "noteMaxBytes",
-  "noteDescriptionMaxChars",
-  "planMaxNotes",
-  "contextMaxBytes",
-  "questionMaxBytes",
-  "adrMaxBytes",
-  "workflowMaxBytes",
-  "guideMaxBytes",
-  "rotateAt",
-] as const;
-
-const parseSettings = (body: unknown): NanoFlowSettings => {
-  const settings = (body as NanoFlowSettingsResponse | null)?.settings;
-  if (typeof settings !== "object" || settings === null) {
-    throw new HostApiError("invalid-response", "unexpected nano-flow settings payload");
-  }
-  const record = settings as unknown as Record<string, unknown>;
-  for (const key of SETTING_KEYS) {
-    if (typeof record[key] !== "number") {
-      throw new HostApiError("invalid-response", `nano-flow settings missing ${key}`);
-    }
-  }
-  return record as unknown as NanoFlowSettings;
 };
 
 /** 读取 Nano Flow 上限设置。 */
 export const fetchNanoFlowSettings = async (signal?: AbortSignal): Promise<NanoFlowSettings> => {
   const response = await send(relative(TOOLKIT_NANO_FLOW_PATH), optionalSignal(signal));
-  const body = (await readJson(response)) as unknown;
-  return parseSettings(body);
+  return parseSettings(await readJson(response));
 };
 
 /** 保存 Nano Flow 上限设置，返回保存后的完整设置。 */
@@ -111,22 +88,20 @@ export const saveNanoFlowSettings = async (
     method: "POST",
     body: payload,
   });
-  const body = (await readJson(response)) as unknown;
-  return parseSettings(body);
+  return parseSettings(await readJson(response));
 };
 
 /** 探测某会话的未完成 note 快照；无绑定 Plan 或无未完成 note 时为 `null`。 */
 export const fetchNanoFlowNotes = async (
   sessionId: string,
   signal?: AbortSignal,
-): Promise<NotesSnapshot | null> => {
+): Promise<NanoFlowNotesResponse["snapshot"]> => {
   const query = `?sessionId=${encodeURIComponent(sessionId)}`;
   const response = await send(
     `${relative(TOOLKIT_NANO_FLOW_NOTES_PATH)}${query}`,
     optionalSignal(signal),
   );
-  const body = (await readJson(response)) as unknown;
-  return parseNotesSnapshot(body);
+  return parseNotesSnapshot(await readJson(response));
 };
 
 /** `exactOptionalPropertyTypes` 下不能把 undefined 显式塞进可选属性。 */
@@ -147,16 +122,10 @@ const send = async (target: string, options: SendOptions): Promise<Response> => 
 };
 
 const toHostError = async (response: Response): Promise<HostApiError> => {
-  const body = (await readJson(response)) as unknown;
-  if (typeof body === "object" && body !== null) {
-    const candidate = body as Partial<ToolkitErrorBody>;
-    if (typeof candidate.error === "string") {
-      return new HostApiError(
-        candidate.error,
-        candidate.message ?? candidate.error,
-        response.status,
-      );
-    }
+  const body = await readJson(response);
+  if (isRecord(body) && typeof body["error"] === "string") {
+    const message = typeof body["message"] === "string" ? body["message"] : body["error"];
+    return new HostApiError(body["error"], message, response.status);
   }
   return new HostApiError("http", `request failed with ${response.status}`, response.status);
 };
@@ -169,61 +138,82 @@ const readJson = async (response: Response): Promise<unknown> => {
   }
 };
 
-/** 外部响应逐层判空，避免宿主版本漂移时把 undefined 当结构用。 */
-const parseNotesSnapshot = (body: unknown): NotesSnapshot | null => {
-  const snapshot = (body as { snapshot?: unknown } | null)?.snapshot;
-  if (snapshot === null || snapshot === undefined) return null;
-  if (typeof snapshot !== "object") return null;
-  const record = snapshot as unknown as Record<string, unknown>;
-  if (typeof record["planName"] !== "string" || typeof record["planPath"] !== "string") {
+const parseSettings = (body: unknown): NanoFlowSettings => {
+  if (!isRecord(body) || !isRecord(body["settings"])) {
+    throw new HostApiError("invalid-response", "unexpected nano-flow settings payload");
+  }
+  const raw = body["settings"];
+  const parsed: Partial<Record<keyof NanoFlowSettings, number>> = {};
+  for (const key of NANO_FLOW_SETTING_KEYS) {
+    const value = raw[key];
+    if (typeof value !== "number") {
+      throw new HostApiError("invalid-response", `nano-flow settings missing ${key}`);
+    }
+    parsed[key] = value;
+  }
+  return parsed as NanoFlowSettings;
+};
+
+const isPanelNoteStatus = (value: unknown): value is PanelNoteStatus =>
+  typeof value === "string" && (PANEL_STATUSES as readonly string[]).includes(value);
+
+/** 外部响应逐层判空；显式区分合法 `snapshot: null` 与缺键/非对象损坏响应。 */
+const parseNotesSnapshot = (body: unknown): NanoFlowNotesResponse["snapshot"] => {
+  if (!isRecord(body) || !Object.hasOwn(body, "snapshot")) {
     throw new HostApiError("invalid-response", "unexpected notes payload");
   }
-  if (!Array.isArray(record["notes"])) {
+  const snapshot = body["snapshot"];
+  if (snapshot === null) return null;
+  if (!isRecord(snapshot)) {
+    throw new HostApiError("invalid-response", "unexpected notes payload");
+  }
+  if (
+    typeof snapshot["planName"] !== "string" ||
+    typeof snapshot["planPath"] !== "string" ||
+    !Array.isArray(snapshot["notes"])
+  ) {
     throw new HostApiError("invalid-response", "unexpected notes payload");
   }
   const notes: PanelNote[] = [];
-  for (const item of record["notes"]) {
-    if (typeof item !== "object" || item === null) {
+  for (const item of snapshot["notes"]) {
+    if (!isRecord(item)) {
       throw new HostApiError("invalid-response", "unexpected notes payload");
     }
-    const note = item as Record<string, unknown>;
-    const status = note["status"];
+    const status = item["status"];
     if (
-      typeof note["name"] !== "string" ||
-      typeof note["description"] !== "string" ||
-      typeof status !== "string" ||
-      !(PANEL_STATUSES as readonly string[]).includes(status)
+      typeof item["name"] !== "string" ||
+      typeof item["description"] !== "string" ||
+      !isPanelNoteStatus(status)
     ) {
       throw new HostApiError("invalid-response", "unexpected notes payload");
     }
     // 两个新字段都是可选的：宿主老版本不带，类型不对时按缺省处理，不因此整包失败。
-    const reason = typeof note["reason"] === "string" ? note["reason"] : undefined;
-    const nextStep = typeof note["nextStep"] === "string" ? note["nextStep"] : undefined;
+    const reason = typeof item["reason"] === "string" ? item["reason"] : undefined;
+    const nextStep = typeof item["nextStep"] === "string" ? item["nextStep"] : undefined;
     notes.push({
-      name: note["name"],
-      status: status as PanelNote["status"],
-      description: note["description"],
+      name: item["name"],
+      status,
+      description: item["description"],
       ...(reason === undefined ? {} : { reason }),
       ...(nextStep === undefined ? {} : { nextStep }),
     });
   }
-  return { planName: record["planName"], planPath: record["planPath"], notes };
+  return { planName: snapshot["planName"], planPath: snapshot["planPath"], notes };
 };
 
 const parseState = (body: unknown): readonly ToolkitToolInfo[] | undefined => {
-  if (typeof body !== "object" || body === null) return undefined;
-  const tools = (body as Partial<ToolkitStateResponse>).tools;
+  if (!isRecord(body)) return undefined;
+  const tools = body["tools"];
   if (!Array.isArray(tools)) return undefined;
   return tools.filter(isToolInfo);
 };
 
 const isToolInfo = (value: unknown): value is ToolkitToolInfo => {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Partial<ToolkitToolInfo>;
+  if (!isRecord(value)) return false;
   return (
-    typeof candidate.id === "string" &&
-    typeof candidate.title === "string" &&
-    typeof candidate.description === "string" &&
-    typeof candidate.enabled === "boolean"
+    typeof value["id"] === "string" &&
+    typeof value["title"] === "string" &&
+    typeof value["description"] === "string" &&
+    typeof value["enabled"] === "boolean"
   );
 };

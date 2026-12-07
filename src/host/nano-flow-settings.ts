@@ -1,85 +1,56 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-
-import { DEFAULT_NANO_FLOW_SETTINGS, type NanoFlowSettings } from "../contract.js";
+import {
+  DEFAULT_NANO_FLOW_SETTINGS,
+  NANO_FLOW_SETTING_KEYS,
+  type NanoFlowSettings,
+} from "../contract.js";
+import { describeError } from "../shared/errors.js";
 import { isRecord } from "../shared/record.js";
+import { createSerialQueue, type TextFileIo } from "./storage/text-file-io.js";
 
-export { DEFAULT_NANO_FLOW_SETTINGS };
-export type { NanoFlowSettings };
+const INTEGER_KEYS = NANO_FLOW_SETTING_KEYS.filter(
+  (key): key is Exclude<keyof NanoFlowSettings, "rotateAt"> => key !== "rotateAt",
+);
 
-const INTEGER_KEYS = [
-  "specMaxBytes",
-  "noteMaxBytes",
-  "noteDescriptionMaxChars",
-  "planMaxNotes",
-  "contextMaxBytes",
-  "questionMaxBytes",
-  "adrMaxBytes",
-  "workflowMaxBytes",
-  "guideMaxBytes",
-] as const;
+/** 设置项校验失败：路由层据此返回 400，区别于底层 I/O 失败的 500。 */
+export class InvalidNanoFlowSettingsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidNanoFlowSettingsError";
+  }
+}
 
 /**
  * 校验并合并一份设置：未知键忽略，已知键必须是正整数，`rotateAt` 必须在 (0, 1]。
  * @param raw - 待校验的值（可为已有设置的部分字段）。
  * @param base - 缺省字段的来源。
  * @returns 完整设置。
- * @throws 任一已知字段非法时。
+ * @throws {InvalidNanoFlowSettingsError} 任一已知字段非法时。
  */
 export const parseNanoFlowSettings = (
   raw: unknown,
   base: NanoFlowSettings = DEFAULT_NANO_FLOW_SETTINGS,
 ): NanoFlowSettings => {
-  if (!isRecord(raw)) throw new Error("设置必须是对象");
+  if (!isRecord(raw)) throw new InvalidNanoFlowSettingsError("设置必须是对象");
   const result: Record<string, number> = { ...base };
   for (const key of INTEGER_KEYS) {
     if (raw[key] === undefined) continue;
     const value = raw[key];
     if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
-      throw new Error(`${key} 必须是正整数，实际为 ${describe(value)}`);
+      throw new InvalidNanoFlowSettingsError(`${key} 必须是正整数，实际为 ${describeValue(value)}`);
     }
     result[key] = value;
   }
   if (raw["rotateAt"] !== undefined) {
     const value = raw["rotateAt"];
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 1) {
-      throw new Error(`rotateAt 必须落在 (0, 1]，实际为 ${describe(value)}`);
+      throw new InvalidNanoFlowSettingsError(
+        `rotateAt 必须落在 (0, 1]，实际为 ${describeValue(value)}`,
+      );
     }
     result["rotateAt"] = value;
   }
   return result as unknown as NanoFlowSettings;
 };
-
-/** 设置文件的最小 I/O 边界。 */
-export interface NanoFlowSettingsIo {
-  read(): Promise<string | undefined>;
-  write(text: string): Promise<void>;
-}
-
-/** node fs 实现：临时文件 + rename，避免半截写入。 */
-export const nodeNanoFlowSettingsIo = (path: string): NanoFlowSettingsIo => ({
-  async read() {
-    try {
-      return await readFile(path, "utf8");
-    } catch (error) {
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        error.code === "ENOENT"
-      ) {
-        return undefined;
-      }
-      throw error;
-    }
-  },
-  async write(text) {
-    await mkdir(dirname(path), { recursive: true });
-    const temporary = `${path}.${process.pid}.tmp`;
-    await writeFile(temporary, text, "utf8");
-    await rename(temporary, path);
-  },
-});
 
 const serialize = (settings: NanoFlowSettings): string => {
   return `${JSON.stringify({ version: 1, ...settings }, null, 2)}\n`;
@@ -102,25 +73,20 @@ interface NanoFlowSettingsStore {
  * @returns 设置存储。
  */
 export const createNanoFlowSettingsStore = (
-  io: NanoFlowSettingsIo,
+  io: TextFileIo,
   logger: { warn(message: string): void },
 ): NanoFlowSettingsStore => {
   let value = DEFAULT_NANO_FLOW_SETTINGS;
-  let chain: Promise<unknown> = Promise.resolve();
-  const serializeCall = <T>(operation: () => Promise<T>): Promise<T> => {
-    const next = chain.then(operation, operation);
-    chain = next.catch(() => {});
-    return next;
-  };
+  const enqueue = createSerialQueue();
   return {
-    current: () => value,
-    load: () =>
-      serializeCall(async () => {
+    current: (): NanoFlowSettings => value,
+    load: (): Promise<NanoFlowSettings> =>
+      enqueue(async () => {
         let text: string | undefined;
         try {
           text = await io.read();
         } catch (error) {
-          logger.warn(`nano-flow: 读取设置失败，使用默认值: ${describe(error)}`);
+          logger.warn(`nano-flow: 读取设置失败，使用默认值: ${describeError(error)}`);
           return value;
         }
         if (text === undefined || text.trim() === "") return value;
@@ -134,12 +100,12 @@ export const createNanoFlowSettingsStore = (
         try {
           value = parseNanoFlowSettings(isRecord(raw) && raw["version"] === 1 ? raw : {}, value);
         } catch (error) {
-          logger.warn(`nano-flow: 设置无效，使用默认值: ${describe(error)}`);
+          logger.warn(`nano-flow: 设置无效，使用默认值: ${describeError(error)}`);
         }
         return value;
       }),
-    update: (patch) =>
-      serializeCall(async () => {
+    update: (patch: unknown): Promise<NanoFlowSettings> =>
+      enqueue(async () => {
         const next = parseNanoFlowSettings(patch, value);
         await io.write(serialize(next));
         value = next;
@@ -148,7 +114,7 @@ export const createNanoFlowSettingsStore = (
   };
 };
 
-const describe = (value: unknown): string => {
+const describeValue = (value: unknown): string => {
   if (typeof value === "string") return `"${value}"`;
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   return JSON.stringify(value) ?? typeof value;

@@ -5,7 +5,7 @@ import { vi } from "vite-plus/test";
 import { TOOLKIT_STATE_PATH } from "./contract.js";
 
 /** 插件入口测试的宿主替身与装配工具；与用例分开，避免单文件超过体量上限。 */
-export interface HarnessOptions {
+interface HarnessOptions {
   readonly connection?: boolean;
   readonly getThrows?: boolean;
   /** 存活会话的 cwd；用于 Note 面板路由。 */
@@ -33,10 +33,7 @@ export interface Harness {
 }
 
 /** 绑定回收用的持久化替身；最后装配，覆盖更早的替身。 */
-export const applyPersistence = (
-  options: HarnessOptions,
-  services: Record<string, unknown>,
-): void => {
+const applyPersistence = (options: HarnessOptions, services: Record<string, unknown>): void => {
   if (options.persistence !== undefined) {
     services["sessionPersistence"] = {
       list: async () => {

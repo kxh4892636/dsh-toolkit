@@ -101,7 +101,7 @@ const HEADER_KEYS = Object.freeze({
 
 /**
  * 校验页面文末的 `## 相关` 段：每条必须是 `- [标题](相对.md) — 原因`。
- * 段外链接不解析；反向链接由 check 的后续版本生成，不手写。
+ * 段外链接不解析。
  * @param ctx - 校验上下文（errors / rootDir）。
  * @param file - 页面文件路径。
  * @param body - 去掉 YAML 头后的正文。
@@ -140,10 +140,11 @@ const checkRelatedSection = (ctx, file, body) => {
       continue;
     }
     const [, , target, reason] = match;
-    if (!target.endsWith(".md")) {
+    const rawPath = target.split("#")[0];
+    if (!rawPath.endsWith(".md")) {
       addIssue(ctx.errors, ctx.rootDir, file, "related", `相关链接只允许 .md：${target}`);
     }
-    let targetPath = target.split("#")[0];
+    let targetPath = rawPath;
     try {
       targetPath = decodeURI(targetPath);
     } catch {
@@ -183,11 +184,13 @@ const applyFieldFixes = (ctx, file, kind, content, parsed, expectedName) => {
     if (typeof value !== "string" || isSingleLine(value)) continue;
     const rewritten = setFrontmatterScalar(next, field, collapseToSingleLine(value));
     if (rewritten === null) continue;
+    const reparsed = parseFrontmatter(rewritten);
+    if (reparsed.kind !== "ok") continue;
     next = rewritten;
+    current = reparsed;
     changes.push({ rule: "header", message: `${field} 多行合并为单行` });
   }
-  if (next !== content) current = parseFrontmatter(next);
-  let data = current.data ?? parsed.data;
+  let data = current.data;
   const reason = data.reason;
   if (
     kind === "note" &&
@@ -197,35 +200,127 @@ const applyFieldFixes = (ctx, file, kind, content, parsed, expectedName) => {
   ) {
     const rewritten = removeFrontmatterKey(next, "reason");
     if (rewritten !== null && rewritten !== next) {
-      next = rewritten;
-      current = parseFrontmatter(next);
-      data = current.data ?? data;
-      changes.push({ rule: "header", message: "非 blocked 的 note 去掉 reason" });
+      const reparsed = parseFrontmatter(rewritten);
+      if (reparsed.kind === "ok") {
+        next = rewritten;
+        current = reparsed;
+        data = reparsed.data;
+        changes.push({ rule: "header", message: "非 blocked 的 note 去掉 reason" });
+      }
     }
   }
   let renamedFrom = "";
   if (expectedName !== undefined && typeof data.name === "string" && data.name !== expectedName) {
     const rewritten = setFrontmatterScalar(next, "name", expectedName);
     if (rewritten !== null) {
-      renamedFrom = data.name;
-      next = rewritten;
-      current = parseFrontmatter(next);
-      data = current.data ?? data;
-      changes.push({
-        rule: "name",
-        message: `name 对齐文件名为 ${expectedName}（原 ${renamedFrom}）`,
-      });
+      const reparsed = parseFrontmatter(rewritten);
+      if (reparsed.kind === "ok") {
+        renamedFrom = data.name;
+        next = rewritten;
+        current = reparsed;
+        data = reparsed.data;
+        changes.push({
+          rule: "name",
+          message: `name 对齐文件名为 ${expectedName}（原 ${renamedFrom}）`,
+        });
+      }
     }
   }
-  if (changes.length === 0) {
-    return { content, data, body: parsed.body, renamedFrom };
+  if (changes.length === 0 || current.kind !== "ok") {
+    return { content, data: parsed.data, body: parsed.body, renamedFrom: "" };
   }
-  if (writeInsideWorkspace(ctx, file, next) === "written") {
-    for (const change of changes) {
-      addFixed(ctx.fixed, ctx.rootDir, path.resolve(file), change.rule, change.message);
-    }
+  if (writeInsideWorkspace(ctx, file, next) !== "written") {
+    return { content, data: parsed.data, body: parsed.body, renamedFrom: "" };
+  }
+  for (const change of changes) {
+    addFixed(ctx.fixed, ctx.rootDir, path.resolve(file), change.rule, change.message);
   }
   return { content: next, data, body: current.body ?? parsed.body, renamedFrom };
+};
+
+const SIZE_LIMIT_KEY = Object.freeze({
+  context: "contextMaxBytes",
+  question: "questionMaxBytes",
+  adr: "adrMaxBytes",
+  workflow: "workflowMaxBytes",
+  spec: "specMaxBytes",
+  note: "noteMaxBytes",
+});
+
+const SIZE_ADVICE = Object.freeze({
+  note: "；单条 note 放不下时拆成多个独立 note（各自新的 NNN 编号）",
+  question: "；单个 question 放不下时拆成多个独立 question 文件（各自新的 NNN 编号）",
+  adr: "；单个 ADR 放不下时拆成多个独立 ADR 文件（各自新的 NNN 编号）",
+  spec: "；请把细节下沉到 note 或领域文档，并在 spec.md 留指针",
+  context: "；CONTEXT 上限足够大，请压缩，不拆分",
+  workflow: "；workflow 放不下时把细节下沉到同目录的 reference 文档，入口只留步骤",
+});
+
+const checkKindFields = (kind, data, ctx, file) => {
+  if (kind === "adr") {
+    if (data.status !== undefined && data.status !== null && !ADR_STATUSES.includes(data.status)) {
+      addIssue(
+        ctx.errors,
+        ctx.rootDir,
+        file,
+        "header",
+        `ADR status 必须是 ${ADR_STATUSES.join(" | ")}`,
+      );
+    }
+    return;
+  }
+  if (kind === "spec") {
+    if (!SPEC_STATUSES.includes(data.status)) {
+      addIssue(
+        ctx.errors,
+        ctx.rootDir,
+        file,
+        "header",
+        `spec status 必须是 ${SPEC_STATUSES.join(" | ")}`,
+      );
+    }
+    return;
+  }
+  if (kind !== "note") return;
+  if (!NOTE_STATUSES.includes(data.status)) {
+    addIssue(
+      ctx.errors,
+      ctx.rootDir,
+      file,
+      "header",
+      `note status 必须是 ${NOTE_STATUSES.join(" | ")}`,
+    );
+  }
+  if (data.status === "blocked") {
+    checkSingleLineField(data.reason, "reason", REASON_MAX_CHARS, ctx, file, true);
+  } else if (data.reason !== undefined && data.reason !== null && data.reason !== "") {
+    addIssue(ctx.errors, ctx.rootDir, file, "header", "只有 blocked 的 note 才写 reason");
+  }
+  checkSingleLineField(
+    data.next_step,
+    "next_step",
+    NEXT_STEP_MAX_CHARS,
+    ctx,
+    file,
+    data.status !== "completed",
+  );
+  if (
+    data.related_noted !== undefined &&
+    data.related_noted !== null &&
+    (!Array.isArray(data.related_noted) ||
+      data.related_noted.some((item) => typeof item !== "string"))
+  ) {
+    addIssue(ctx.errors, ctx.rootDir, file, "header", "related_noted 必须是 name 字符串数组");
+  }
+};
+
+const checkDocumentSize = (kind, content, ctx, file) => {
+  const limit = ctx.limits[SIZE_LIMIT_KEY[kind] ?? "noteMaxBytes"];
+  const size = byteLength(content);
+  if (size > limit) {
+    const advice = SIZE_ADVICE[kind] ?? "；请先压缩";
+    addIssue(ctx.errors, ctx.rootDir, file, "size", `${size} 字节，超过 ${limit}${advice}`);
+  }
 };
 
 const readDocument = (ctx, file, kind, options = {}) => {
@@ -267,105 +362,26 @@ const readDocument = (ctx, file, kind, options = {}) => {
   if (kind === "context" || kind === "question" || kind === "adr" || kind === "workflow") {
     checkRelatedSection(ctx, file, body);
   }
-
-  if (kind === "adr") {
-    if (data.status !== undefined && data.status !== null) {
-      if (!ADR_STATUSES.includes(data.status)) {
-        addIssue(
-          ctx.errors,
-          ctx.rootDir,
-          file,
-          "header",
-          `ADR status 必须是 ${ADR_STATUSES.join(" | ")}`,
-        );
-      }
-    }
-  }
-  if (kind === "spec") {
-    if (!SPEC_STATUSES.includes(data.status)) {
-      addIssue(
-        ctx.errors,
-        ctx.rootDir,
-        file,
-        "header",
-        `spec status 必须是 ${SPEC_STATUSES.join(" | ")}`,
-      );
-    }
-  }
-  if (kind === "note") {
-    if (!NOTE_STATUSES.includes(data.status)) {
-      addIssue(
-        ctx.errors,
-        ctx.rootDir,
-        file,
-        "header",
-        `note status 必须是 ${NOTE_STATUSES.join(" | ")}`,
-      );
-    }
-    if (data.status === "blocked") {
-      checkSingleLineField(data.reason, "reason", REASON_MAX_CHARS, ctx, file, true);
-    } else if (data.reason !== undefined && data.reason !== null && data.reason !== "") {
-      addIssue(ctx.errors, ctx.rootDir, file, "header", "只有 blocked 的 note 才写 reason");
-    }
-    checkSingleLineField(
-      data.next_step,
-      "next_step",
-      NEXT_STEP_MAX_CHARS,
-      ctx,
-      file,
-      data.status !== "completed",
-    );
-    if (data.related_noted !== undefined && data.related_noted !== null) {
-      if (
-        !Array.isArray(data.related_noted) ||
-        data.related_noted.some((item) => typeof item !== "string")
-      ) {
-        addIssue(ctx.errors, ctx.rootDir, file, "header", "related_noted 必须是 name 字符串数组");
-      }
-    }
-  }
-
-  const limit =
-    kind === "context"
-      ? ctx.limits.contextMaxBytes
-      : kind === "question"
-        ? ctx.limits.questionMaxBytes
-        : kind === "adr"
-          ? ctx.limits.adrMaxBytes
-          : kind === "workflow"
-            ? ctx.limits.workflowMaxBytes
-            : kind === "spec"
-              ? ctx.limits.specMaxBytes
-              : ctx.limits.noteMaxBytes;
-  const size = byteLength(fixed.content);
-  if (size > limit) {
-    const advice =
-      kind === "note"
-        ? "；单条 note 放不下时拆成多个独立 note（各自新的 NNN 编号）"
-        : kind === "question"
-          ? "；单个 question 放不下时拆成多个独立 question 文件（各自新的 NNN 编号）"
-          : kind === "adr"
-            ? "；单个 ADR 放不下时拆成多个独立 ADR 文件（各自新的 NNN 编号）"
-            : kind === "spec"
-              ? "；请把细节下沉到 note 或领域文档，并在 spec.md 留指针"
-              : kind === "context"
-                ? "；CONTEXT 上限足够大，请压缩，不拆分"
-                : kind === "workflow"
-                  ? "；workflow 放不下时把细节下沉到同目录的 reference 文档，入口只留步骤"
-                  : "；请先压缩";
-    addIssue(ctx.errors, ctx.rootDir, file, "size", `${size} 字节，超过 ${limit}${advice}`);
-  }
-
+  checkKindFields(kind, data, ctx, file);
+  checkDocumentSize(kind, fixed.content, ctx, file);
   return { data, body, content: fixed.content, file, renamedFrom: fixed.renamedFrom };
 };
 
-export {
-  checkName,
-  checkDescription,
-  checkMetadata,
-  checkSingleLineField,
-  checkUnknownKeys,
-  HEADER_KEYS,
-  checkRelatedSection,
-  readDocument,
+/** 校验文档头 name 是否与期望名一致，并在同目录内判重。 */
+const recordDocumentName = (ctx, file, actual, expected, label, names) => {
+  if (actual !== expected) {
+    addIssue(
+      ctx.errors,
+      ctx.rootDir,
+      file,
+      "name",
+      `name 必须与${label}一致：期望 ${expected}，实际 ${actual}`,
+    );
+  }
+  if (names.has(actual)) {
+    addIssue(ctx.errors, ctx.rootDir, file, "name", `name 重复 ${actual}`);
+  }
+  names.add(actual);
 };
+
+export { readDocument, recordDocumentName };

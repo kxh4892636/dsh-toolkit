@@ -1,12 +1,14 @@
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
+
+import { resolveDomainsDirectory } from "../session/workspace.js";
 
 /** Plan 生命周期目录，顺序即创建时的推荐顺序。 */
 export const PLAN_LIFECYCLES = ["active", "reference", "archived"] as const;
 
 /** 生命周期类型。 */
-type PlanLifecycle = (typeof PLAN_LIFECYCLES)[number];
+export type PlanLifecycle = (typeof PLAN_LIFECYCLES)[number];
 
 /** 一个 Plan 的定位信息。 */
 export interface PlanRef {
@@ -18,31 +20,11 @@ export interface PlanRef {
 }
 
 /** 判断字符串是否是可用的生命周期名。 */
-export const isPlanLifecycle = (value: string): value is PlanLifecycle => {
-  return (PLAN_LIFECYCLES as readonly string[]).includes(value);
-};
+export const isPlanLifecycle = (value: string): value is PlanLifecycle =>
+  PLAN_LIFECYCLES.some((lifecycle) => lifecycle === value);
 
 /** 把 Plan 定位信息还原成 `<domain>/<lifecycle>/<name>`。 */
-export const planRefOf = (plan: PlanRef): string => {
-  return `${plan.domain}/${plan.lifecycle}/${plan.name}`;
-};
-
-/**
- * 从 Plan 目录反推 `<domain>/<lifecycle>/<name>`。
- * @param directory - Plan 目录（绝对路径或任意分隔符的相对路径）。
- * @returns 形状不符时 undefined。
- */
-export const planRefFromDirectory = (directory: string): string | undefined => {
-  const parts = directory.split(/[\\/]/u).filter((part) => part !== "");
-  const at = parts.lastIndexOf("plans");
-  if (at < 2) return undefined;
-  const domain = parts[at - 1];
-  const lifecycle = parts[at + 1];
-  const name = parts[at + 2];
-  if (domain === undefined || name === undefined) return undefined;
-  if (!isPlanLifecycle(lifecycle ?? "")) return undefined;
-  return `${domain}/${lifecycle}/${name}`;
-};
+export const planRefOf = (plan: PlanRef): string => `${plan.domain}/${plan.lifecycle}/${plan.name}`;
 
 const sortedEntries = async (directory: string): Promise<readonly string[]> => {
   try {
@@ -68,7 +50,7 @@ export const listPlans = async (
   workspace: string,
   domainsPath: string,
 ): Promise<readonly PlanRef[]> => {
-  const domainsDirectory = isAbsolute(domainsPath) ? domainsPath : join(workspace, domainsPath);
+  const domainsDirectory = resolveDomainsDirectory(workspace, domainsPath);
   const plans: PlanRef[] = [];
   for (const domain of await sortedEntries(domainsDirectory)) {
     const plansDirectory = join(domainsDirectory, domain, "plans");
@@ -83,9 +65,4 @@ export const listPlans = async (
     }
   }
   return plans;
-};
-
-/** 只保留仍在推进的 Plan（active）。 */
-export const activePlans = (plans: readonly PlanRef[]): readonly PlanRef[] => {
-  return plans.filter((plan) => plan.lifecycle === "active");
 };

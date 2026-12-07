@@ -28,6 +28,4 @@ interface ClientSlots {
 /** 客户端根上下文里本插件会用到的部分。 */
 export interface ClientContext {
   readonly slots: ClientSlots;
-  get(key: string): unknown;
-  effect(callback: (() => void) | void, label?: string): () => void;
 }

@@ -7,7 +7,13 @@
  * @module @kxh4892636/dsh-toolkit/nano-flow/dream/tool
  */
 
-import { applyMarks, defaultStatePath, formatReport, scanDreamInput } from "./scan.mjs";
+import {
+  applyMarks,
+  defaultStatePath,
+  formatMarkResult,
+  formatReport,
+  scanDreamInput,
+} from "./scan.mjs";
 import type { ToolDefinitionLike } from "../session/services.js";
 import {
   asArguments,
@@ -66,14 +72,7 @@ const executeDream = async (
   const marks = readMarks(args);
   if (marks.length === 0) throw new Error("mark 至少传一条 marks");
   const state = applyMarks(stateFile, marks);
-  const lines = [`已推进游标：${stateFile}`];
-  for (const mark of marks) {
-    const planPath = mark.planPath.split("\\").join("/");
-    lines.push(
-      `- ${planPath}#${mark.sessionId} → ${state.plans[planPath]?.sessions?.[mark.sessionId]?.lastSeq}`,
-    );
-  }
-  return lines.join("\n");
+  return formatMarkResult(stateFile, marks, state);
 };
 
 /**

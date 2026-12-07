@@ -1,27 +1,16 @@
 import {
   Component,
   createElement,
-  useEffect,
   useState,
   type ComponentType,
   type FC,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import { Tooltip } from "@deepseek-ai/dsh-client-ui-primitives";
-
-import {
-  NANO_FLOW_NOTES_REFRESH_MS,
-  type NotesSnapshot,
-  type PanelNote,
-  type PanelNoteStatus,
-} from "../contract.js";
-import { fetchNanoFlowNotes } from "./host-api.js";
-import { ensureToolkitStyles } from "./stylesheet.js";
-
-export type { NotesSnapshot, PanelNote, PanelNoteStatus } from "../contract.js";
-
-/** 只挂本面板的 Agent 预设 id。 */
-const NANO_FLOW_PRESET = "nano-flow";
+import { NANO_FLOW_PRESET_ID, type PanelNote, type PanelNoteStatus } from "../../contract.js";
+import { ensureToolkitStyles } from "../stylesheet.js";
+import { useNotesSnapshot } from "./use-notes-snapshot.js";
 
 /** `conversation.input.dock` 会话插槽的标准 props（只声明本组件用到的）。 */
 interface NotesDockProps {
@@ -45,6 +34,8 @@ const STATUS_LABEL: Record<PanelNoteStatus, string> = {
   pending: "待处理",
 };
 
+const STATUS_ORDER: readonly PanelNoteStatus[] = ["in_progress", "blocked", "pending"];
+
 /** 宿主 primitives 的导出在插件 bundle 里可能拿到 undefined；只有可真渲染时才复用。 */
 const isRenderable = (value: unknown): boolean =>
   typeof value === "function" ||
@@ -67,20 +58,28 @@ const tooltipLabel = (note: PanelNote): string => {
   return lines.join("\n");
 };
 
+interface NotesTooltipProps {
+  readonly note: PanelNote;
+  readonly children?: ReactNode;
+}
+
 /**
  * 悬浮提示：宿主 `Tooltip` 的深色气泡（`--dsw-alias-tooltip-bg` + 白字），
  * 锚点由调用方给的整行元素承担；宿主没导出时退回原生 `title`。
  */
-const NotesTooltip: FC<{ readonly note: PanelNote; readonly children?: ReactNode }> = isRenderable(
-  Tooltip,
-)
-  ? ({ note, children }) =>
-      createElement(
+const NotesTooltip: FC<NotesTooltipProps> = isRenderable(Tooltip)
+  ? (props: NotesTooltipProps): ReactElement => {
+      const { note, children } = props;
+      return createElement(
         Tooltip,
         { label: tooltipLabel(note), side: "top", delayMs: 200, portal: true },
         children,
-      )
-  : ({ note, children }) => createElement("span", { title: tooltipLabel(note) }, children);
+      );
+    }
+  : (props: NotesTooltipProps): ReactElement => {
+      const { note, children } = props;
+      return createElement("span", { title: tooltipLabel(note) }, children);
+    };
 
 /** 渲染错误边界：面板内部异常时降级为不渲染，不拖垮整个插槽。 */
 interface BoundaryProps {
@@ -115,53 +114,49 @@ const getBoundaryClass = (): ComponentType<BoundaryProps> => {
 const countLabel = (notes: readonly PanelNote[]): string => {
   const counts: Record<PanelNoteStatus, number> = { in_progress: 0, blocked: 0, pending: 0 };
   for (const note of notes) counts[note.status] = (counts[note.status] ?? 0) + 1;
-  return (["in_progress", "blocked", "pending"] as const)
-    .filter((status) => (counts[status] ?? 0) > 0)
+  return STATUS_ORDER.filter((status) => (counts[status] ?? 0) > 0)
     .map((status) => `${counts[status] ?? 0} ${STATUS_LABEL[status]}`)
     .join(" · ");
 };
 
-/** 面板本体：默认展开，可收起；挂载时轮询宿主快照。 */
-const NotesPanelView: FC<{
+interface NoteRowProps {
+  readonly note: PanelNote;
+}
+
+const NoteRow: FC<NoteRowProps> = (props: NoteRowProps): ReactElement => {
+  const { note } = props;
+  return createElement(
+    "li",
+    { className: "dshtk-notes-item", "data-status": note.status },
+    // 悬浮区是整行：状态名与标题都算「对应项」，只挂在标题上会漏掉大部分行宽。
+    createElement(
+      NotesTooltip,
+      { note },
+      createElement(
+        "span",
+        { className: "dshtk-notes-row" },
+        createElement("span", { className: "dshtk-notes-status" }, STATUS_LABEL[note.status]),
+        createElement("span", { className: "dshtk-notes-content" }, note.name),
+      ),
+    ),
+  );
+};
+
+interface NotesPanelViewProps {
   readonly sessionId: string;
   readonly useProjection: (key: string) => unknown;
-}> = ({ sessionId, useProjection }) => {
+}
+
+/** 面板本体：默认展开，可收起；挂载时轮询宿主快照。 */
+const NotesPanelView: FC<NotesPanelViewProps> = (
+  props: NotesPanelViewProps,
+): ReactElement | null => {
+  const { sessionId, useProjection } = props;
   ensureToolkitStyles();
   const [collapsed, setCollapsed] = useState(false);
-  const [snapshot, setSnapshot] = useState<NotesSnapshot | null | undefined>(undefined);
   const preset = useProjection("agentPreset");
-  useEffect(() => {
-    if (preset !== NANO_FLOW_PRESET) {
-      setSnapshot(undefined);
-      return;
-    }
-    const controller = new AbortController();
-    let retries = 0;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const load = (): void => {
-      fetchNanoFlowNotes(sessionId, controller.signal)
-        .then((next) => {
-          if (controller.signal.aborted) return;
-          setSnapshot(next);
-          // 会话刚打开时宿主可能还没登记，1s 后再试几次。
-          if (next === null && retries < 3) {
-            retries += 1;
-            retryTimer = setTimeout(load, 1_000);
-          }
-        })
-        .catch(() => {
-          // 宿主路由不可达或响应损坏时保持上一次快照；面板下次轮询再试。
-        });
-    };
-    load();
-    const timer = setInterval(load, NANO_FLOW_NOTES_REFRESH_MS);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-      if (retryTimer !== undefined) clearTimeout(retryTimer);
-    };
-  }, [preset, sessionId]);
-  if (preset !== NANO_FLOW_PRESET) return null;
+  const snapshot = useNotesSnapshot(sessionId, preset);
+  if (preset !== NANO_FLOW_PRESET_ID) return null;
   if (snapshot === null || snapshot === undefined) return null;
   // 已绑定 Plan 时面板常驻；未完成列表为空就显示空态，不再整块消失。
   const summary = countLabel(snapshot.notes);
@@ -180,8 +175,8 @@ const NotesPanelView: FC<{
         {
           type: "button",
           className: "dshtk-notes-header",
-          "aria-expanded": String(!collapsed),
-          onClick: () => {
+          "aria-expanded": !collapsed,
+          onClick: (): void => {
             setCollapsed((value) => !value);
           },
         },
@@ -204,31 +199,7 @@ const NotesPanelView: FC<{
                   { className: "dshtk-notes-empty", "data-testid": "nano-flow-notes-empty" },
                   "全部完成",
                 )
-              : snapshot.notes.map((note) =>
-                  createElement(
-                    "li",
-                    {
-                      key: note.name,
-                      className: "dshtk-notes-item",
-                      "data-status": note.status,
-                    },
-                    // 悬浮区是整行：状态名与标题都算「对应项」，只挂在标题上会漏掉大部分行宽。
-                    createElement(
-                      NotesTooltip,
-                      { note },
-                      createElement(
-                        "span",
-                        { className: "dshtk-notes-row" },
-                        createElement(
-                          "span",
-                          { className: "dshtk-notes-status" },
-                          STATUS_LABEL[note.status],
-                        ),
-                        createElement("span", { className: "dshtk-notes-content" }, note.name),
-                      ),
-                    ),
-                  ),
-                ),
+              : snapshot.notes.map((note) => createElement(NoteRow, { key: note.name, note })),
           ),
     ),
   );
@@ -243,16 +214,15 @@ const noSessionHook = <S>(selector: (snapshot: NotesSessionSnapshot) => S): S =>
  * @param props - 会话插槽标准 props（`sessionId` / `useProjection` / `useSession`）。
  * @returns 面板或 `null`。
  */
-export const NotesDock: FC<NotesDockProps> = (props) => {
-  const useSession = props.useSession ?? noSessionHook;
+export const NotesDock: FC<NotesDockProps> = (props: NotesDockProps): ReactElement | null => {
+  const { sessionId: propSessionId, useProjection, useSession = noSessionHook } = props;
   const derived = useSession((snapshot) => snapshot.sessionId);
-  const sessionId = props.sessionId ?? derived;
-  const useProjection = props.useProjection;
+  const sessionId = propSessionId ?? derived;
   if (typeof useProjection !== "function") return null;
   if (sessionId === "" || sessionId === undefined) return null;
   return createElement(
     getBoundaryClass(),
     null,
-    createElement(NotesPanelView, { sessionId, useProjection }),
+    createElement(NotesPanelView, { key: sessionId, sessionId, useProjection }),
   );
 };

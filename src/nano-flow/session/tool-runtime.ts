@@ -1,6 +1,8 @@
-import { isAbsolute, join } from "node:path";
-
 import type { NanoFlowSettings } from "../../contract.js";
+import { serviceOf } from "../../host/services.js";
+import { describeError } from "../../shared/errors.js";
+import { isRecord } from "../../shared/record.js";
+import { assetsTemplatesRoot } from "./assets.js";
 import type { Config } from "./config.js";
 import type {
   HostServices,
@@ -8,10 +10,7 @@ import type {
   ToolTextBlock,
   WorkingDirectoryService,
 } from "./services.js";
-import { describeError } from "../../shared/errors.js";
-import { isRecord } from "../../shared/record.js";
-import { assetsTemplatesRoot } from "./assets.js";
-import { resolveWorkspace } from "./workspace.js";
+import { resolveDomainsDirectory } from "./workspace.js";
 
 /** 各 Nano Flow 工具共享的运行期依赖。 */
 export interface ToolRuntime {
@@ -29,13 +28,13 @@ export interface ToolRuntime {
   /** 领域根的绝对路径。 */
   domainsDirectory(workspace: string): string;
   /** 写入或切换本会话的 Plan 绑定；失败时抛错（显式工具要让用户看到）。 */
-  rebind?(exec: ToolExecContext, planDirectory: string, workspace: string): Promise<void>;
+  rebind(exec: ToolExecContext, planDirectory: string, workspace: string): Promise<void>;
 }
 
 /** 统一把工具结果渲染成一段文本。 */
-export const textBlocks = (value: unknown): readonly ToolTextBlock[] => {
-  return [{ type: "text", text: String(value) }];
-};
+export const textBlocks = (value: unknown): readonly ToolTextBlock[] => [
+  { type: "text", text: String(value) },
+];
 
 /** 把模型传入的参数收窄成对象。 */
 export const asArguments = (raw: unknown): Record<string, unknown> => {
@@ -85,8 +84,6 @@ export const createToolRuntime = (options: {
 }): ToolRuntime => {
   const { services, config, settings, assetsRoot, domainRoot } = options;
   const templatesRoot = assetsTemplatesRoot(assetsRoot);
-  const domainsDirectory = (workspace: string): string =>
-    isAbsolute(domainRoot) ? domainRoot : join(workspace, domainRoot);
   return {
     services,
     config,
@@ -94,7 +91,7 @@ export const createToolRuntime = (options: {
     assetsRoot,
     templatesRoot,
     domainRoot,
-    domainsDirectory,
+    domainsDirectory: (workspace: string): string => resolveDomainsDirectory(workspace, domainRoot),
     async rebind(exec: ToolExecContext, planDirectory: string, workspace: string): Promise<void> {
       const sessionId = (exec.agent as { session?: { id?: string } } | undefined)?.session?.id;
       if (sessionId === undefined) throw new Error("无法确定当前会话，不能绑定 Plan");
@@ -102,14 +99,12 @@ export const createToolRuntime = (options: {
       await options.rebind(sessionId, planDirectory, workspace);
     },
     async workspace(exec: ToolExecContext): Promise<string> {
-      const configured = resolveWorkspace({ configured: config.workspace });
-      if (configured !== undefined) return configured;
-      const workingDirectory = services.get("workingDirectory") as
-        | WorkingDirectoryService
-        | undefined;
+      if (config.workspace !== undefined && config.workspace !== "") return config.workspace;
+      const workingDirectory = serviceOf<WorkingDirectoryService>(services, "workingDirectory");
       if (exec.agent !== undefined && workingDirectory !== undefined) {
         try {
-          return await workingDirectory.ensure(exec.agent, exec.signal);
+          const ensured = await workingDirectory.ensure(exec.agent, exec.signal);
+          if (ensured !== "") return ensured;
         } catch (error) {
           services.logger.warn(
             `nano-flow: 读取会话工作目录失败，回落到进程目录: ${describeError(error)}`,

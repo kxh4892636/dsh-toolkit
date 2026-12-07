@@ -1,21 +1,6 @@
 import { execFile } from "node:child_process";
 
-/** 一条校验问题。 */
-interface CheckIssue {
-  readonly path: string;
-  readonly rule: string;
-  readonly message: string;
-}
-
-/** 一次校验的结果。 */
-interface CheckResult {
-  readonly ok: boolean;
-  readonly errors: readonly CheckIssue[];
-  readonly warnings: readonly CheckIssue[];
-  /** 本次自动修复的条目；旧脚本没有该字段时为空。 */
-  readonly fixed: readonly CheckIssue[];
-  readonly updated: readonly string[];
-}
+import type { CheckIssue, CheckResult } from "./check-domain.mjs";
 
 const isIssue = (value: unknown): value is CheckIssue => {
   if (typeof value !== "object" || value === null) return false;
@@ -106,9 +91,4 @@ export const runCheck = (options: {
       },
     );
   });
-};
-
-/** 把校验问题渲染成给模型看的文本。 */
-export const formatIssues = (errors: readonly CheckIssue[]): string => {
-  return errors.map((issue) => `${issue.path}: [${issue.rule}] ${issue.message}`).join("\n");
 };

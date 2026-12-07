@@ -1,4 +1,4 @@
-import { createElement, type FC } from "react";
+import { createElement, type FC, type ReactElement } from "react";
 
 /** 侧边栏图标收到的 owner props：边长与是否选中（`sidebar.panellist` 的契约）。 */
 interface PanelIconProps {
@@ -13,8 +13,8 @@ interface PanelIconProps {
  * **`stroke-width=1`**（宿主全部图标都是 1）、圆头圆角，因此视觉粗细与「插件」「自动化任务」
  * 一致；尺寸由 owner props 的 `size` 决定（收起态 18、展开态 16）。
  */
-export const ToolkitPanelIcon: FC<PanelIconProps> = (props) => {
-  const size = props.size ?? 16;
+export const ToolkitPanelIcon: FC<PanelIconProps> = (props: PanelIconProps): ReactElement => {
+  const { size = 16 } = props;
   return createElement(
     "svg",
     {
@@ -23,9 +23,9 @@ export const ToolkitPanelIcon: FC<PanelIconProps> = (props) => {
       viewBox: "0 0 16 16",
       fill: "none",
       stroke: "currentColor",
-      "stroke-width": 1,
-      "stroke-linecap": "round",
-      "stroke-linejoin": "round",
+      strokeWidth: 1,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
       "aria-hidden": "true",
     },
     createElement("rect", { x: 2.5, y: 5.5, width: 11, height: 8, rx: 1.5 }),

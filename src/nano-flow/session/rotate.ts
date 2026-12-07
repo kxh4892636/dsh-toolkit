@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
-import type { NanoFlowSettings } from "../../contract.js";
+import { NANO_FLOW_PRESET_ID, type NanoFlowSettings } from "../../contract.js";
+import { serviceOf } from "../../host/services.js";
 import { describeError } from "../../shared/errors.js";
 import { getCompactionBridge, type CompactionBridge } from "../assembly/compaction-bridge.js";
 import type { HostServices } from "./services.js";
@@ -46,9 +47,11 @@ export interface PromptRequestLike {
   readonly [key: string]: unknown;
 }
 
+type PromptFn = (request: PromptRequestLike, signal: AbortSignal) => Promise<{ accepted: boolean }>;
+
 /** 会话控制器的提示注入。 */
 interface SessionControllerLike {
-  prompt(request: PromptRequestLike, signal: AbortSignal): Promise<{ accepted: boolean }>;
+  prompt: PromptFn;
 }
 
 /** `agents` 注册表：只取存活 agent（agent 与 session 同 id）。 */
@@ -97,14 +100,10 @@ export const POST_COMPACT_PROMPT =
   "（轮转后恢复）读取 `spec.md` 与 `notes_index.md`，然后执行 `nano_flow_check`。";
 
 /** 等注入那一轮跑完的预算：超时只 warn，继续下一段，不阻断用户消息。 */
-export const TURN_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const TURN_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 
-/**
- * 会话里出现过的最大轮号。
- * @param events - 会话日志快照。
- * @returns 最大轮号；还没有任何轮次时为 undefined。
- */
-export const lastTurnOf = (
+/** 会话里出现过的最大轮号；还没有任何轮次时为 undefined。 */
+const lastTurnOf = (
   events: readonly { readonly type: string; readonly data?: unknown }[],
 ): number | undefined => {
   let last: number | undefined;
@@ -118,40 +117,6 @@ export const lastTurnOf = (
   return last;
 };
 
-/**
- * 会话当前运行的预设：以日志里最后一条 `agent-preset/selected` 为准。
- *
- * 存活会话 header 的 `agentPreset` 在恢复会话时并不可靠（回到默认值），
- * 因此优先扫事件，扫不到才退回 header。
- * @param session - 目标会话。
- * @returns 预设 id；两个来源都没有时 undefined。
- */
-export const selectedPreset = (session: RotationSession): string | undefined => {
-  let events: readonly { readonly type: string; readonly data?: unknown }[] = [];
-  try {
-    events = session.snapshotEvents?.() ?? [];
-  } catch {
-    events = [];
-  }
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event?.type !== "agent-preset/selected") continue;
-    const preset = (event.data as { agentPreset?: unknown } | undefined)?.agentPreset;
-    if (typeof preset === "string" && preset !== "") return preset;
-  }
-  return session.header?.agentPreset;
-};
-
-const service = <T>(services: HostServices, name: string): T | undefined => {
-  try {
-    const value = services.get(name);
-    return typeof value === "object" && value !== null ? (value as T) : undefined;
-  } catch {
-    // 读数失败（宿主不暴露该服务）时按缺失处理，轮转不介入。
-    return undefined;
-  }
-};
-
 /** 会话日志快照；读不到时按空处理。 */
 const eventsOf = (
   session: RotationSession,
@@ -161,6 +126,25 @@ const eventsOf = (
   } catch {
     return [];
   }
+};
+
+/**
+ * 会话当前运行的预设：以日志里最后一条 `agent-preset/selected` 为准。
+ *
+ * 存活会话 header 的 `agentPreset` 在恢复会话时并不可靠（回到默认值），
+ * 因此优先扫事件，扫不到才退回 header。
+ * @param session - 目标会话。
+ * @returns 预设 id；两个来源都没有时 undefined。
+ */
+export const selectedPreset = (session: RotationSession): string | undefined => {
+  const events = eventsOf(session);
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== "agent-preset/selected") continue;
+    const preset = (event.data as { agentPreset?: unknown } | undefined)?.agentPreset;
+    if (typeof preset === "string" && preset !== "") return preset;
+  }
+  return session.header?.agentPreset;
 };
 
 /** 最后一轮是否已结束：没有未闭合的 `turn/start`。 */
@@ -205,6 +189,151 @@ interface RotationTarget {
   readonly bridge: CompactionBridge;
 }
 
+interface WarnLogger {
+  warn(message: string): void;
+}
+
+/**
+ * 注入一轮并把这一轮等完；失败只 warn。
+ *
+ * 等待先挂上再注入，否则那一轮的 `turn/end` 可能在订阅建立前就发过。
+ */
+const runInjectedTurn = async (params: {
+  readonly session: RotationSession;
+  readonly request: PromptRequestLike;
+  readonly signal: AbortSignal;
+  readonly text: string;
+  readonly stage: string;
+  readonly original: PromptFn;
+  readonly waitForTurnEnd: WaitForTurnEnd;
+  readonly logger: WarnLogger;
+}): Promise<boolean> => {
+  const { session, request, signal, text, stage, original, waitForTurnEnd, logger } = params;
+  const gate = new AbortController();
+  const waiting = {
+    sessionId: session.id,
+    signal: AbortSignal.any([signal, gate.signal]),
+    timeoutMs: TURN_WAIT_TIMEOUT_MS,
+  };
+  const afterTurn = lastTurnOf(eventsOf(session));
+  const settled =
+    afterTurn === undefined ? waitForTurnEnd(waiting) : waitForTurnEnd({ ...waiting, afterTurn });
+  // 注入自己抛错时这个等待没人 await，先挂一个 catch 兜住未处理的 rejection。
+  settled.catch(() => {});
+  try {
+    const injected: PromptRequestLike = {
+      ...request,
+      requestId: randomUUID(),
+      content: [{ type: "text", text }],
+    };
+    const accepted = await original(injected, signal);
+    if (accepted.accepted === false) {
+      gate.abort();
+      logger.warn(`nano-flow: rotation ${stage} turn was not accepted`);
+      return false;
+    }
+    await settled;
+    return true;
+  } catch (error) {
+    gate.abort();
+    logger.warn(`nano-flow: rotation ${stage} turn failed: ${describeError(error)}`);
+    return false;
+  }
+};
+
+/**
+ * 让预设 realm 里的压缩引擎摘要旧历史；失败（含 `busy`）只 warn。
+ *
+ * 引擎的手动路径要求 agent 处于 idle 且没有开着的 turn，否则抛
+ * `ManualCompactionError('busy')`；内部自己 `sessions.flush`，写
+ * `compaction/start|summary|end` 与一条替换用户消息。
+ */
+const compactNow = async (
+  rotation: RotationTarget,
+  signal: AbortSignal,
+  logger: WarnLogger,
+): Promise<void> => {
+  try {
+    await rotation.bridge(rotation.agent, signal);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    const suffix = typeof code === "string" && code !== "" ? ` (${code})` : "";
+    logger.warn(`nano-flow: rotation compaction failed${suffix}: ${describeError(error)}`);
+  }
+};
+
+/** 判断会话此刻是否达到轮转条件（超阈值、无并发、在轮次边界且较上次轮转已有新输出）。 */
+const shouldRotate = (params: {
+  readonly session: RotationSession;
+  readonly meter: TokenMeterLike;
+  readonly settings: () => NanoFlowSettings;
+  readonly rotating: ReadonlySet<string>;
+  readonly rotatedAt: ReadonlyMap<string, number>;
+}): boolean => {
+  const { session, meter, settings, rotating, rotatedAt } = params;
+  const pressure = meter.contextPressure(session);
+  const used = pressure.projectedTokens ?? pressure.pressureTokens;
+  const window = pressure.contextWindow;
+  if (used === undefined || window === undefined || window <= 0) return false;
+  if (used < window * settings().rotateAt) return false;
+  if (rotating.has(session.id)) return false;
+  // 正在跑的回合不能压缩：idle 引擎与「当前那一步之后要用的历史」都要求轮次边界。
+  const events = eventsOf(session);
+  if (!turnClosed(events)) return false;
+  const rotated = rotatedAt.get(session.id);
+  return rotated === undefined || advancedSince(events, rotated);
+};
+
+/** 在后台与调用方断连解耦地串行执行四步轮转，并在结束时释放状态与记录锚点。 */
+const runRotationBackground = async (params: {
+  readonly session: RotationSession;
+  readonly request: PromptRequestLike;
+  readonly rotation: RotationTarget;
+  readonly original: PromptFn;
+  readonly waitForTurnEnd: WaitForTurnEnd;
+  readonly logger: WarnLogger;
+  readonly rotating: Set<string>;
+  readonly rotatedAt: Map<string, number>;
+}): Promise<void> => {
+  const { session, request, rotation, original, waitForTurnEnd, logger, rotating, rotatedAt } =
+    params;
+  // 轮转一旦开始就与调用方断连解耦：客户端拆掉 RPC 时仍要走完压缩并放行消息。
+  const detached = new AbortController().signal;
+  try {
+    // 前一步没跑完（超时/注入被拒）时轮次还在，压缩必然 busy：直接跳过，别制造一次假失败。
+    const preOk = await runInjectedTurn({
+      session,
+      request,
+      signal: detached,
+      text: PRE_COMPACT_PROMPT,
+      stage: "pre-compact",
+      original,
+      waitForTurnEnd,
+      logger,
+    });
+    if (preOk) await compactNow(rotation, detached, logger);
+    await runInjectedTurn({
+      session,
+      request,
+      signal: detached,
+      text: POST_COMPACT_PROMPT,
+      stage: "post-compact",
+      original,
+      waitForTurnEnd,
+      logger,
+    });
+    // 四步里的三段都已各自 warn 过；用户这条消息一定放行，同样不受调用方断连影响。
+    await original(request, detached);
+  } catch (error) {
+    // 这条 Promise 已脱手：放行失败只能留痕，reject 会变成未处理的 rejection。
+    logger.warn(`nano-flow: rotation release failed: ${describeError(error)}`);
+  } finally {
+    rotating.delete(session.id);
+    const anchor = maxSeq(eventsOf(session));
+    if (anchor !== undefined) rotatedAt.set(session.id, anchor);
+  }
+};
+
 /**
  * 创建轮转引擎：`queue` 消息到达且上下文压力达阈值时，串行跑四步，用户消息最后放行。
  *
@@ -223,12 +352,11 @@ interface RotationTarget {
  * @returns 只挂压力包装的引擎；缺 sessionController / tokenMeter / seam 时 attach 为空操作。
  */
 export const createRotation = (options: RotationOptions): RotationEngine => {
-  const { services, config, settings } = options;
-  const meter = service<TokenMeterLike>(services, "tokenMeter");
-  const controller = service<SessionControllerLike>(services, "sessionController");
-  const presetId = config.presetId ?? "nano-flow";
+  const { services, config, settings, waitForTurnEnd } = options;
+  const meter = serviceOf<TokenMeterLike>(services, "tokenMeter");
+  const controller = serviceOf<SessionControllerLike>(services, "sessionController");
+  const presetId = config.presetId ?? NANO_FLOW_PRESET_ID;
   const sessionOf = options.sessionOf ?? ((): undefined => undefined);
-  const waitForTurnEnd = options.waitForTurnEnd;
   const isNanoFlow = (session: RotationSession): boolean =>
     options.isNanoFlow?.(session) ?? selectedPreset(session) === presetId;
   /** 同一会话的并发轮转只执行一次。 */
@@ -236,159 +364,23 @@ export const createRotation = (options: RotationOptions): RotationEngine => {
   /** 上一次轮转完成时的最大 seq；要有新的 assistant 输出才允许再轮转。 */
   const rotatedAt = new Map<string, number>();
 
-  /**
-   * agent 与压缩桥；缺 agents 服务、缺 agent 或没登记桥时 undefined。
-   *
-   * 引擎不能从 `agent.ctx.get('compaction')` 取：它在预设的 isolate realm 里，
-   * 根作用域看不到。引擎由预设内 `compactBridgeOnly` 那一行登记进模块级桥。
-   */
-  const targetOf = (sessionId: string): RotationTarget | undefined => {
-    const agents = service<AgentsLike>(services, "agents");
-    const agent = agents?.get(sessionId);
-    if (agent === undefined || agent === null) return undefined;
-    const bridge = getCompactionBridge();
-    if (bridge === undefined) return undefined;
-    return { agent, bridge };
-  };
-
   const original =
     controller !== undefined && typeof controller.prompt === "function"
       ? controller.prompt.bind(controller)
       : undefined;
-  const target =
-    controller === undefined
-      ? undefined
-      : (controller as unknown as { prompt: SessionControllerLike["prompt"] });
-
-  /**
-   * 注入一轮并把这一轮等完；失败只 warn。
-   *
-   * 等待先挂上再注入，否则那一轮的 `turn/end` 可能在订阅建立前就发过。
-   * @param sessionId - 目标会话（与 agent 同 id）。
-   * @param request - 用户那条 prompt，用来继承 sessionId 与其余字段。
-   * @param signal - 取消信号；轮转分支传的是脱离调用方的 detached 信号。
-   * @param text - 注入的正文。
-   * @param stage - 日志里区分「压缩前 / 压缩后」。
-   */
-  const runInjectedTurn = async (
-    session: RotationSession,
-    request: PromptRequestLike,
-    signal: AbortSignal,
-    text: string,
-    stage: string,
-  ): Promise<boolean> => {
-    if (waitForTurnEnd === undefined || original === undefined) return false;
-    const gate = new AbortController();
-    const waiting = {
-      sessionId: session.id,
-      signal: AbortSignal.any([signal, gate.signal]),
-      timeoutMs: TURN_WAIT_TIMEOUT_MS,
-    };
-    const afterTurn = lastTurnOf(eventsOf(session));
-    const settled =
-      afterTurn === undefined ? waitForTurnEnd(waiting) : waitForTurnEnd({ ...waiting, afterTurn });
-    // 注入自己抛错时这个等待没人 await，先挂一个 catch 兜住未处理的 rejection。
-    settled.catch(() => {});
-    try {
-      const injected: PromptRequestLike = {
-        ...request,
-        requestId: randomUUID(),
-        content: [{ type: "text", text }],
-      };
-      const accepted = await original(injected, signal);
-      if (accepted.accepted === false) {
-        gate.abort();
-        services.logger.warn(`nano-flow: rotation ${stage} turn was not accepted`);
-        return false;
-      }
-      await settled;
-      return true;
-    } catch (error) {
-      gate.abort();
-      services.logger.warn(`nano-flow: rotation ${stage} turn failed: ${describeError(error)}`);
-      return false;
-    }
-  };
-
-  /**
-   * 让预设 realm 里的压缩引擎摘要旧历史；失败（含 `busy`）只 warn。
-   *
-   * 引擎的手动路径要求 agent 处于 idle 且没有开着的 turn，否则抛
-   * `ManualCompactionError('busy')`；内部自己 `sessions.flush`，写
-   * `compaction/start|summary|end` 与一条替换用户消息。
-   */
-  const compactNow = async (rotation: RotationTarget, signal: AbortSignal): Promise<void> => {
-    try {
-      await rotation.bridge(rotation.agent, signal);
-    } catch (error) {
-      const code = (error as { code?: unknown } | null)?.code;
-      const suffix = typeof code === "string" && code !== "" ? ` (${code})` : "";
-      services.logger.warn(
-        `nano-flow: rotation compaction failed${suffix}: ${describeError(error)}`,
-      );
-    }
-  };
-
-  const redirect = async (
-    session: RotationSession,
-    request: PromptRequestLike,
-    signal: AbortSignal,
-  ): Promise<{ accepted: boolean }> => {
-    const fallback = (): Promise<{ accepted: boolean }> => original!(request, signal);
-    if (meter === undefined || original === undefined || waitForTurnEnd === undefined) {
-      return fallback();
-    }
-    const pressure = meter.contextPressure(session);
-    const used = pressure.projectedTokens ?? pressure.pressureTokens;
-    const window = pressure.contextWindow;
-    if (used === undefined || window === undefined || window <= 0) return fallback();
-    if (used < window * settings().rotateAt) return fallback();
-    if (rotating.has(session.id)) return fallback();
-    const rotation = targetOf(session.id);
-    if (rotation === undefined) {
-      // 过阈值却没有压缩桥（预设没挂、或那一行没登记上）：静默不轮转会让上下文一路涨，留一条痕。
-      services.logger.warn(
-        `nano-flow: rotation skipped for "${session.id}": this preset exposes no compaction bridge`,
-      );
-      return fallback();
-    }
-    // 正在跑的回合不能压缩：idle 引擎与「当前那一步之后要用的历史」都要求轮次边界。
-    const events = eventsOf(session);
-    if (!turnClosed(events)) return fallback();
-    const rotated = rotatedAt.get(session.id);
-    if (rotated !== undefined && !advancedSince(events, rotated)) return fallback();
-
-    rotating.add(session.id);
-    // 轮转一旦开始就与调用方断连解耦：客户端拆掉 RPC 时仍要走完压缩并放行消息。
-    const detached = new AbortController().signal;
-    const background = async (): Promise<void> => {
-      try {
-        // 前一步没跑完（超时/注入被拒）时轮次还在，压缩必然 busy：直接跳过，别制造一次假失败。
-        if (await runInjectedTurn(session, request, detached, PRE_COMPACT_PROMPT, "pre-compact")) {
-          await compactNow(rotation, detached);
-        }
-        await runInjectedTurn(session, request, detached, POST_COMPACT_PROMPT, "post-compact");
-        // 四步里的三段都已各自 warn 过；用户这条消息一定放行，同样不受调用方断连影响。
-        await original!(request, detached);
-      } catch (error) {
-        // 这条 Promise 已脱手：放行失败只能留痕，reject 会变成未处理的 rejection。
-        services.logger.warn(`nano-flow: rotation release failed: ${describeError(error)}`);
-      } finally {
-        rotating.delete(session.id);
-        const anchor = maxSeq(eventsOf(session));
-        if (anchor !== undefined) rotatedAt.set(session.id, anchor);
-      }
-    };
-    // 扣住调用方 RPC 的代价是客户端切走后受理证明无主；受理立刻回，链路自己跑完。
-    void background();
-    return { accepted: true };
-  };
 
   return {
     attach(): () => void {
-      if (original === undefined || target === undefined) return () => {};
-      const previous = target.prompt;
-      const wrapped: SessionControllerLike["prompt"] = async (request, signal) => {
+      if (
+        controller === undefined ||
+        original === undefined ||
+        meter === undefined ||
+        waitForTurnEnd === undefined
+      ) {
+        return () => {};
+      }
+      const previous = controller.prompt;
+      const wrapped: PromptFn = async (request, signal) => {
         if (request.mode !== "queue") return original(request, signal);
         const session = sessionOf(request.sessionId);
         if (session === undefined) return original(request, signal);
@@ -397,11 +389,36 @@ export const createRotation = (options: RotationOptions): RotationEngine => {
           return original(request, signal);
         }
         if (!isNanoFlow(session)) return original(request, signal);
-        return redirect(session, request, signal);
+        if (!shouldRotate({ session, meter, settings, rotating, rotatedAt })) {
+          return original(request, signal);
+        }
+        const agent = serviceOf<AgentsLike>(services, "agents")?.get(session.id);
+        if (agent === undefined || agent === null) return original(request, signal);
+        const bridge = getCompactionBridge();
+        if (bridge === undefined) {
+          // 过阈值却没有压缩桥（预设没挂、或那一行没登记上）：静默不轮转会让上下文一路涨，留一条痕。
+          services.logger.warn(
+            `nano-flow: rotation skipped for "${session.id}": this preset exposes no compaction bridge`,
+          );
+          return original(request, signal);
+        }
+        rotating.add(session.id);
+        // 扣住调用方 RPC 的代价是客户端切走后受理证明无主；受理立刻回，链路自己跑完。
+        void runRotationBackground({
+          session,
+          request,
+          rotation: { agent, bridge },
+          original,
+          waitForTurnEnd,
+          logger: services.logger,
+          rotating,
+          rotatedAt,
+        });
+        return { accepted: true };
       };
-      target.prompt = wrapped;
+      controller.prompt = wrapped;
       return () => {
-        if (target.prompt === wrapped) target.prompt = previous;
+        if (controller.prompt === wrapped) controller.prompt = previous;
       };
     },
   };

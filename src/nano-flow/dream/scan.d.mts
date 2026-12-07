@@ -1,4 +1,4 @@
-/** dream-scan.mjs 的类型声明（脚本随包分发，扩展侧只读不改）。 */
+/** dream/scan.mjs 的类型声明（随包分发为 scripts/dream-scan.mjs，扩展侧只读不改）。 */
 
 export interface DreamTurn {
   readonly turn: number | null;
@@ -19,6 +19,7 @@ export interface DreamSessionInput {
 export interface DreamPlanInput {
   readonly planPath: string;
   readonly sessions: readonly DreamSessionInput[];
+  readonly skipped: DreamSkipped;
 }
 
 export interface DreamDomainInput {
@@ -109,9 +110,14 @@ export const scanDreamInput: (options?: DreamScanOptions) => DreamScanReport;
 
 export const applyMarks: (statePath: string, marks: readonly DreamMark[]) => DreamState;
 
-export const readState: (file: string) => DreamState;
-
 export const defaultStatePath: () => string | undefined;
 
 /** 把扫描结果渲染成给模型看的文本。 */
 export const formatReport: (report: DreamScanReport) => string;
+
+/** 把游标推进结果渲染成给模型看的文本。 */
+export const formatMarkResult: (
+  statePath: string,
+  marks: readonly DreamMark[],
+  state: DreamState,
+) => string;

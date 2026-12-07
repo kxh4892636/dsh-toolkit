@@ -11,8 +11,6 @@ export const NANO_FLOW_SERVICE = "toolkitNanoFlow";
 export interface ToolkitNanoFlowFacade {
   /** 当前生效的上限与轮转阈值。 */
   settings(): NanoFlowSettings;
-  /** 合并并落盘设置。 */
-  updateSettings(patch: unknown): Promise<NanoFlowSettings>;
   /** 写入或覆盖会话↔Plan 绑定；只有 nano_flow_bind 会调用。 */
   rebindSession(sessionId: string, planDirectory: string, workspace: string): Promise<void>;
 }

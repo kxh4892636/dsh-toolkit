@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { applyMarks, formatReport, scanDreamInput } from "./scan.mjs";
+import { applyMarks, formatMarkResult, formatReport, scanDreamInput } from "./scan.mjs";
 
 const roots: string[] = [];
 
@@ -220,6 +220,43 @@ describe("scanDreamInput", () => {
     const plan = planOf(scanDreamInput({ rootDir: root, statePath: join(root, "cursor.json") }));
     expect(plan?.sessions[0]?.turns).toHaveLength(1);
   });
+
+  it("strips both single and double quotes around frontmatter status", async () => {
+    const root = await makeRoot();
+    await mkdir(join(root, PLAN_PATH), { recursive: true });
+    await writeFile(join(root, PLAN_PATH, "spec.md"), frontmatter(PLAN, "'in_progress'"), "utf8");
+    await writeFile(
+      join(root, PLAN_PATH, "001-单引号.md"),
+      frontmatter("001-单引号", "'completed'"),
+      "utf8",
+    );
+    await writeFile(
+      join(root, PLAN_PATH, "002-双引号.md"),
+      frontmatter("002-双引号", '"completed"'),
+      "utf8",
+    );
+    await writeFile(
+      join(root, PLAN_PATH, "003-待办.md"),
+      frontmatter("003-待办", "'pending'"),
+      "utf8",
+    );
+    const report = scanDreamInput({ rootDir: root, statePath: join(root, "cursor.json") });
+    const plan = report.inventory[0]?.plans[0];
+    expect(plan?.specStatus).toBe("in_progress");
+    expect(plan?.notesCompleted).toBe(2);
+    expect(plan?.notesTotal).toBe(3);
+  });
+
+  it("throws when neither statePath nor DSH_HOME is provided", async () => {
+    const root = await makeRoot();
+    const saved = process.env["DSH_HOME"];
+    delete process.env["DSH_HOME"];
+    try {
+      expect(() => scanDreamInput({ rootDir: root })).toThrow(/DSH_HOME/u);
+    } finally {
+      if (saved !== undefined) process.env["DSH_HOME"] = saved;
+    }
+  });
 });
 
 describe("applyMarks", () => {
@@ -242,5 +279,19 @@ describe("applyMarks", () => {
     applyMarks(statePath, [{ planPath: PLAN_PATH, sessionId: SESSION_A, seq: 533 }]);
     const report = scanDreamInput({ rootDir: root, statePath });
     expect(report.domains).toEqual([]);
+  });
+
+  it("normalizes backslash planPath in both cursor storage and formatted output", async () => {
+    const root = await makeRoot();
+    await writeLog(root, [header(SESSION_A), turn(SESSION_A, 1, 4, 533, "第一轮")]);
+    const statePath = join(root, "cursor.json");
+    const winPath = PLAN_PATH.replaceAll("/", "\\");
+    const marks = [{ planPath: winPath, sessionId: SESSION_A, seq: 533 }];
+    const state = applyMarks(statePath, marks);
+    expect(state.plans[PLAN_PATH]?.sessions[SESSION_A]?.lastSeq).toBe(533);
+    expect(formatMarkResult(statePath, marks, state)).toContain(
+      `- ${PLAN_PATH}#${SESSION_A} → 533`,
+    );
+    expect(scanDreamInput({ rootDir: root, statePath }).domains).toEqual([]);
   });
 });

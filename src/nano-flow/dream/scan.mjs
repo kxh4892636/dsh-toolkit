@@ -56,11 +56,25 @@ const mtimeOf = (file) => statOf(file)?.mtime.toISOString() ?? null;
 
 const sizeOf = (file) => statOf(file)?.size ?? null;
 
-/** 只取头里的 status 标量：scan 是盘点不是校验，坏头按缺失处理。 */
+const day = (iso) => (iso === null ? "无" : iso.slice(0, 10));
+
+/** 只取头里的 status 标量：scan 是盘点不是校验，坏头或读失败按缺失处理。 */
 const statusOf = (file) => {
-  if (!fs.existsSync(file)) return null;
-  const head = fs.readFileSync(file, "utf8").match(/^---\r?\n([\s\S]*?)\r?\n---/u)?.[1] ?? "";
-  return head.match(/^status:\s*"?(.+?)"?\s*$/mu)?.[1] ?? null;
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+  const head = text.match(/^---\r?\n([\s\S]*?)\r?\n---/u)?.[1] ?? "";
+  const raw = head.match(/^status:[ \t]*([^\r\n]+?)[ \t\r]*$/mu)?.[1];
+  if (raw === undefined) return null;
+  const unquoted =
+    (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) ||
+    (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
+      ? raw.slice(1, -1)
+      : raw;
+  return unquoted === "" ? null : unquoted;
 };
 
 const defaultStatePath = () => {
@@ -90,8 +104,13 @@ const readState = (file) => {
 const writeState = (file, state) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temporary = file + "." + process.pid + ".tmp";
-  fs.writeFileSync(temporary, JSON.stringify(state, null, 2) + "\n", "utf8");
-  fs.renameSync(temporary, file);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(state, null, 2) + "\n", "utf8");
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
 };
 
 const readJsonLines = (file) => {
@@ -157,7 +176,7 @@ const lastSeqOf = (state, planPath, sessionId) => {
 const scanPlan = (rootDir, planDirectory, state) => {
   const logFile = path.join(planDirectory, "log.jsonl");
   if (!fs.existsSync(logFile)) return null;
-  const planPath = path.relative(rootDir, planDirectory).split(path.sep).join("/");
+  const planPath = path.relative(rootDir, planDirectory).replaceAll("\\", "/");
   const parsed = readJsonLines(logFile);
   const skipped = { malformed: parsed.malformed, unknown: 0, invalidTurn: 0 };
   const bySession = new Map();
@@ -288,7 +307,7 @@ const scanDreamInput = (options = {}) => {
       for (const planName of listDirectories(path.join(domainsRoot, domain, "plans", lifecycle))) {
         const planDirectory = path.join(domainsRoot, domain, "plans", lifecycle, planName);
         // 存量按目录枚举（与 ls 一致）：老 Plan 没有 log.jsonl，仍要盘点。
-        const planPath = path.relative(rootDir, planDirectory).split(path.sep).join("/");
+        const planPath = path.relative(rootDir, planDirectory).replaceAll("\\", "/");
         stored.push(storedPlan(planDirectory, planPath, lifecycle));
         const scanned = scanPlan(rootDir, planDirectory, state);
         if (scanned === null) continue;
@@ -319,7 +338,7 @@ const applyMarks = (statePath, marks) => {
   const state = readState(statePath);
   const now = new Date().toISOString();
   for (const mark of marks) {
-    const planPath = mark.planPath.split(path.sep).join("/");
+    const planPath = mark.planPath.replaceAll("\\", "/");
     const entry = state.plans[planPath] ?? { sessions: {} };
     const sessions = entry.sessions ?? {};
     const previous = lastSeqOf(state, planPath, mark.sessionId);
@@ -364,8 +383,6 @@ const formatSession = (session) => {
   }
   return lines;
 };
-
-const day = (iso) => (iso === null ? "无" : iso.slice(0, 10));
 
 const kb = (bytes) => (bytes === null ? "无" : Math.round(bytes / 1024) + " KB");
 
@@ -521,20 +538,24 @@ const parseArgs = (argv) => {
   return options;
 };
 
+const formatMarkResult = (statePath, marks, state) => {
+  const lines = ["已推进游标：" + statePath];
+  for (const mark of marks) {
+    const planPath = mark.planPath.replaceAll("\\", "/");
+    lines.push(
+      "- " + planPath + "#" + mark.sessionId + " → " + lastSeqOf(state, planPath, mark.sessionId),
+    );
+  }
+  return lines.join("\n");
+};
+
 const run = (argv) => {
   const options = parseArgs(argv);
   if (options.marks.length > 0) {
     const statePath = options.statePath ?? defaultStatePath();
     if (statePath === undefined) throw new Error("找不到游标路径：设置 DSH_HOME 或传 --state");
     const state = applyMarks(statePath, options.marks);
-    const lines = ["已推进游标：" + statePath];
-    for (const mark of options.marks) {
-      const planPath = mark.planPath.split(path.sep).join("/");
-      lines.push(
-        "- " + planPath + "#" + mark.sessionId + " → " + lastSeqOf(state, planPath, mark.sessionId),
-      );
-    }
-    console.log(lines.join("\n"));
+    console.log(formatMarkResult(statePath, options.marks, state));
     return 0;
   }
   const report = scanDreamInput(options);
@@ -561,4 +582,4 @@ if (invoked !== "" && samePath(invoked, fileURLToPath(import.meta.url))) {
   }
 }
 
-export { scanDreamInput, applyMarks, readState, defaultStatePath, formatReport };
+export { scanDreamInput, applyMarks, defaultStatePath, formatReport, formatMarkResult };

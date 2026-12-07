@@ -1,22 +1,16 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { createTempDirs } from "../session/test-support.js";
 import { buildNotesSnapshot, readPanelNotes } from "./notes.js";
 
-const roots: string[] = [];
+const dirs = createTempDirs("nano-flow-notes-");
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await dirs.cleanup();
 });
-
-const makeRoot = async (): Promise<string> => {
-  const root = await mkdtemp(join(tmpdir(), "nano-flow-notes-"));
-  roots.push(root);
-  return root;
-};
 
 const noteBody = (name: string, status: string, description: string): string =>
   [
@@ -51,7 +45,7 @@ const planDirectory = (root: string, plan: string): string =>
 
 describe("readPanelNotes", () => {
   it("keeps only unfinished notes, sorted by file name", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = "2026-11-08-演示";
     await writeNote(root, plan, "002-第二个.md", "in_progress");
     await writeNote(root, plan, "001-第一个.md", "pending");
@@ -66,7 +60,7 @@ describe("readPanelNotes", () => {
   });
 
   it("carries reason and next_step so the panel can show them", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = "2026-11-08-演示";
     const directory = planDirectory(root, plan);
     await mkdir(directory, { recursive: true });
@@ -98,7 +92,7 @@ describe("readPanelNotes", () => {
   });
 
   it("omits an empty reason and next_step instead of sending blank lines", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = "2026-11-08-演示";
     const directory = planDirectory(root, plan);
     await mkdir(directory, { recursive: true });
@@ -125,14 +119,14 @@ describe("readPanelNotes", () => {
   });
 
   it("returns an empty list for a missing directory", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     expect(readPanelNotes(join(root, "missing"))).toEqual([]);
   });
 });
 
 describe("buildNotesSnapshot", () => {
   it("returns the plan name, relative path and unfinished notes", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = "2026-11-08-演示";
     await writeNote(root, plan, "001-第一个.md", "pending");
     const snapshot = buildNotesSnapshot(root, planDirectory(root, plan));
@@ -144,7 +138,7 @@ describe("buildNotesSnapshot", () => {
   });
 
   it("keeps an empty snapshot when every note is completed", async () => {
-    const root = await makeRoot();
+    const root = await dirs.make();
     const plan = "2026-11-08-演示";
     await writeNote(root, plan, "001-完成.md", "completed");
     expect(buildNotesSnapshot(root, planDirectory(root, plan))).toEqual({
