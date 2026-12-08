@@ -10,6 +10,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -77,10 +78,29 @@ const statusOf = (file) => {
   return unquoted === "" ? null : unquoted;
 };
 
-const defaultStatePath = () => {
-  const home = process.env["DSH_HOME"];
-  return home === undefined || home === "" ? undefined : path.join(home, STATE_RELATIVE);
+const expandHomePath = (value) => {
+  if (value === "~") return os.homedir() || undefined;
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    const home = os.homedir();
+    return home === "" ? undefined : path.join(home, value.slice(2));
+  }
+  return value;
 };
+
+/** 缺省游标路径：优先 $DSH_HOME（忽略空白、展开 ~），未设时与宿主一致回落到 ~/.dsh。 */
+const defaultStatePath = () => {
+  const raw = process.env["DSH_HOME"];
+  try {
+    const home =
+      raw !== undefined && raw.trim() !== "" ? expandHomePath(raw) : expandHomePath("~/.dsh");
+    return home === undefined ? undefined : path.join(path.resolve(home), STATE_RELATIVE);
+  } catch {
+    return undefined;
+  }
+};
+
+const resolveStatePath = (explicit) =>
+  typeof explicit === "string" && explicit.trim() !== "" ? explicit : defaultStatePath();
 
 const emptyState = () => ({ version: STATE_VERSION, plans: {} });
 
@@ -285,7 +305,7 @@ const docInventory = (domainsRoot, domain, latestPlanModified) => {
 const scanDreamInput = (options = {}) => {
   const rootDir = options.rootDir ?? process.cwd();
   const domainsPath = options.domainsPath ?? DEFAULT_DOMAINS;
-  const statePath = options.statePath ?? defaultStatePath();
+  const statePath = resolveStatePath(options.statePath);
   if (statePath === undefined) throw new Error("找不到游标路径：设置 DSH_HOME 或传 --state");
   const domainsRoot = path.isAbsolute(domainsPath)
     ? domainsPath
@@ -552,7 +572,7 @@ const formatMarkResult = (statePath, marks, state) => {
 const run = (argv) => {
   const options = parseArgs(argv);
   if (options.marks.length > 0) {
-    const statePath = options.statePath ?? defaultStatePath();
+    const statePath = resolveStatePath(options.statePath);
     if (statePath === undefined) throw new Error("找不到游标路径：设置 DSH_HOME 或传 --state");
     const state = applyMarks(statePath, options.marks);
     console.log(formatMarkResult(statePath, options.marks, state));

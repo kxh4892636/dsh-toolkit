@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
@@ -126,8 +126,9 @@ describe("nano_flow_dream", () => {
     );
   });
 
-  it("normalizes backslash planPath when marking and rejects missing DSH_HOME", async () => {
+  it("normalizes backslash planPath and falls back to ~/.dsh when DSH_HOME is unset", async () => {
     const workspace = await makeRoot();
+    const fakeHome = await makeRoot();
     await writeLog(workspace);
     const dream = tool(workspace);
     const statePath = join(workspace, "cursor.json");
@@ -144,17 +145,38 @@ describe("nano_flow_dream", () => {
     );
     expect(marked).toContain(`- ${PLAN_PATH}#session-a → 533`);
 
-    const saved = process.env["DSH_HOME"];
+    const savedDshHome = process.env["DSH_HOME"];
+    const savedHome = process.env["HOME"];
+    const savedUserProfile = process.env["USERPROFILE"];
+    process.env["HOME"] = fakeHome;
+    process.env["USERPROFILE"] = fakeHome;
     delete process.env["DSH_HOME"];
     try {
-      await expect(
-        dream.execute(
-          { action: "mark", marks: [{ planPath: PLAN_PATH, sessionId: "session-a", seq: 533 }] },
+      const expectedPath = join(resolve(fakeHome), ".dsh", "toolkit", "nano-flow-dream.json");
+      const scanned = String(await dream.execute({ action: "scan" }, exec));
+      expect(scanned).toContain(`- 游标：${expectedPath}`);
+      expect(scanned).toContain("新增 1 个 turn");
+
+      const defaultMarked = String(
+        await dream.execute(
+          {
+            action: "mark",
+            statePath: "   ",
+            marks: [{ planPath: PLAN_PATH, sessionId: "session-a", seq: 533 }],
+          },
           exec,
         ),
-      ).rejects.toThrow(/DSH_HOME/u);
+      );
+      expect(defaultMarked).toContain(`已推进游标：${expectedPath}`);
+      const afterMark = String(await dream.execute({ action: "scan" }, exec));
+      expect(afterMark).toContain("新证据：无");
     } finally {
-      if (saved !== undefined) process.env["DSH_HOME"] = saved;
+      if (savedDshHome === undefined) delete process.env["DSH_HOME"];
+      else process.env["DSH_HOME"] = savedDshHome;
+      if (savedHome === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = savedHome;
+      if (savedUserProfile === undefined) delete process.env["USERPROFILE"];
+      else process.env["USERPROFILE"] = savedUserProfile;
     }
   });
 });

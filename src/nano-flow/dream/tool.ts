@@ -7,13 +7,11 @@
  * @module @kxh4892636/dsh-toolkit/nano-flow/dream/tool
  */
 
-import {
-  applyMarks,
-  defaultStatePath,
-  formatMarkResult,
-  formatReport,
-  scanDreamInput,
-} from "./scan.mjs";
+import { join } from "node:path";
+
+import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
+
+import { applyMarks, formatMarkResult, formatReport, scanDreamInput } from "./scan.mjs";
 import type { ToolDefinitionLike } from "../session/services.js";
 import {
   asArguments,
@@ -24,6 +22,14 @@ import {
 } from "../session/tool-runtime.js";
 
 const ACTIONS = ["scan", "mark"] as const;
+const DREAM_STATE_FILE = "nano-flow-dream.json";
+
+/** 解析游标路径：显式非空参数优先，否则与宿主一致走 resolveDshHome()（$DSH_HOME 或 ~/.dsh）。 */
+const resolveDreamStatePath = (args: Record<string, unknown>): string => {
+  const explicit = optionalString(args, "statePath");
+  if (explicit !== undefined && explicit.trim() !== "") return explicit;
+  return join(resolveDshHome(), "toolkit", DREAM_STATE_FILE);
+};
 
 /** 从参数里读 marks；结构不对时抛错，不静默丢项。 */
 const readMarks = (
@@ -57,18 +63,15 @@ const executeDream = async (
     throw new Error(`action 必须是 ${ACTIONS.join(" | ")}`);
   }
   const workspace = await runtime.workspace(exec);
-  const statePath = optionalString(args, "statePath");
+  const stateFile = resolveDreamStatePath(args);
   if (action === "scan") {
     const report = scanDreamInput({
       rootDir: workspace,
       domainsPath: runtime.domainRoot,
-      ...(statePath === undefined ? {} : { statePath }),
+      statePath: stateFile,
     });
     return formatReport(report);
   }
-  const stateFile = statePath ?? defaultStatePath();
-  if (stateFile === undefined)
-    throw new Error("找不到游标路径：宿主没有设置 DSH_HOME，传 statePath");
   const marks = readMarks(args);
   if (marks.length === 0) throw new Error("mark 至少传一条 marks");
   const state = applyMarks(stateFile, marks);
@@ -105,7 +108,8 @@ export const createDreamTool = (runtime: ToolRuntime): ToolDefinitionLike => ({
       },
       statePath: {
         type: "string",
-        description: "可选：游标文件路径，缺省用 $DSH_HOME/toolkit/nano-flow-dream.json",
+        description:
+          "可选：游标文件路径，缺省用 $DSH_HOME/toolkit/nano-flow-dream.json（未设 DSH_HOME 时回落到 ~/.dsh）",
       },
     },
     required: ["action"],

@@ -1,10 +1,16 @@
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { applyMarks, formatMarkResult, formatReport, scanDreamInput } from "./scan.mjs";
+import {
+  applyMarks,
+  defaultStatePath,
+  formatMarkResult,
+  formatReport,
+  scanDreamInput,
+} from "./scan.mjs";
 
 const roots: string[] = [];
 
@@ -247,14 +253,40 @@ describe("scanDreamInput", () => {
     expect(plan?.notesTotal).toBe(3);
   });
 
-  it("throws when neither statePath nor DSH_HOME is provided", async () => {
+  it("falls back to ~/.dsh when DSH_HOME is unset or blank and honors DSH_HOME", async () => {
     const root = await makeRoot();
-    const saved = process.env["DSH_HOME"];
+    const fakeHome = await makeRoot();
+    const savedDshHome = process.env["DSH_HOME"];
+    const savedHome = process.env["HOME"];
+    const savedUserProfile = process.env["USERPROFILE"];
+    process.env["HOME"] = fakeHome;
+    process.env["USERPROFILE"] = fakeHome;
     delete process.env["DSH_HOME"];
     try {
-      expect(() => scanDreamInput({ rootDir: root })).toThrow(/DSH_HOME/u);
+      const fallbackPath = join(resolve(fakeHome), ".dsh", "toolkit", "nano-flow-dream.json");
+      expect(defaultStatePath()).toBe(fallbackPath);
+      expect(scanDreamInput({ rootDir: root }).statePath).toBe(fallbackPath);
+
+      process.env["DSH_HOME"] = "   ";
+      expect(defaultStatePath()).toBe(fallbackPath);
+
+      process.env["DSH_HOME"] = "~/custom-dsh";
+      expect(defaultStatePath()).toBe(
+        join(resolve(fakeHome), "custom-dsh", "toolkit", "nano-flow-dream.json"),
+      );
+
+      const customDsh = join(root, "env-dsh");
+      process.env["DSH_HOME"] = customDsh;
+      expect(scanDreamInput({ rootDir: root }).statePath).toBe(
+        join(resolve(customDsh), "toolkit", "nano-flow-dream.json"),
+      );
     } finally {
-      if (saved !== undefined) process.env["DSH_HOME"] = saved;
+      if (savedDshHome === undefined) delete process.env["DSH_HOME"];
+      else process.env["DSH_HOME"] = savedDshHome;
+      if (savedHome === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = savedHome;
+      if (savedUserProfile === undefined) delete process.env["USERPROFILE"];
+      else process.env["USERPROFILE"] = savedUserProfile;
     }
   });
 });
