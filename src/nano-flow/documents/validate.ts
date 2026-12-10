@@ -201,7 +201,7 @@ const scanPlan = (c: Ctx, dir: string, name: string, lc: rules.PlanLifecycle): v
   const spec = readDoc(c, specFile, "spec", undefined, true);
   const notes = scanPlanNotes(c, dir);
   if (lc === "active" && notes.length > c.limits.planMaxNotes) {
-    const m = `Plan 有 ${notes.length} 条 note，超过上限 ${c.limits.planMaxNotes}；调用 compress-notes 技能保鲜：合并同一交付单元的 note、删除已被证据覆盖的 note`;
+    const m = `Plan 有 ${notes.length} 条 note，超过上限 ${c.limits.planMaxNotes}；按 common 域「004-压缩Plan的Note数量」工作流保鲜：合并同一交付单元的 note、删除已被证据覆盖的 note`;
     err(c, dir, "notes", m);
   }
   validateRelated(c, notes);
