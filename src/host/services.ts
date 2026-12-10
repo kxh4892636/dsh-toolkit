@@ -1,41 +1,23 @@
-import { isRecord } from "../shared/record.js";
+import type { NanoFlowSettings } from "../contract.js";
+import { isRecord } from "../shared/guards.js";
 
-/**
- * 宿主服务的最小结构性契约。
- *
- * 宿主 0.2.1-rc.5 的实装只发布 JS（无 d.ts），因此这里按用到的字段做结构声明，
- * 出处见注释；形状漂移会在真机验收时暴露，而不是在编译期。
- */
-
-/** 存活会话：这里只用到会话头里的工作区路径。 */
-interface HostSession {
-  /** 会话头：`cwd` 是工作区根。 */
-  readonly header?: {
-    readonly cwd?: string;
-  };
+export const NANO_FLOW_SERVICE = "toolkitNanoFlow";
+export interface ToolkitNanoFlowFacade {
+  settings(): NanoFlowSettings;
+  rebindSession(sessionId: string, planDirectory: string, workspace: string): Promise<void>;
 }
-
-/** SessionStore：`ctx.sessions.get(id)` 只返回存活会话（`dsh-session`）。 */
-export interface HostSessionStore {
-  get(id: string): HostSession | undefined;
-}
-
-/** 会话持久化：只用 `list()` 判断某个 id 是否还有日志（`dsh-session-persistence`）。 */
-export interface HostSessionPersistence {
+export type HostSession = { readonly header?: { readonly cwd?: string } };
+export type HostSessionStore = { get(id: string): HostSession | undefined };
+export type HostSessionPersistence = {
   list(): Promise<readonly { readonly header: { readonly id: string } }[]>;
-}
+};
 
-/** 从任意 cordis 服务表里按名字取服务；取不到时返回 undefined。 */
 export const serviceOf = <T>(ctx: { get(key: string): unknown }, key: string): T | undefined => {
   try {
-    const service = ctx.get(key);
-    return (service as T | undefined) ?? undefined;
+    return (ctx.get(key) as T | undefined) ?? undefined;
   } catch {
     return undefined;
   }
 };
-
-/** 结构性判断：对象上是否存在给定方法。 */
-export const hasMethod = <T>(service: unknown, method: string): service is T => {
-  return isRecord(service) && typeof service[method] === "function";
-};
+export const hasMethod = <T>(service: unknown, method: string): service is T =>
+  isRecord(service) && typeof service[method] === "function";

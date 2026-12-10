@@ -1,227 +1,134 @@
-import { appendFile, mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { appendFile, readFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { NANO_FLOW_PRESET_ID } from "../../contract.js";
-import { asRecord } from "../../shared/record.js";
+import { describeError, isRecord } from "../../shared/guards.js";
+import { setBounded } from "../runtime.js";
+import { readBindings, resolvePlanDirectory, type PlanBinding } from "./state.js";
 
-/** Plan 轨迹文件名：与 spec.md 同级。 */
-const PLAN_LOG_FILE = "log.jsonl";
+const TOOL_LIMIT = 4096;
+const MSG_LIMIT = 8192;
+const MAX_SESSIONS = 1024;
+const MAX_PRESETS = 2048;
+const BUFFERED = new Set(
+  "turn/start,turn/end,user/message,assistant/message,tool/call,tool/result".split(","),
+);
 
-/** 工具参数截断上限（字节）。 */
-const ARG_LIMIT = 4096;
-
-/** 工具结果截断上限（字节）。 */
-const RESULT_LIMIT = 4096;
-
-/** 单轮 assistant 文本上限（字节）。 */
-const ASSISTANT_LIMIT = 8192;
-
-/** 单轮 user 文本上限（字节）；防止超长输入或粘贴撑爆轨迹日志。 */
-export const USER_LIMIT = 8192;
-
-/** 会话里的一条工具调用摘要。 */
-interface CompactTool {
-  readonly name: string;
-  readonly args: string;
-  readonly ok: boolean;
-  readonly result: string;
-  readonly truncated: { readonly args: boolean; readonly result: boolean };
-  readonly resultBytes: number;
+type Ev = { type?: string; seq?: number; time?: number; data?: unknown };
+export interface PersistenceLike {
+  open(
+    id: string,
+    mode: "read",
+  ): Promise<{
+    read(offset?: number, length?: number): Promise<{ readonly events: readonly Ev[] }>;
+    close(): void | Promise<void>;
+  }>;
 }
+type Opts = {
+  bindingsFile: string;
+  subscribe: (l: (s: unknown, e: unknown) => void) => () => void;
+  getPersistence?: () => PersistenceLike | undefined;
+  logger: { warn(m: string): void };
+};
 
-/** 一轮对话的摘要记录（log.jsonl 的一行）。 */
-export interface CompactTurn {
-  readonly type: "turn";
-  readonly v: 1;
-  readonly sessionId: string;
-  readonly turn: number;
-  readonly startedAt: string;
-  readonly endedAt: string;
-  readonly user: string;
-  readonly assistant: string;
-  readonly tools: readonly CompactTool[];
-  readonly usage: Record<string, number>;
-  readonly seq: readonly [number, number];
-}
+const makeState = (sid: string, ws: string) => ({
+  sid,
+  ws,
+  turn: undefined as number | undefined,
+  buf: [] as Ev[],
+  binding: undefined as PlanBinding | undefined,
+  seen: new Set<string>(),
+  hdr: false,
+  backfilled: false,
+  warned: false,
+  chain: Promise.resolve(),
+});
+type State = ReturnType<typeof makeState>;
 
-/** log.jsonl 的会话段头。 */
-export interface SessionHeader {
-  readonly type: "session";
-  readonly v: 1;
-  readonly sessionId: string;
-  readonly cwd: string;
-  readonly planPath: string;
-  readonly boundAt: string;
-}
+const rec = (v: unknown): Record<string, unknown> => (isRecord(v) ? v : {});
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+const safeWarn = (logger: { warn(m: string): void }, m: string): void => {
+  try {
+    logger.warn(`nano-flow: plan log ${m}`);
+  } catch {}
+};
 
-/** 截断文本；`bytes` 是原文 UTF-8 字节数。 */
-export const truncateText = (
-  text: string,
-  limit: number,
-): { readonly text: string; readonly truncated: boolean; readonly bytes: number } => {
+const clip = (text: string, limit: number) => {
   const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes <= limit) return { text, truncated: false, bytes };
-  const buffer = Buffer.from(text, "utf8").subarray(0, limit);
-  return { text: buffer.toString("utf8").replace(/\uFFFD$/u, ""), truncated: true, bytes };
+  return bytes <= limit
+    ? { text, truncated: false, bytes }
+    : {
+        text: Buffer.from(text, "utf8")
+          .subarray(0, limit)
+          .toString("utf8")
+          .replace(/\uFFFD$/u, ""),
+        truncated: true,
+        bytes,
+      };
 };
 
-/** 只声明构建记录用到的事件字段（宿主事件按需取用）。 */
-export interface SessionEventLike {
-  readonly type?: string;
-  readonly seq?: number;
-  readonly time?: number;
-  readonly data?: unknown;
-}
+const textOf = (c: unknown): string =>
+  Array.isArray(c)
+    ? c
+        .flatMap((b) =>
+          isRecord(b) && b["type"] === "text" && typeof b["text"] === "string" ? [b["text"]] : [],
+        )
+        .join("\n")
+    : "";
 
-interface ContentBlock {
-  readonly type?: string;
-  readonly text?: string;
-  readonly name?: string;
-}
-
-interface ToolCallEntry {
-  readonly name: string;
-  readonly arguments: string;
-}
-
-interface ToolResultEntry {
-  readonly text: string;
-  readonly isError: boolean;
-}
-
-interface TurnDraft {
-  readonly users: string[];
-  readonly assistants: string[];
-  readonly calls: Map<string, ToolCallEntry>;
-  readonly results: Map<string, ToolResultEntry>;
-  usage: Record<string, number>;
-  first: number;
-  last: number;
-  startedAt: number | undefined;
-  endedAt: number | undefined;
-}
-
-const blocksOf = (content: unknown): readonly ContentBlock[] =>
-  Array.isArray(content) ? (content as readonly ContentBlock[]) : [];
-
-/** 取内容块里的全部文本（按块顺序、换行连接）。 */
-const textOf = (content: unknown): string =>
-  blocksOf(content)
-    .filter((block) => block.type === "text" && typeof block.text === "string")
-    .map((block) => block.text)
-    .join("\n");
-
-/** 归集一轮里的用户文本、助手文本、工具调用/结果、用量与 seq/时间边界。 */
-const collectTurnDraft = (events: readonly SessionEventLike[]): TurnDraft => {
-  const draft: TurnDraft = {
-    users: [],
-    assistants: [],
-    calls: new Map(),
-    results: new Map(),
-    usage: {},
-    first: Number.POSITIVE_INFINITY,
-    last: -1,
-    startedAt: undefined,
-    endedAt: undefined,
-  };
-  for (const event of events) {
-    if (typeof event.seq === "number") {
-      draft.first = Math.min(draft.first, event.seq);
-      draft.last = Math.max(draft.last, event.seq);
+const buildTurnRecord = (sessionId: string, turn: number, events: readonly Ev[]) => {
+  const users: string[] = [];
+  const assistants: string[] = [];
+  const calls = new Map<string, [string, string]>();
+  const results = new Map<string, [string, boolean]>();
+  let usage: Record<string, number> = {};
+  let first = Infinity;
+  let last = -1;
+  let startedAt: number | undefined;
+  let endedAt: number | undefined;
+  for (const e of events) {
+    if (typeof e.seq === "number") {
+      first = Math.min(first, e.seq);
+      last = Math.max(last, e.seq);
     }
-    if (event.type === "turn/start") draft.startedAt = event.time;
-    if (event.type === "turn/end") draft.endedAt = event.time;
-    const data = asRecord(event.data);
-    if (event.type === "user/message") {
-      const text = textOf(data["content"]);
-      if (text !== "") draft.users.push(text);
-      continue;
-    }
-    if (event.type === "assistant/message") {
-      const message = asRecord(data["message"]);
-      const text = textOf(message["content"]);
-      if (text !== "") draft.assistants.push(text);
-      const rawUsage = data["usage"];
-      if (typeof rawUsage === "object" && rawUsage !== null) {
-        draft.usage = Object.fromEntries(
-          Object.entries(rawUsage as Record<string, unknown>).filter(
-            (entry): entry is [string, number] => typeof entry[1] === "number",
-          ),
-        );
+    const d = rec(e.data);
+    if (e.type === "turn/start") startedAt = e.time;
+    else if (e.type === "turn/end") endedAt = e.time;
+    else if (e.type === "user/message") {
+      const t = textOf(d["content"]);
+      if (t) users.push(t);
+    } else if (e.type === "assistant/message") {
+      const t = textOf(rec(d["message"])["content"]);
+      if (t) assistants.push(t);
+      if (isRecord(d["usage"])) {
+        usage = {};
+        for (const [k, v] of Object.entries(d["usage"])) if (typeof v === "number") usage[k] = v;
       }
-      continue;
-    }
-    if (event.type === "tool/call") {
-      const callId = typeof data["callId"] === "string" ? data["callId"] : undefined;
-      if (callId !== undefined) {
-        draft.calls.set(callId, {
-          name: typeof data["name"] === "string" ? data["name"] : "unknown",
-          arguments: typeof data["arguments"] === "string" ? data["arguments"] : "",
-        });
-      }
-      continue;
-    }
-    if (event.type === "tool/result") {
-      const message = asRecord(data["message"]);
-      const source = asRecord(message["source"]);
-      const callId =
-        typeof source["callId"] === "string"
-          ? source["callId"]
-          : typeof message["toolCallId"] === "string"
-            ? message["toolCallId"]
-            : undefined;
-      if (callId !== undefined) {
-        draft.results.set(callId, {
-          text: textOf(message["content"]),
-          isError: message["isError"] === true,
-        });
-      }
+    } else if (e.type === "tool/call" && typeof d["callId"] === "string")
+      calls.set(d["callId"], [str(d["name"]) || "unknown", str(d["arguments"])]);
+    else if (e.type === "tool/result") {
+      const m = rec(d["message"]);
+      const cid = str(rec(m["source"])["callId"]) || str(m["toolCallId"]);
+      if (cid) results.set(cid, [textOf(m["content"]), m["isError"] === true]);
     }
   }
-  return draft;
-};
-
-/** 把归集好的工具调用与结果配对并截断为 `CompactTool[]`。 */
-const buildCompactTools = (
-  calls: ReadonlyMap<string, ToolCallEntry>,
-  results: ReadonlyMap<string, ToolResultEntry>,
-): readonly CompactTool[] => {
-  const tools: CompactTool[] = [];
-  for (const [callId, call] of calls) {
-    const result = results.get(callId);
-    const args = truncateText(call.arguments, ARG_LIMIT);
-    const output = truncateText(result?.text ?? "", RESULT_LIMIT);
-    tools.push({
-      name: call.name,
-      args: args.text,
-      ok: result === undefined ? false : !result.isError,
-      result: output.text,
-      truncated: { args: args.truncated, result: output.truncated },
-      resultBytes: output.bytes,
-    });
-  }
-  return tools;
-};
-
-/**
- * 把一轮里的事件压成一条 compact 记录。
- * @param options - 会话 id、轮次号与该轮事件。
- * @returns 记录；没有可识别内容时返回 `null`。
- */
-export const buildTurnRecord = (options: {
-  readonly sessionId: string;
-  readonly turn: number;
-  readonly events: readonly SessionEventLike[];
-}): CompactTurn | null => {
-  const { sessionId, turn, events } = options;
-  const draft = collectTurnDraft(events);
-  if (draft.users.length === 0 && draft.assistants.length === 0 && draft.calls.size === 0) {
-    return null;
-  }
-  const assistant = truncateText(draft.assistants.join("\n\n"), ASSISTANT_LIMIT);
-  const user = truncateText(draft.users.join("\n\n"), USER_LIMIT);
-  const startMs = draft.startedAt ?? (Number.isFinite(draft.first) ? events[0]?.time : undefined);
-  const endMs = draft.endedAt ?? events[events.length - 1]?.time;
+  if (!users.length && !assistants.length && !calls.size) return null;
+  const startMs = startedAt ?? (Number.isFinite(first) ? events[0]?.time : undefined);
+  const endMs = endedAt ?? events.at(-1)?.time;
+  const tools = [...calls.entries()].map(([id, [name, rawArgs]]) => {
+    const res = results.get(id);
+    const a = clip(rawArgs, TOOL_LIMIT);
+    const o = clip(res?.[0] ?? "", TOOL_LIMIT);
+    return {
+      name,
+      args: a.text,
+      ok: res !== undefined && !res[1],
+      result: o.text,
+      truncated: { args: a.truncated, result: o.truncated },
+      resultBytes: o.bytes,
+    };
+  });
   return {
     type: "turn",
     v: 1,
@@ -229,59 +136,158 @@ export const buildTurnRecord = (options: {
     turn,
     startedAt: new Date(startMs ?? 0).toISOString(),
     endedAt: new Date(endMs ?? startMs ?? 0).toISOString(),
-    user: user.text,
-    assistant: assistant.text,
-    tools: buildCompactTools(draft.calls, draft.results),
-    usage: draft.usage,
-    seq: [Number.isFinite(draft.first) ? draft.first : 0, Math.max(draft.last, 0)],
+    user: clip(users.join("\n\n"), MSG_LIMIT).text,
+    assistant: clip(assistants.join("\n\n"), MSG_LIMIT).text,
+    tools,
+    usage,
+    seq: [Number.isFinite(first) ? first : 0, Math.max(last, 0)],
   };
 };
 
-/**
- * 把事件按轮分组。
- *
- * 事件大多带 `data.turn`，但 `user/message` 不带；这类事件按 seq 落在哪个
- * `turn/start` → `turn/end` 窗口内归属。
- * @param events - 一段已提交事件。
- * @param startTurn - 该段事件之前仍在进行的轮号（分段读取时用于归属无 `turn` 的事件）。
- * @returns turn → 事件列表。
- */
-export const groupByTurn = (
-  events: readonly SessionEventLike[],
-  startTurn?: number,
-): Map<number, SessionEventLike[]> => {
-  const ordered = [...events].sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0));
-  const turns = new Map<number, SessionEventLike[]>();
-  let current: number | undefined = startTurn;
-  for (const event of ordered) {
-    const explicit = asRecord(event.data)["turn"];
-    const own = typeof explicit === "number" ? explicit : undefined;
-    if (event.type === "turn/start" && own !== undefined) current = own;
-    const turn = own ?? current;
-    if (turn !== undefined) {
-      const list = turns.get(turn);
-      if (list === undefined) turns.set(turn, [event]);
-      else list.push(event);
+const groupByTurn = (events: readonly Ev[]): Map<number, Ev[]> => {
+  const turns = new Map<number, Ev[]>();
+  let cur: number | undefined;
+  for (const e of [...events].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))) {
+    const raw = rec(e.data)["turn"];
+    const own = typeof raw === "number" ? raw : undefined;
+    if (e.type === "turn/start" && own !== undefined) cur = own;
+    const t = own ?? cur;
+    if (t !== undefined) {
+      const list = turns.get(t) ?? [];
+      list.push(e);
+      turns.set(t, list);
     }
-    if (event.type === "turn/end" && own !== undefined) current = undefined;
+    if (e.type === "turn/end" && own !== undefined) cur = undefined;
   }
   return turns;
 };
 
-/** 判断一段事件里是否出现过 nano-flow 预设选择。 */
-export const isNanoFlowPreset = (events: readonly SessionEventLike[]): boolean => {
-  for (const event of events) {
-    if (event.type !== "agent-preset/selected") continue;
-    if (asRecord(event.data)["agentPreset"] === NANO_FLOW_PRESET_ID) return true;
+const scanLog = async (file: string): Promise<[Set<string>, Set<string>]> => {
+  const seen = new Set<string>();
+  const headers = new Set<string>();
+  for (const line of (await readFile(file, "utf8").catch(() => "")).split("\n")) {
+    try {
+      const p: unknown = line.trim() ? JSON.parse(line) : null;
+      if (!isRecord(p) || typeof p["sessionId"] !== "string") continue;
+      if (p["type"] === "session") headers.add(p["sessionId"]);
+      else if (p["type"] === "turn" && typeof p["turn"] === "number")
+        seen.add(`${p["sessionId"]}#${p["turn"]}`);
+    } catch {}
   }
-  return false;
+  return [seen, headers];
 };
 
-/** 追加写入一行 JSON。 */
-export const appendJsonLine = async (file: string, value: unknown): Promise<void> => {
-  await mkdir(dirname(file), { recursive: true });
-  await appendFile(file, `${JSON.stringify(value)}\n`, "utf8");
+const flushTurn = async (
+  st: State,
+  turn: number,
+  turnEvents: readonly Ev[],
+  opts: Opts,
+): Promise<void> => {
+  const binding = (await readBindings(opts.bindingsFile))[st.sid];
+  if (!binding) return void (st.backfilled = true);
+  const planDir = resolvePlanDirectory(binding, st.ws);
+  const logFile = join(planDir, "log.jsonl");
+  const needBackfill = !st.backfilled && !st.binding;
+  const bindingChanged =
+    !st.binding || st.binding.cwd !== binding.cwd || st.binding.planPath !== binding.planPath;
+  const cands = new Map<number, readonly Ev[]>([[turn, turnEvents]]);
+  const p = needBackfill ? opts.getPersistence?.() : undefined;
+  if (p) {
+    const h = await p.open(st.sid, "read");
+    const evs = await h
+      .read(0)
+      .then((r) => r.events)
+      .finally(() => Promise.resolve(h.close()).catch(() => {}));
+    const boundMs = Date.parse(binding.boundAt);
+    for (const [bt, be] of groupByTurn(evs)) {
+      const end = be.find((e) => e.type === "turn/end");
+      if (
+        end &&
+        (!Number.isFinite(boundMs) || typeof end.time !== "number" || end.time >= boundMs) &&
+        (bt !== turn || be.length > turnEvents.length)
+      )
+        cands.set(bt, be);
+    }
+  }
+  if (bindingChanged) {
+    const [seen, headers] = await scanLog(logFile);
+    Object.assign(st, { binding, seen, hdr: headers.has(st.sid), warned: false });
+  }
+  st.backfilled = true;
+  if (!existsSync(planDir)) {
+    if (!st.warned) safeWarn(opts.logger, `plan directory missing, skip logging: ${planDir}`);
+    st.warned = true;
+    return;
+  }
+  const lines: string[] = [];
+  const keys: string[] = [];
+  for (const [t, events] of [...cands.entries()].sort((a, b) => a[0] - b[0])) {
+    const key = `${st.sid}#${t}`;
+    if (st.seen.has(key)) continue;
+    const r = buildTurnRecord(st.sid, t, events);
+    if (r) {
+      lines.push(JSON.stringify(r));
+      keys.push(key);
+    }
+  }
+  if (!lines.length) return;
+  if (!st.hdr) {
+    const { sid: sessionId, ws: cwd } = st;
+    const { planPath, boundAt } = binding;
+    lines.unshift(JSON.stringify({ type: "session", v: 1, sessionId, cwd, planPath, boundAt }));
+  }
+  await appendFile(logFile, `${lines.join("\n")}\n`, "utf8");
+  st.hdr = true;
+  for (const k of keys) st.seen.add(k);
 };
 
-/** 定位 Plan 目录下的 log.jsonl。 */
-export const planLogPath = (planDirectory: string): string => join(planDirectory, PLAN_LOG_FILE);
+// 订阅 session/event：内存缓冲 6 类事件，仅 turn/end 合并落盘；重启首次已绑定单次回填。
+export const attachPlanLog = (options: Opts): (() => Promise<void>) => {
+  const sessions = new Map<string, State>();
+  const presets = new Map<string, boolean>();
+  const unsub = options.subscribe((rawSession, rawEvent) => {
+    if (!isRecord(rawSession) || !isRecord(rawEvent)) return;
+    const sid = str(rawSession["id"]);
+    const e = rawEvent as Ev;
+    if (!sid || !e.type) return;
+    if (e.type === "agent-preset/selected") {
+      setBounded(presets, sid, rec(e.data)["agentPreset"] === NANO_FLOW_PRESET_ID, MAX_PRESETS);
+      return;
+    }
+    const h = rec(rawSession["header"]);
+    if (
+      h["origin"] === "subagent" ||
+      Number(h["delegationDepth"]) > 0 ||
+      presets.get(sid) === false ||
+      !BUFFERED.has(e.type)
+    )
+      return;
+    const cwd = str(h["cwd"]);
+    if (!cwd) return;
+    let st = sessions.get(sid);
+    if (!st) setBounded(sessions, sid, (st = makeState(sid, cwd)), MAX_SESSIONS);
+    else if (sessions.size >= MAX_SESSIONS) setBounded(sessions, sid, st, MAX_SESSIONS);
+    const own = rec(e.data)["turn"];
+    if (e.type === "turn/start") {
+      if (st.buf.length > 0) st.buf = [];
+      st.turn = typeof own === "number" ? own : undefined;
+    }
+    st.buf.push(e);
+    if (e.type !== "turn/end") return;
+    const turn = typeof own === "number" ? own : (st.turn ?? 0);
+    const turnEvents = st.buf;
+    st.buf = [];
+    st.turn = undefined;
+    st.chain = st.chain
+      .then(() => flushTurn(st, turn, turnEvents, options))
+      .catch((err: unknown) =>
+        safeWarn(options.logger, `flush failed for ${st.sid}: ${describeError(err)}`),
+      );
+  });
+  return async (): Promise<void> => {
+    unsub();
+    for (const st of sessions.values()) await st.chain.catch(() => {});
+    sessions.clear();
+    presets.clear();
+  };
+};

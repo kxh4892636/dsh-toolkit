@@ -1,0 +1,985 @@
+import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { Context } from "@deepseek-ai/cordis";
+import type * as DshSkill from "@deepseek-ai/dsh-skill";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+
+import * as C from "../contract.js";
+import { describeError, isRecord } from "../shared/guards.js";
+import { registerToolkitRoutes, type NotesResult, type ToolkitRouteRegistry } from "./routes.js";
+import { hasMethod, NANO_FLOW_SERVICE, serviceOf } from "./services.js";
+import {
+  createNanoFlowSettingsStore,
+  createSerialQueue,
+  createToolkitStateStore,
+  InvalidNanoFlowSettingsError,
+  nodeTextFileIo,
+  type TextFileIo,
+} from "./store.js";
+import {
+  createNanoFlowTool,
+  createNestedSkillTool,
+  createOfficeSkillsTool,
+  createToolkitController,
+  DSH_OFFICE_PROVIDER,
+  installSkillMask,
+  isDshOfficeSkill,
+  UnknownToolError,
+  type ToolkitTool,
+} from "./tools.js";
+
+const tempDirs: string[] = [];
+
+const makeTempDir = async (prefix: string): Promise<string> => {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+};
+
+const memoryIo = (
+  initial?: string,
+): TextFileIo & { text: string | undefined; writes: string[] } => {
+  const box = {
+    text: initial,
+    writes: [] as string[],
+    read: async () => box.text,
+    write: async (next: string) => {
+      box.text = next;
+      box.writes.push(next);
+    },
+  };
+  return box;
+};
+
+const deferred = <T>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+const makeSkillSummary = (overrides: Partial<DshSkill.SkillSummary> = {}): DshSkill.SkillSummary =>
+  ({
+    name: "sample-skill",
+    description: "sample",
+    provider: "custom",
+    source: "project",
+    invocation: { modelInvocable: true, userInvocable: true },
+    ...overrides,
+  }) as DshSkill.SkillSummary;
+
+const makeSkillDef = (
+  overrides: Partial<DshSkill.SkillDefinition> = {},
+): DshSkill.SkillDefinition =>
+  ({
+    ...makeSkillSummary(overrides),
+    content: "body",
+    ...overrides,
+  }) as DshSkill.SkillDefinition;
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("shared/guards", () => {
+  it("isRecord 仅对非 null、非数组对象返回 true", () => {
+    expect(isRecord({})).toBe(true);
+    expect(isRecord({ a: 1 })).toBe(true);
+    expect(isRecord(Object.create(null))).toBe(true);
+    expect(isRecord(null)).toBe(false);
+    expect(isRecord(undefined)).toBe(false);
+    expect(isRecord([])).toBe(false);
+    expect(isRecord("str")).toBe(false);
+    expect(isRecord(42)).toBe(false);
+    expect(isRecord(true)).toBe(false);
+  });
+
+  it("describeError 优先提取 Error.message，其余值转为字符串", () => {
+    expect(describeError(new Error("boom"))).toBe("boom");
+    expect(describeError(new TypeError("bad type"))).toBe("bad type");
+    expect(describeError("raw failure")).toBe("raw failure");
+    expect(describeError(404)).toBe("404");
+    expect(describeError(null)).toBe("null");
+    expect(describeError(undefined)).toBe("undefined");
+  });
+});
+
+describe("host/services", () => {
+  it("NANO_FLOW_SERVICE 常量与 serviceOf / hasMethod 边界行为正确", () => {
+    expect(NANO_FLOW_SERVICE).toBe("toolkitNanoFlow");
+
+    const okCtx = {
+      get: (k: string) => (k === "a" ? { run: () => 1 } : k === "n" ? null : undefined),
+    };
+    expect(serviceOf<{ run(): number }>(okCtx, "a")?.run()).toBe(1);
+    expect(serviceOf(okCtx, "n")).toBeUndefined();
+    expect(serviceOf(okCtx, "missing")).toBeUndefined();
+
+    const throwingCtx = {
+      get: () => {
+        throw new Error("unavailable");
+      },
+    };
+    expect(serviceOf(throwingCtx, "any")).toBeUndefined();
+
+    expect(hasMethod<{ ping(): void }>({ ping: () => {} }, "ping")).toBe(true);
+    expect(hasMethod({ ping: 123 }, "ping")).toBe(false);
+    expect(hasMethod({}, "ping")).toBe(false);
+    expect(hasMethod(null, "ping")).toBe(false);
+    expect(hasMethod([], "ping")).toBe(false);
+    expect(hasMethod("text", "ping")).toBe(false);
+  });
+});
+
+describe("host/store", () => {
+  it("nodeTextFileIo 支持缺文件读 undefined、原子写、删目录后 ENOENT 重建目录与失败清理临时文件", async () => {
+    const root = await makeTempDir("dsh-tk-io-");
+    const subDir = join(root, "nested", "dir");
+    const file = join(subDir, "state.json");
+    const io = nodeTextFileIo(file);
+
+    expect(await io.read()).toBeUndefined();
+
+    await io.write('{"v":1}\n');
+    expect(await io.read()).toBe('{"v":1}\n');
+    expect(await readdir(subDir)).toEqual(["state.json"]);
+
+    // ready 已置 true 后删除父目录，再次写入命中 ENOENT 应重建目录并成功落盘
+    await rm(subDir, { recursive: true, force: true });
+    await io.write('{"v":2}\n');
+    expect(await readFile(file, "utf8")).toBe('{"v":2}\n');
+    expect(await readdir(subDir)).toEqual(["state.json"]);
+
+    // 读目录触发 EISDIR（非 ENOENT）应原样 reject
+    const dirIo = nodeTextFileIo(subDir);
+    await expect(dirIo.read()).rejects.toThrow();
+
+    // 目标路径本身是目录时 rename 失败，应清理 .tmp 并 reject
+    const collisionDir = join(root, "target-is-dir");
+    await mkdir(collisionDir);
+    const badIo = nodeTextFileIo(collisionDir);
+    await expect(badIo.write("nope")).rejects.toThrow();
+    const leftovers = (await readdir(root)).filter((f) => f.includes(".tmp"));
+    expect(leftovers).toEqual([]);
+  });
+
+  it("createSerialQueue 严格串行且单次失败不阻塞后续任务", async () => {
+    const run = createSerialQueue();
+    const order: string[] = [];
+    const gate = deferred<void>();
+
+    const p1 = run(async () => {
+      order.push("start-1");
+      await gate.promise;
+      order.push("end-1");
+      return 1;
+    });
+    const p2 = run(async () => {
+      order.push("fail-2");
+      throw new Error("task-2-failed");
+    });
+    const p3 = run(async () => {
+      order.push("run-3");
+      return 3;
+    });
+
+    gate.resolve();
+    expect(await p1).toBe(1);
+    await expect(p2).rejects.toThrow("task-2-failed");
+    expect(await p3).toBe(3);
+    expect(order).toEqual(["start-1", "end-1", "fail-2", "run-3"]);
+  });
+
+  it("createToolkitStateStore 负责快照隔离、非法字段过滤、损坏回落与并发串行写入", async () => {
+    const io = memoryIo(
+      JSON.stringify({
+        version: 99,
+        tools: { a: true, b: false, badStr: "yes", badNum: 1, badNull: null },
+      }),
+    );
+    const store = createToolkitStateStore(io);
+
+    const snap0 = store.snapshot();
+    expect(snap0).toEqual({ version: 1, tools: {} });
+    snap0.tools["mutated"] = true;
+    expect(store.snapshot().tools).toEqual({});
+
+    const loaded = await store.load();
+    expect(loaded).toEqual({ version: 1, tools: { a: true, b: false } });
+
+    // 并发 setTool 串行执行且不互相覆盖
+    const [r1, r2] = await Promise.all([store.setTool("c", true), store.setTool("d", false)]);
+    expect(r1.tools).toEqual({ a: true, b: false, c: true });
+    expect(r2.tools).toEqual({ a: true, b: false, c: true, d: false });
+    expect(store.snapshot().tools).toEqual({ a: true, b: false, c: true, d: false });
+
+    // 损坏 JSON 与非对象结构均安全回落空 tools
+    io.text = "{not-json";
+    expect(await store.load()).toEqual({ version: 1, tools: {} });
+
+    io.text = JSON.stringify({ version: 1, tools: "not-an-object" });
+    expect(await store.load()).toEqual({ version: 1, tools: {} });
+
+    io.text = undefined;
+    expect(await store.load()).toEqual({ version: 1, tools: {} });
+  });
+
+  it("createNanoFlowSettingsStore 全参数边界校验、非法值报错与损坏文件回落默认值", async () => {
+    const warnings: string[] = [];
+    const logger = { warn: (m: string) => warnings.push(m) };
+    const io = memoryIo();
+    const store = createNanoFlowSettingsStore(io, logger);
+
+    expect(store.current()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
+
+    // 缺文件或空白文件保持默认值且不告警
+    expect(await store.load()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
+    io.text = "   \n ";
+    expect(await store.load()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
+    expect(warnings).toEqual([]);
+
+    // version !== 1 时按空补丁回落当前值且不抛错
+    io.text = JSON.stringify({ version: 2, specMaxBytes: 1024 });
+    expect(await store.load()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
+
+    // 合法 version 1 合并生效
+    io.text = JSON.stringify({ version: 1, specMaxBytes: 4096, rotateAt: 1 });
+    const loaded = await store.load();
+    expect(loaded.specMaxBytes).toBe(4096);
+    expect(loaded.rotateAt).toBe(1);
+    expect(loaded.noteMaxBytes).toBe(C.DEFAULT_NANO_FLOW_SETTINGS.noteMaxBytes);
+
+    // 损坏 JSON 回落当前值并告警
+    io.text = "{bad";
+    const afterBadJson = await store.load();
+    expect(afterBadJson).toEqual(loaded);
+    expect(warnings.at(-1)).toContain("设置无效");
+
+    // 合法 JSON 但包含非法字段值回落当前值并告警
+    io.text = JSON.stringify({ version: 1, rotateAt: 1.5 });
+    expect(await store.load()).toEqual(loaded);
+    expect(warnings.at(-1)).toContain("rotateAt 必须落在 (0, 1]");
+
+    // io.read 抛出错误时按“读取设置失败”告警并保持当前值
+    const failReadIo: TextFileIo = {
+      read: async () => {
+        throw new Error("disk error");
+      },
+      write: async () => {},
+    };
+    const failWarnings: string[] = [];
+    const failStore = createNanoFlowSettingsStore(failReadIo, {
+      warn: (m) => failWarnings.push(m),
+    });
+    expect(await failStore.load()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
+    expect(failWarnings[0]).toContain("读取设置失败");
+    expect(failWarnings[0]).toContain("disk error");
+
+    // update：非法顶层类型报错
+    for (const bad of [null, [], "str", 123]) {
+      await expect(store.update(bad)).rejects.toThrow(InvalidNanoFlowSettingsError);
+    }
+
+    // update：全部 9 个正整数键校验（含 0 / 负 / 小数 / string / symbol）
+    const intKeys = C.NANO_FLOW_SETTING_KEYS.filter((k) => k !== "rotateAt");
+    expect(intKeys).toHaveLength(9);
+    for (const k of intKeys) {
+      await expect(store.update({ [k]: 0 })).rejects.toThrow(InvalidNanoFlowSettingsError);
+      await expect(store.update({ [k]: -5 })).rejects.toThrow(InvalidNanoFlowSettingsError);
+      await expect(store.update({ [k]: 1.5 })).rejects.toThrow(InvalidNanoFlowSettingsError);
+      await expect(store.update({ [k]: "10" })).rejects.toThrow(InvalidNanoFlowSettingsError);
+    }
+    // 覆盖 JSON.stringify(v) 为 undefined 时回落 typeof v 的分支
+    await expect(store.update({ specMaxBytes: Symbol("x") })).rejects.toThrow("实际为 symbol");
+
+    // update：rotateAt 边界 (0, 1]
+    for (const bad of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
+      await expect(store.update({ rotateAt: bad })).rejects.toThrow(InvalidNanoFlowSettingsError);
+    }
+
+    // update：全部 10 项合法写入并带 version: 1 落盘，undefined 键保留旧值
+    const fullPatch: C.NanoFlowSettings = {
+      specMaxBytes: 1000,
+      noteMaxBytes: 2000,
+      noteDescriptionMaxChars: 80,
+      planMaxNotes: 50,
+      contextMaxBytes: 3000,
+      questionMaxBytes: 4000,
+      adrMaxBytes: 5000,
+      workflowMaxBytes: 6000,
+      guideMaxBytes: 7000,
+      rotateAt: 0.75,
+    };
+    const updated = await store.update({ ...fullPatch, ignoredExtra: 999 });
+    expect(updated).toEqual(fullPatch);
+    expect(JSON.parse(io.text!)).toEqual({ version: 1, ...fullPatch });
+
+    const partial = await store.update({ specMaxBytes: undefined, rotateAt: 0.01 });
+    expect(partial.specMaxBytes).toBe(1000);
+    expect(partial.rotateAt).toBe(0.01);
+
+    const err = new InvalidNanoFlowSettingsError("bad");
+    expect(err.name).toBe("InvalidNanoFlowSettingsError");
+  });
+});
+
+describe("host/tools", () => {
+  it("isDshOfficeSkill 精确识别 dsh-office provider 与 bundled office/office-* 技能", () => {
+    expect(
+      isDshOfficeSkill(makeSkillSummary({ provider: DSH_OFFICE_PROVIDER, name: "anything" })),
+    ).toBe(true);
+    expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "office" }))).toBe(true);
+    expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "office-docx" }))).toBe(
+      true,
+    );
+    expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "officehelper" }))).toBe(
+      false,
+    );
+    expect(isDshOfficeSkill(makeSkillSummary({ source: "project", name: "office" }))).toBe(false);
+    expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "diagram-design" }))).toBe(
+      false,
+    );
+  });
+
+  it("installSkillMask: 缺服务告警、list 复用 snapshot 无双重过滤、get 前置拦截不调原 get、卸载还原 own 与原型方法", async () => {
+    // 1. 缺失 skills 或方法不完整时告警并返回空清理函数
+    const warn = vi.fn();
+    const missingCtx = { get: () => undefined, logger: { warn } } as unknown as Context;
+    const noopDispose = installSkillMask(missingCtx, isDshOfficeSkill);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(() => noopDispose()).not.toThrow();
+
+    const incompleteCtx = {
+      get: () => ({ list: async () => [] }),
+      logger: { warn },
+    } as unknown as Context;
+    installSkillMask(incompleteCtx, isDshOfficeSkill);
+    expect(warn).toHaveBeenCalledTimes(2);
+
+    // 2. own 属性服务：验证 list() 复用 snapshot、get() 前置拦截、snapshot 失败回落与卸载还原
+    const officeSkill = makeSkillSummary({ provider: DSH_OFFICE_PROVIDER, name: "office-xlsx" });
+    const normalSkill = makeSkillSummary({ provider: "custom", name: "code-spec" });
+    const hiddenOffice = makeSkillDef({ provider: DSH_OFFICE_PROVIDER, name: "sneaky-office" });
+    const normalDef = makeSkillDef({ provider: "custom", name: "code-spec" });
+
+    const origList = vi.fn(async () => [officeSkill, normalSkill]);
+    const origSnapshot = vi.fn(async () => ({
+      skills: [officeSkill, normalSkill],
+      revision: 7,
+    }));
+    const origGet = vi.fn(async (n: string) => {
+      if (n === "code-spec") return normalDef;
+      if (n === "sneaky-office") return hiddenOffice;
+      return undefined;
+    });
+
+    const ownSvc = { list: origList, snapshot: origSnapshot, get: origGet };
+    const ownCtx = {
+      get: (k: string) => (k === "skills" ? ownSvc : undefined),
+      logger: { warn },
+    } as unknown as Context;
+
+    const uninstallOwn = installSkillMask(ownCtx, isDshOfficeSkill);
+
+    // list() 复用 masked snapshot，原 list() 根本不会被调用，snapshot 只调 1 次
+    const listed = await ownSvc.list();
+    expect(listed).toEqual([normalSkill]);
+    expect(origList).not.toHaveBeenCalled();
+    expect(origSnapshot).toHaveBeenCalledTimes(1);
+
+    // snapshot() 返回过滤后的 skills 且保留其它字段
+    const snap = await ownSvc.snapshot();
+    expect(snap).toEqual({ skills: [normalSkill], revision: 7 });
+
+    // get() 对 snapshot 中被屏蔽的 office 技能前置拦截，完全不调用原 get
+    expect(await ownSvc.get("office-xlsx")).toBeUndefined();
+    expect(origGet).not.toHaveBeenCalled();
+
+    // get() 对未屏蔽技能放行
+    expect(await ownSvc.get("code-spec")).toEqual(normalDef);
+    expect(origGet).toHaveBeenCalledTimes(1);
+
+    // get() 即使 snapshot 中没有，若原 get 返回了被屏蔽技能也会在后置被拦下
+    expect(await ownSvc.get("sneaky-office")).toBeUndefined();
+    expect(await ownSvc.get("nonexistent")).toBeUndefined();
+
+    // snapshot 异常时 get 回落调用原 get 并依然执行后置过滤
+    origSnapshot.mockRejectedValueOnce(new Error("snap broken"));
+    expect(await ownSvc.get("code-spec")).toEqual(normalDef);
+    origSnapshot.mockRejectedValueOnce(new Error("snap broken"));
+    expect(await ownSvc.get("sneaky-office")).toBeUndefined();
+
+    // 若外部后续覆盖了某个方法，卸载时不应覆盖外部新方法
+    const externalList = vi.fn(async () => []);
+    ownSvc.list = externalList;
+    uninstallOwn();
+    expect(ownSvc.list).toBe(externalList);
+    expect(ownSvc.snapshot).toBe(origSnapshot);
+    expect(ownSvc.get).toBe(origGet);
+
+    // 3. 原型方法服务：卸载时删除 own 遮蔽属性，彻底还原原型方法
+    class ProtoSkillsService {
+      async list() {
+        return [officeSkill, normalSkill];
+      }
+      async snapshot() {
+        return { skills: [officeSkill, normalSkill] };
+      }
+      async get(this: void, n: string) {
+        return n === "office-xlsx" ? makeSkillDef(officeSkill) : normalDef;
+      }
+    }
+    const protoSvc = new ProtoSkillsService();
+    const protoCtx = {
+      get: (k: string) => (k === "skills" ? protoSvc : undefined),
+      logger: { warn },
+    } as unknown as Context;
+
+    expect(Object.hasOwn(protoSvc, "get")).toBe(false);
+    const uninstallProto = installSkillMask(protoCtx, isDshOfficeSkill);
+    expect(Object.hasOwn(protoSvc, "get")).toBe(true);
+    expect(await protoSvc.get("office-xlsx")).toBeUndefined();
+
+    uninstallProto();
+    expect(Object.hasOwn(protoSvc, "list")).toBe(false);
+    expect(Object.hasOwn(protoSvc, "snapshot")).toBe(false);
+    expect(Object.hasOwn(protoSvc, "get")).toBe(false);
+    expect(protoSvc.get).toBe(ProtoSkillsService.prototype.get);
+  });
+
+  it("createToolkitController 初始化、并发开关串行、未知工具报错、异常容错与 dispose 语义", async () => {
+    const warnings: string[] = [];
+    const logger = { warn: (m: string) => warnings.push(m) };
+
+    const writeGate = deferred<void>();
+    let blockFirstWrite = true;
+    const baseIo = memoryIo(JSON.stringify({ version: 1, tools: { t1: true } }));
+    const slowIo: TextFileIo = {
+      read: () => baseIo.read(),
+      write: async (text) => {
+        if (blockFirstWrite) {
+          blockFirstWrite = false;
+          await writeGate.promise;
+        }
+        await baseIo.write(text);
+      },
+    };
+    const store = createToolkitStateStore(slowIo);
+
+    const events: string[] = [];
+    let failApply = false;
+    let failDispose = false;
+    const tool1: ToolkitTool = {
+      id: "t1",
+      title: "Tool 1",
+      description: "desc 1",
+      defaultEnabled: false,
+      apply: () => {
+        events.push("apply:t1");
+        return () => {
+          events.push("dispose:t1");
+          if (failDispose) throw new Error("dispose boom");
+        };
+      },
+    };
+    const tool2: ToolkitTool = {
+      id: "t2",
+      title: "Tool 2",
+      description: "desc 2",
+      defaultEnabled: false,
+      apply: () => {
+        if (failApply) throw new Error("apply boom");
+        events.push("apply:t2");
+        return () => {
+          events.push("dispose:t2");
+        };
+      },
+    };
+
+    const ctrl = createToolkitController({
+      ctx: {} as Context,
+      tools: [tool1, tool2],
+      store,
+      logger,
+    });
+
+    // 初始化：加载持久化状态并仅启用 t1
+    const initInfos = await ctrl.initialize();
+    expect(initInfos.map((x) => [x.id, x.enabled])).toEqual([
+      ["t1", true],
+      ["t2", false],
+    ]);
+    expect(events).toEqual(["apply:t1"]);
+
+    // 未知工具报错
+    await expect(ctrl.setEnabled("unknown-id", true)).rejects.toThrow(UnknownToolError);
+    const err = new UnknownToolError("x");
+    expect(err.name).toBe("UnknownToolError");
+    expect(err.toolId).toBe("x");
+
+    // 目标状态与当前一致时直接短路，不触发写盘
+    const noopRes = await ctrl.setEnabled("t1", true);
+    expect(noopRes[0]?.enabled).toBe(true);
+    expect(baseIo.writes).toHaveLength(0);
+
+    // 并发切换：t2 开启与 t1 关闭通过 store 单队列串行，最终两者状态均保留
+    const p1 = ctrl.setEnabled("t2", true);
+    const p2 = ctrl.setEnabled("t1", false);
+    writeGate.resolve();
+    const [res1, res2] = await Promise.all([p1, p2]);
+    expect(res1.map((x) => [x.id, x.enabled])).toEqual([
+      ["t1", true],
+      ["t2", true],
+    ]);
+    expect(res2.map((x) => [x.id, x.enabled])).toEqual([
+      ["t1", false],
+      ["t2", true],
+    ]);
+    expect(events).toEqual(["apply:t1", "apply:t2", "dispose:t1"]);
+
+    // apply 抛错时记告警不崩溃
+    failApply = true;
+    await ctrl.setEnabled("t2", false);
+    await ctrl.setEnabled("t2", true);
+    expect(warnings.at(-1)).toContain('tool "t2" failed to apply: apply boom');
+
+    // dispose 抛错时记告警不崩溃
+    failApply = false;
+    await ctrl.setEnabled("t1", true);
+    failDispose = true;
+    await ctrl.dispose();
+    expect(warnings.at(-1)).toContain('tool "t1" failed to dispose: dispose boom');
+
+    // dispose 之后再次 initialize 不应重新 apply
+    const beforeCount = events.length;
+    await ctrl.initialize();
+    expect(events.length).toBe(beforeCount);
+  });
+
+  it("createToolkitController 并发 setEnabled(a, true) 与 setEnabled(a, false) 串行化最终状态为 false", async () => {
+    const gate = deferred<void>();
+    let blockFirst = true;
+    const baseIo = memoryIo();
+    const slowIo: TextFileIo = {
+      read: () => baseIo.read(),
+      write: async (text) => {
+        if (blockFirst) {
+          blockFirst = false;
+          await gate.promise;
+        }
+        await baseIo.write(text);
+      },
+    };
+    const store = createToolkitStateStore(slowIo);
+    const events: string[] = [];
+    const toolA: ToolkitTool = {
+      id: "a",
+      title: "Tool A",
+      description: "desc a",
+      defaultEnabled: false,
+      apply: () => {
+        events.push("apply:a");
+        return () => events.push("dispose:a");
+      },
+    };
+    const ctrl = createToolkitController({
+      ctx: {} as Context,
+      tools: [toolA],
+      store,
+      logger: { warn: vi.fn() },
+    });
+
+    await ctrl.initialize();
+    const pOn = ctrl.setEnabled("a", true);
+    const pOff = ctrl.setEnabled("a", false);
+    gate.resolve();
+    const [resOn, resOff] = await Promise.all([pOn, pOff]);
+
+    expect(resOn[0]?.enabled).toBe(true);
+    expect(resOff[0]?.enabled).toBe(false);
+    expect(ctrl.list()[0]?.enabled).toBe(false);
+    expect(store.snapshot().tools["a"]).toBe(false);
+    expect(events).toEqual(["apply:a", "dispose:a"]);
+    await ctrl.dispose();
+  });
+
+  it("createNestedSkillTool / createOfficeSkillsTool / createNanoFlowTool 正确挂载与清理", async () => {
+    const dir = await makeTempDir("dsh-tk-tools-");
+
+    // 1. createNestedSkillTool：注册 provider + 订阅 fs/observed 仅响应 edit/write
+    let registeredFactory:
+      | ((control: DshSkill.SkillProviderControl) => DshSkill.SkillProvider)
+      | undefined;
+    const unregProvider = vi.fn();
+    let observedHandler: ((t: { displayPath: string }, o: unknown, a: unknown) => void) | undefined;
+    const unsubObserved = vi.fn();
+
+    const nestedCtx = {
+      get: () => undefined,
+      logger: { warn: vi.fn() },
+      skills: {
+        registerProvider: (
+          factory: (control: DshSkill.SkillProviderControl) => DshSkill.SkillProvider,
+        ) => {
+          registeredFactory = factory;
+          return unregProvider;
+        },
+      },
+      on: (
+        event: string,
+        handler: (t: { displayPath: string }, o: unknown, a: unknown) => void,
+      ) => {
+        if (event === "fs/observed") observedHandler = handler;
+        return unsubObserved;
+      },
+    } as unknown as Context;
+
+    const nestedTool = createNestedSkillTool({
+      watch: false,
+      includeUserRoots: false,
+      extraRoots: [dir],
+    });
+    expect(nestedTool.id).toBe(C.TOOL_IDS.nestedSkill);
+    expect(nestedTool.defaultEnabled).toBe(false);
+
+    const stopNested = nestedTool.apply(nestedCtx);
+    expect(registeredFactory).toBeDefined();
+    expect(observedHandler).toBeDefined();
+
+    const invalidate = vi.fn();
+    const ac = new AbortController();
+    const provider = registeredFactory!({ invalidate, signal: ac.signal });
+    await provider.list({});
+
+    // 非 edit/write 或非 record 参数不触发 invalidate
+    observedHandler!({ displayPath: join(dir, "SKILL.md") }, undefined, { name: "read" });
+    observedHandler!({ displayPath: join(dir, "SKILL.md") }, undefined, null);
+    await Promise.resolve();
+    expect(invalidate).not.toHaveBeenCalled();
+
+    // edit / write SKILL.md 触发 invalidate
+    observedHandler!({ displayPath: join(dir, "SKILL.md") }, undefined, { name: "write" });
+    await Promise.resolve();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+
+    observedHandler!({ displayPath: join(dir, "SKILL.md") }, undefined, { name: "edit" });
+    await Promise.resolve();
+    expect(invalidate).toHaveBeenCalledTimes(2);
+
+    stopNested();
+    expect(unsubObserved).toHaveBeenCalledTimes(1);
+    expect(unregProvider).toHaveBeenCalledTimes(1);
+
+    // 2. createOfficeSkillsTool
+    const officeTool = createOfficeSkillsTool();
+    expect(officeTool.id).toBe(C.TOOL_IDS.officeSkills);
+    const officeWarn = vi.fn();
+    const stopOffice = officeTool.apply({
+      get: () => undefined,
+      logger: { warn: officeWarn },
+    } as unknown as Context);
+    expect(officeWarn).toHaveBeenCalledTimes(1);
+    stopOffice();
+
+    // 3. createNanoFlowTool：正常注册卸载、延迟完成自动清理与注册失败告警
+    const nfTool = createNanoFlowTool({ entryUrl: "file:///tmp/index.mjs" });
+    expect(nfTool.id).toBe(C.TOOL_IDS.nanoFlow);
+
+    // 3a. 正常注册并在 dispose 时调用 unreg 与 inj.dispose
+    const unregPreset = vi.fn(async () => {});
+    const injDispose = vi.fn(async () => {});
+    const nfCtx1 = {
+      logger: { warn: vi.fn() },
+      inject: (_deps: string[], fn: (c: Context) => void) => {
+        fn({
+          get: (k: string) =>
+            k === "agentPresets" ? { register: async () => unregPreset } : undefined,
+        } as unknown as Context);
+        return { dispose: injDispose };
+      },
+    } as unknown as Context;
+
+    const stopNf1 = nfTool.apply(nfCtx1);
+    await Promise.resolve();
+    stopNf1();
+    expect(injDispose).toHaveBeenCalledTimes(1);
+    expect(unregPreset).toHaveBeenCalledTimes(1);
+
+    // 3b. dispose 发生在 register 完成之前时，resolve 后自动调用返回的 unreg
+    const lateGate = deferred<() => Promise<void>>();
+    const lateUnreg = vi.fn(async () => {
+      throw new Error("swallowed");
+    });
+    const nfCtx2 = {
+      logger: { warn: vi.fn() },
+      inject: (_deps: string[], fn: (c: Context) => void) => {
+        fn({
+          get: () => ({ register: () => lateGate.promise }),
+        } as unknown as Context);
+        return {};
+      },
+    } as unknown as Context;
+    const stopNf2 = nfTool.apply(nfCtx2);
+    stopNf2();
+    lateGate.resolve(lateUnreg);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateUnreg).toHaveBeenCalledTimes(1);
+
+    // 3c. register 失败记告警
+    const nfWarn = vi.fn();
+    const nfCtx3 = {
+      logger: { warn: nfWarn },
+      inject: (_deps: string[], fn: (c: Context) => void) => {
+        fn({
+          get: () => ({ register: () => Promise.reject(new Error("preset err")) }),
+        } as unknown as Context);
+        return {};
+      },
+    } as unknown as Context;
+    nfTool.apply(nfCtx3);
+    await vi.waitFor(() => {
+      expect(nfWarn).toHaveBeenCalledWith(expect.stringContaining("preset err"));
+    });
+  });
+});
+
+describe("host/routes", () => {
+  type Handler = (r: Request) => Promise<Response>;
+
+  const setupRoutes = (
+    overrides: {
+      setEnabled?: (id: string, on: boolean) => Promise<readonly C.ToolkitToolInfo[]>;
+      updateNanoFlow?: (patch: unknown) => Promise<C.NanoFlowSettings>;
+      notesOf?: (sid: string) => Promise<NotesResult | null> | NotesResult | null;
+    } = {},
+  ) => {
+    const table = new Map<string, { methods: readonly string[]; fetch: Handler }>();
+    const unregs: ReturnType<typeof vi.fn>[] = [];
+    const connection: ToolkitRouteRegistry = {
+      fetch: {
+        register: (spec) => {
+          table.set(spec.path, { methods: spec.methods, fetch: spec.fetch });
+          const stop = vi.fn();
+          unregs.push(stop);
+          return stop;
+        },
+      },
+    };
+    const tools: C.ToolkitToolInfo[] = [
+      { id: "nested-skill", title: "Nested", description: "d", enabled: false },
+    ];
+    const warnings: string[] = [];
+    const controller = {
+      list: () => tools,
+      initialize: async () => tools,
+      setEnabled:
+        overrides.setEnabled ??
+        (async (id, on) => tools.map((t) => (t.id === id ? { ...t, enabled: on } : t))),
+      dispose: async () => {},
+    };
+    const stop = registerToolkitRoutes({
+      controller,
+      connection,
+      nanoFlow: {
+        get: () => C.DEFAULT_NANO_FLOW_SETTINGS,
+        update: overrides.updateNanoFlow ?? (async () => C.DEFAULT_NANO_FLOW_SETTINGS),
+      },
+      notes: {
+        of: overrides.notesOf ?? (() => null),
+      },
+      logger: { warn: (m) => warnings.push(m) },
+    });
+    const call = (path: string, init?: RequestInit) => {
+      const url = new URL(path, "http://localhost");
+      const entry = table.get(url.pathname);
+      if (!entry) throw new Error("route not registered: " + url.pathname);
+      return entry.fetch(new Request(url, init));
+    };
+    return { call, table, unregs, stop, warnings };
+  };
+
+  it("覆盖 state GET/POST 的 200 / 400 / unknown-tool / 500 路径", async () => {
+    const setEnabled = vi.fn(async (id: string, enabled: boolean) => {
+      if (id === "missing") throw new UnknownToolError(id);
+      if (id === "boom") throw new Error("io failed");
+      return [{ id, title: "Nested", description: "d", enabled }];
+    });
+    const { call, warnings, stop, unregs } = setupRoutes({ setEnabled });
+
+    // GET /api/toolkit/state
+    const resGet = await call(C.TOOLKIT_STATE_PATH);
+    expect(resGet.status).toBe(200);
+    expect(resGet.headers.get("cache-control")).toBe("no-store");
+    expect(resGet.headers.get("content-type")).toContain("application/json");
+    expect(await resGet.json()).toEqual({
+      tools: [{ id: "nested-skill", title: "Nested", description: "d", enabled: false }],
+    });
+
+    // POST 正常
+    const resOk = await call(C.TOOLKIT_STATE_PATH, {
+      method: "POST",
+      body: JSON.stringify({ id: "nested-skill", enabled: true }),
+    });
+    expect(resOk.status).toBe(200);
+    expect(await resOk.json()).toEqual({
+      tools: [{ id: "nested-skill", title: "Nested", description: "d", enabled: true }],
+    });
+
+    // POST 非法 JSON / 空体 -> 400
+    for (const body of ["", "   ", "{bad"]) {
+      const res = await call(C.TOOLKIT_STATE_PATH, { method: "POST", body });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as C.ToolkitErrorBody).error).toBe("invalid-body");
+    }
+
+    // POST 结构不合法 -> 400
+    for (const payload of [
+      null,
+      [],
+      { id: "", enabled: true },
+      { id: "a", enabled: "yes" },
+      { enabled: true },
+    ]) {
+      const res = await call(C.TOOLKIT_STATE_PATH, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as C.ToolkitErrorBody).error).toBe("invalid-body");
+    }
+
+    // POST 未知工具 -> 400 unknown-tool
+    const resUnknown = await call(C.TOOLKIT_STATE_PATH, {
+      method: "POST",
+      body: JSON.stringify({ id: "missing", enabled: true }),
+    });
+    expect(resUnknown.status).toBe(400);
+    expect(((await resUnknown.json()) as C.ToolkitErrorBody).error).toBe("unknown-tool");
+
+    // POST 内部异常 -> 500 + 告警
+    const res500 = await call(C.TOOLKIT_STATE_PATH, {
+      method: "POST",
+      body: JSON.stringify({ id: "boom", enabled: true }),
+    });
+    expect(res500.status).toBe(500);
+    expect(((await res500.json()) as C.ToolkitErrorBody).error).toBe("internal");
+    expect(warnings.at(-1)).toContain("io failed");
+
+    stop();
+    expect(unregs).toHaveLength(3);
+    for (const u of unregs) expect(u).toHaveBeenCalledTimes(1);
+  });
+
+  it("覆盖 nano-flow GET/POST 的 200 / 400 / invalid-settings / 500 路径", async () => {
+    const updateNanoFlow = vi.fn(async (patch: unknown) => {
+      if (isRecord(patch) && patch["rotateAt"] === 99)
+        throw new InvalidNanoFlowSettingsError("rotateAt 必须落在 (0, 1]");
+      if (isRecord(patch) && patch["boom"]) throw new Error("write fail");
+      return { ...C.DEFAULT_NANO_FLOW_SETTINGS, rotateAt: 0.7 };
+    });
+    const { call, warnings } = setupRoutes({ updateNanoFlow });
+
+    // GET
+    const resGet = await call(C.TOOLKIT_NANO_FLOW_PATH);
+    expect(resGet.status).toBe(200);
+    expect(await resGet.json()).toEqual({ settings: C.DEFAULT_NANO_FLOW_SETTINGS });
+
+    // POST 正常
+    const resOk = await call(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { rotateAt: 0.7 } }),
+    });
+    expect(resOk.status).toBe(200);
+    expect(((await resOk.json()) as C.NanoFlowSettingsResponse).settings.rotateAt).toBe(0.7);
+
+    // POST 非法 JSON / 缺 patch -> 400
+    expect(
+      (await call(C.TOOLKIT_NANO_FLOW_PATH, { method: "POST", body: "not-json" })).status,
+    ).toBe(400);
+    expect((await call(C.TOOLKIT_NANO_FLOW_PATH, { method: "POST", body: "{}" })).status).toBe(400);
+    expect((await call(C.TOOLKIT_NANO_FLOW_PATH, { method: "POST", body: "[]" })).status).toBe(400);
+
+    // POST InvalidNanoFlowSettingsError -> 400 invalid-settings
+    const resBad = await call(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { rotateAt: 99 } }),
+    });
+    expect(resBad.status).toBe(400);
+    expect(((await resBad.json()) as C.ToolkitErrorBody).error).toBe("invalid-settings");
+
+    // POST 500
+    const res500 = await call(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { boom: true } }),
+    });
+    expect(res500.status).toBe(500);
+    expect(warnings.at(-1)).toContain("write fail");
+  });
+
+  it("覆盖 notes GET：缺 sessionId 400、无绑定 null、正常 ETag、If-None-Match 命中 304 与 500", async () => {
+    const snap: C.NotesSnapshot = {
+      planName: "2026-12-10-测试",
+      planPath: ".agents/domains/dsh/plans/active/2026-12-10-测试",
+      notes: [{ name: "001-任务", status: "in_progress", description: "desc" }],
+    };
+    const etag = 'W/"abc123"';
+    const { call, warnings } = setupRoutes({
+      notesOf: async (sid) => {
+        if (sid === "none") return null;
+        if (sid === "boom") throw new Error("read notes failed");
+        return { snapshot: snap, etag };
+      },
+    });
+
+    // 缺 sessionId -> 400
+    const resMissing = await call(C.TOOLKIT_NANO_FLOW_NOTES_PATH);
+    expect(resMissing.status).toBe(400);
+
+    // 无绑定 -> 200 snapshot: null，带 no-cache 且无 etag
+    const resNull = await call(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=none");
+    expect(resNull.status).toBe(200);
+    expect(resNull.headers.get("cache-control")).toBe("no-cache");
+    expect(resNull.headers.get("etag")).toBeNull();
+    expect(await resNull.json()).toEqual({ snapshot: null });
+
+    // 首次请求 -> 200 带 ETag 与 no-cache
+    const resOk = await call(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s1");
+    expect(resOk.status).toBe(200);
+    expect(resOk.headers.get("etag")).toBe(etag);
+    expect(resOk.headers.get("cache-control")).toBe("no-cache");
+    expect(await resOk.json()).toEqual({ snapshot: snap });
+
+    // If-None-Match 命中：完全匹配、去弱校验前缀、多值列表、通配符 *
+    for (const hdr of [etag, '"abc123"', '"other", w/"abc123"', "*"]) {
+      const res304 = await call(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s1", {
+        headers: { "if-none-match": hdr },
+      });
+      expect(res304.status).toBe(304);
+      expect(res304.headers.get("etag")).toBe(etag);
+      expect(res304.headers.get("cache-control")).toBe("no-cache");
+      expect(await res304.text()).toBe("");
+    }
+
+    // If-None-Match 空白或不匹配 -> 200
+    for (const hdr of ["   ", '"different"']) {
+      const res200 = await call(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s1", {
+        headers: { "if-none-match": hdr },
+      });
+      expect(res200.status).toBe(200);
+    }
+
+    // notes.of 抛错 -> 500 + 告警
+    const res500 = await call(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=boom");
+    expect(res500.status).toBe(500);
+    expect(warnings.at(-1)).toContain("read notes failed");
+  });
+});

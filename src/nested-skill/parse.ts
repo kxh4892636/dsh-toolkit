@@ -1,140 +1,57 @@
 import type { SkillInvocationPolicy } from "@deepseek-ai/dsh-skill";
 import { parse as parseYaml } from "yaml";
-import { isRecord } from "../shared/record.js";
-
-/** 宿主 `isSkillName` 的同一模式：kebab-case。 */
+import { isRecord } from "../shared/guards.js";
+const FRONTMATTER = /^---\r?\n(?:([\s\S]*?)\r?\n)?---(?:\r?\n|$)/u;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-
-/** frontmatter 校验通过后的 skill 正文，解析规则与内建 filesystem provider 一致。 */
-interface ParsedSkill {
+const LEGACY = ["disableModelInvocation", "modelInvocable", "userInvocable"] as const;
+export interface ParsedSkillMeta {
   name: string;
   description: string;
   whenToUse?: string;
   invocation: SkillInvocationPolicy;
   metadata?: Record<string, unknown>;
+}
+export interface ParsedSkill extends ParsedSkillMeta {
   content: string;
 }
-
-/**
- * 解析并校验一份 SKILL.md。文档不是 skill（缺少或无效 frontmatter、缺 name 或
- * description、name 非 kebab-case）时返回 undefined。
- * @param raw - 从磁盘读取的完整文件文本。
- * @returns 解析结果，无效时为 undefined。
- */
-export const parseSkillText = (raw: string): ParsedSkill | undefined => {
-  const parsed = parseFrontmatter(raw);
-  if (parsed === undefined) return undefined;
-  const name = dataString(parsed.data, "name");
-  const description = dataString(parsed.data, "description");
-  if (name === undefined || description === undefined) return undefined;
-  // 与宿主公开判定同一个 kebab-case 语法（内联以避免预设入口依赖宿主包解析）。
-  if (!SKILL_NAME.test(name)) return undefined;
-  let invocation: SkillInvocationPolicy;
+const parseFrontmatter = (block: string): Record<string, unknown> | undefined => {
   try {
-    invocation = parseInvocationPolicy(parsed.data);
+    const parsed: unknown = parseYaml(block);
+    return isRecord(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
-  const whenToUse = dataString(parsed.data, "whenToUse");
-  return {
+};
+const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+const bool = (d: Record<string, unknown>, k: string): boolean | undefined | null => {
+  if (!Object.hasOwn(d, k)) return undefined;
+  const v = d[k];
+  if (typeof v === "boolean") return v;
+  if (typeof v !== "string" && typeof v !== "number") return null;
+  const s = String(v);
+  return /^(true|yes|on|1)$/i.test(s) ? true : /^(false|no|off|0)$/i.test(s) ? false : null;
+};
+const parseParts = (raw: string): [ParsedSkillMeta, number] | undefined => {
+  const m = FRONTMATTER.exec(raw);
+  const d = m && parseFrontmatter(m[1] ?? "");
+  if (!m || !d) return undefined;
+  const [name, description] = [str(d["name"]), str(d["description"])];
+  if (!name || !description || !SKILL_NAME.test(name) || LEGACY.some((k) => Object.hasOwn(d, k)))
+    return undefined;
+  const [dis, usr] = [bool(d, "disable-model-invocation"), bool(d, "user-invocable")];
+  if (dis === null || usr === null) return undefined;
+  const meta: ParsedSkillMeta = {
     name,
     description,
-    ...(whenToUse === undefined ? {} : { whenToUse }),
-    invocation,
-    ...optionalMetadata(parsed.data),
-    content: parsed.body.trim(),
+    invocation: { modelInvocable: dis !== true, userInvocable: usr !== false },
   };
+  const when = str(d["whenToUse"]);
+  if (when) meta.whenToUse = when;
+  if (isRecord(d["metadata"])) meta.metadata = d["metadata"];
+  return [meta, m[0].length];
 };
-
-const parseFrontmatter = (
-  raw: string,
-): { data: Record<string, unknown>; body: string } | undefined => {
-  const firstLineEnd = raw.indexOf("\n");
-  if (firstLineEnd < 0) return undefined;
-  const firstLine = raw.slice(0, firstLineEnd).replace(/\r$/, "");
-  if (firstLine !== "---") return undefined;
-  const start = firstLineEnd + 1;
-  const closing = findClosingFrontmatter(raw, start);
-  if (closing === undefined) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(raw.slice(start, closing.start));
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(parsed)) return undefined;
-  return { data: parsed, body: raw.slice(closing.bodyStart) };
-};
-
-const findClosingFrontmatter = (
-  raw: string,
-  start: number,
-): { start: number; bodyStart: number } | undefined => {
-  let lineStart = start;
-  while (lineStart <= raw.length) {
-    const nextNewline = raw.indexOf("\n", lineStart);
-    const lineEnd = nextNewline < 0 ? raw.length : nextNewline;
-    const line = raw.slice(lineStart, lineEnd).replace(/\r$/, "");
-    if (line === "---") {
-      return { start: lineStart, bodyStart: nextNewline < 0 ? raw.length : nextNewline + 1 };
-    }
-    if (nextNewline < 0) return undefined;
-    lineStart = nextNewline + 1;
-  }
-  return undefined;
-};
-
-const parseInvocationPolicy = (data: Record<string, unknown>): SkillInvocationPolicy => {
-  rejectLegacyInvocationKey(data, "disableModelInvocation", "disable-model-invocation");
-  rejectLegacyInvocationKey(data, "modelInvocable", "disable-model-invocation");
-  rejectLegacyInvocationKey(data, "userInvocable", "user-invocable");
-  const disableModelInvocation = frontmatterBoolean(data, "disable-model-invocation");
-  const userInvocable = frontmatterBoolean(data, "user-invocable");
-  return {
-    modelInvocable: disableModelInvocation !== true,
-    userInvocable: userInvocable !== false,
-  };
-};
-
-const rejectLegacyInvocationKey = (
-  data: Record<string, unknown>,
-  legacy: string,
-  canonical: string,
-): void => {
-  if (Object.hasOwn(data, legacy)) {
-    throw new Error(`frontmatter field "${legacy}" is unsupported; use "${canonical}"`);
-  }
-};
-
-const frontmatterBoolean = (data: Record<string, unknown>, key: string): boolean | undefined => {
-  if (!Object.hasOwn(data, key)) return undefined;
-  const value = data[key];
-  if (typeof value === "boolean") return value;
-  if (value === 1 || value === "1") return true;
-  if (value === 0 || value === "0") return false;
-  if (typeof value === "string") {
-    switch (value.toLowerCase()) {
-      case "true":
-      case "yes":
-      case "on":
-        return true;
-      case "false":
-      case "no":
-      case "off":
-        return false;
-    }
-  }
-  throw new TypeError(`frontmatter field "${key}" must be a boolean`);
-};
-
-const dataString = (data: Record<string, unknown>, key: string): string | undefined => {
-  const value = data[key];
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-};
-
-const optionalMetadata = (
-  data: Record<string, unknown>,
-): { metadata?: Record<string, unknown> } => {
-  const value = data["metadata"];
-  return isRecord(value) ? { metadata: value } : {};
+export const parseSkillMeta = (raw: string): ParsedSkillMeta | undefined => parseParts(raw)?.[0];
+export const parseSkillText = (raw: string): ParsedSkill | undefined => {
+  const p = parseParts(raw);
+  return p && { ...p[0], content: raw.slice(p[1]).trim() };
 };

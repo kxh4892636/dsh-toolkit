@@ -1,445 +1,487 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type { Context } from "@deepseek-ai/cordis";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+
+import * as C from "./contract.js";
+import type { ToolkitRouteRegistry } from "./host/routes.js";
+import { NANO_FLOW_SERVICE, type ToolkitNanoFlowFacade } from "./host/services.js";
 import { apply, Config, inject, name, TOOL_IDS } from "./index.js";
-import { TOOLKIT_NANO_FLOW_NOTES_PATH, TOOLKIT_STATE_PATH } from "./contract.js";
-import { NANO_FLOW_SERVICE } from "./host/nano-flow-facade.js";
-import { serviceOf } from "./host/services.js";
-import { getCompactionBridge } from "./nano-flow/assembly/compaction-bridge.js";
-import { makeHarness, tempDir, post, enable, workspaces } from "./index.test-support.js";
+import { readBindings } from "./nano-flow/planning/state.js";
+import { DEFAULT_EXCLUDED_DIRS } from "./nested-skill/provider.js";
+
+const tempDirs: string[] = [];
+const savedDshHome = process.env["DSH_HOME"];
+
+const makeTempDir = async (prefix: string): Promise<string> => {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+};
+
+type RouteHandler = (req: Request) => Promise<Response>;
+
+interface HarnessOptions {
+  services?: Record<string, unknown>;
+  provideImpl?: (key: string, value: unknown) => unknown;
+  omitProvide?: boolean;
+}
+
+const createMockContext = (opts: HarnessOptions = {}) => {
+  const services: Record<string, unknown> = { ...opts.services };
+  const warnings: string[] = [];
+  const effects: Array<{ label: string; dispose: () => void }> = [];
+  const injectedDeps: string[][] = [];
+  const eventListeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  const provided = new Map<string, unknown>();
+
+  const routes = new Map<string, RouteHandler>();
+  const routeUnregs: ReturnType<typeof vi.fn>[] = [];
+  const defaultConnection: ToolkitRouteRegistry = {
+    fetch: {
+      register: (spec) => {
+        routes.set(spec.path, spec.fetch);
+        const stop = vi.fn();
+        routeUnregs.push(stop);
+        return stop;
+      },
+    },
+  };
+  if (!("connection" in services)) services["connection"] = defaultConnection;
+
+  const ctxObj: Record<string, unknown> = {
+    logger: { warn: (m: string) => warnings.push(m) },
+    get: (k: string) => services[k],
+    effect: (fn: () => (() => void) | void, label = "") => {
+      const dispose = fn();
+      effects.push({ label, dispose: typeof dispose === "function" ? dispose : () => {} });
+    },
+    inject: (deps: string[], cb: (c: Context) => void) => {
+      injectedDeps.push([...deps]);
+      cb(ctxObj as unknown as Context);
+      return { dispose: async () => {} };
+    },
+    on: (event: string, listener: (...args: unknown[]) => void) => {
+      const list = eventListeners.get(event) ?? [];
+      list.push(listener);
+      eventListeners.set(event, list);
+      return () => {
+        const cur = eventListeners.get(event);
+        if (cur) {
+          const idx = cur.indexOf(listener);
+          if (idx >= 0) cur.splice(idx, 1);
+        }
+      };
+    },
+    skills: {
+      registerProvider: vi.fn(() => vi.fn()),
+    },
+  };
+
+  if (!opts.omitProvide) {
+    ctxObj["provide"] =
+      opts.provideImpl ??
+      ((k: string, v: unknown) => {
+        provided.set(k, v);
+        return () => provided.delete(k);
+      });
+  }
+
+  const callRoute = (path: string, init?: RequestInit) => {
+    const url = new URL(path, "http://localhost");
+    const handler = routes.get(url.pathname);
+    if (!handler) throw new Error("missing route: " + url.pathname);
+    return handler(new Request(url, init));
+  };
+
+  const disposeAll = () => {
+    for (const e of [...effects].reverse()) e.dispose();
+  };
+
+  return {
+    ctx: ctxObj as unknown as Context,
+    services,
+    warnings,
+    effects,
+    injectedDeps,
+    eventListeners,
+    provided,
+    routes,
+    routeUnregs,
+    callRoute,
+    disposeAll,
+  };
+};
 
 afterEach(async () => {
-  for (const path of workspaces.splice(0)) {
-    await rm(path, { recursive: true, force: true });
+  if (savedDshHome === undefined) delete process.env["DSH_HOME"];
+  else process.env["DSH_HOME"] = savedDshHome;
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
-describe("toolkit plugin entry", () => {
-  it("declares identity and config schema", () => {
+describe("src/index", () => {
+  it("导出正确的插件元数据与 Config schema 默认值", () => {
     expect(name).toBe("toolkit");
     expect(inject).toEqual(["skills"]);
-    expect(TOOL_IDS).toEqual({
-      nestedSkill: "nested-skill",
-      officeSkills: "office-skills",
-      nanoFlow: "nano-flow",
-    });
-    const parsed = Config({ agentsHome: "/tmp/agents", extraRoots: ["/x"] });
+    expect(TOOL_IDS).toEqual(C.TOOL_IDS);
+
+    const parsed = Config({});
     expect(parsed.watch).toBe(true);
-    expect(parsed.agentsHome).toBe("/tmp/agents");
-    expect(parsed.extraRoots).toEqual(["/x"]);
+    expect(parsed.watchUsePolling).toBe(false);
+    expect(parsed.watchPollIntervalMs).toBe(100);
+    expect(parsed.watchStabilityThresholdMs).toBe(200);
+    expect(parsed.includeUserRoots).toBe(true);
+    expect(parsed.excludedDirs).toEqual(DEFAULT_EXCLUDED_DIRS);
+    expect(parsed.extraRoots).toEqual([]);
+
+    const custom = Config({
+      watch: false,
+      nanoFlowOnly: true,
+      workspace: "/tmp/ws",
+      extraRoots: ["/tmp/extra"],
+    });
+    expect(custom.watch).toBe(false);
+    expect(custom.nanoFlowOnly).toBe(true);
+    expect(custom.workspace).toBe("/tmp/ws");
+    expect(custom.extraRoots).toEqual(["/tmp/extra"]);
+
+    expect(() => Config({ watch: "nope" as unknown as boolean })).toThrow();
   });
 
-  it("starts with every tool switched off", async () => {
-    const directory = await tempDir();
-    const { ctx, routes, providerNames } = makeHarness();
-    apply(ctx as never, { stateFile: join(directory, "state.json") });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    expect(providerNames).toEqual([]);
-    const state = await routes.get(TOOLKIT_STATE_PATH)?.(
-      new Request(`http://127.0.0.1${TOOLKIT_STATE_PATH}`),
+  it("nanoFlowOnly=true 仅分流到预设半，不挂载宿主服务与路由", () => {
+    const h = createMockContext();
+    apply(h.ctx, { nanoFlowOnly: true });
+
+    expect(h.injectedDeps).toEqual([["tools", "systemPrompt"]]);
+    expect(h.provided.size).toBe(0);
+    expect(h.routes.size).toBe(0);
+  });
+
+  it("根插件完整挂载：服务提供、路由、轮转、plan-log、工具启动与清理卸载", async () => {
+    const root = await makeTempDir("dsh-tk-idx-");
+    const stateFile = join(root, "state.json");
+    const nanoFlowFile = join(root, "nano-flow.json");
+    const bindingsFile = join(root, "bindings.json");
+    await writeFile(
+      stateFile,
+      JSON.stringify({ version: 1, tools: { [TOOL_IDS.officeSkills]: true } }),
+      "utf8",
     );
-    const body = (await state?.json()) as { tools: { id: string; enabled: boolean }[] };
-    expect(body.tools.map((tool) => `${tool.id}:${tool.enabled}`)).toEqual([
-      "nested-skill:false",
-      "office-skills:false",
-      "nano-flow:false",
+    await writeFile(
+      nanoFlowFile,
+      JSON.stringify({ version: 1, specMaxBytes: 16384, rotateAt: 0.6 }),
+      "utf8",
+    );
+
+    const officeSkill = {
+      name: "office-docx",
+      provider: "dsh-office",
+      source: "bundled",
+      description: "d",
+      invocation: { modelInvocable: true, userInvocable: true },
+    };
+    const origGet = vi.fn(async () => ({ ...officeSkill, content: "x" }));
+    const skillsSvc = {
+      list: vi.fn(async () => [officeSkill]),
+      snapshot: vi.fn(async () => ({ skills: [officeSkill] })),
+      get: origGet,
+    };
+    const origPrompt = vi.fn(async (_req: Record<string, unknown>, _signal?: AbortSignal) => ({
+      accepted: true,
+    }));
+    const sessionController = { prompt: origPrompt };
+    const tokenMeter = {
+      contextPressure: vi.fn(() => ({ projectedTokens: 10, contextWindow: 1000 })),
+    };
+    const sessions = {
+      get: vi.fn((id: string) => (id === "live-1" ? { id, header: { cwd: root } } : undefined)),
+    };
+    const sessionPersistence = {
+      list: vi.fn(async () => [{ header: { id: "persisted-1" } }]),
+      open: vi.fn(async () => ({
+        read: async () => ({ events: [] }),
+        close: async () => {},
+      })),
+    };
+    const provideDisposer = vi.fn();
+
+    const h = createMockContext({
+      services: {
+        skills: skillsSvc,
+        sessionController,
+        tokenMeter,
+        sessions,
+        sessionPersistence,
+      },
+      provideImpl: (k, v) => {
+        h.provided.set(k, v);
+        return provideDisposer;
+      },
+    });
+
+    apply(h.ctx, {
+      stateFile,
+      nanoFlowFile,
+      bindingsFile,
+      watch: false,
+      includeUserRoots: false,
+    });
+
+    // 等待异步启动加载 nano-flow 设置并初始化 controller（启用 office-skills）
+    await vi.waitFor(() => {
+      expect(skillsSvc.get).not.toBe(origGet);
+    });
+
+    // facade 已注册且反映加载后的设置
+    const facade = h.provided.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade;
+    expect(facade).toBeDefined();
+    expect(facade.settings().specMaxBytes).toBe(16384);
+    expect(facade.settings().rotateAt).toBe(0.6);
+
+    // 通过 POST /api/toolkit/nano-flow 更新后 facade.settings() 同步反映
+    const postRes = await h.callRoute(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { rotateAt: 0.7 } }),
+    });
+    expect(postRes.status).toBe(200);
+    expect(facade.settings().rotateAt).toBe(0.7);
+
+    // 轮转已包住 sessionController.prompt，触发一次调用验证 sessionOf 正常委托
+    expect(sessionController.prompt).not.toBe(origPrompt);
+    await sessionController.prompt({ mode: "queue", sessionId: "live-1" } as never);
+    expect(sessions.get).toHaveBeenCalledWith("live-1");
+    expect(tokenMeter.contextPressure).toHaveBeenCalled();
+
+    // 清理卸载：恢复 skills、恢复 prompt、释放路由与 service
+    h.disposeAll();
+    expect(provideDisposer).toHaveBeenCalledTimes(1);
+    expect(sessionController.prompt).toBe(origPrompt);
+    expect(skillsSvc.get).toBe(origGet);
+    for (const u of h.routeUnregs) expect(u).toHaveBeenCalledTimes(1);
+  });
+
+  it("rebindSession 单事务清理死会话并保留持久化与内存活跃会话，异常时安全保底", async () => {
+    const root = await makeTempDir("dsh-tk-rebind-");
+    const bindingsFile = join(root, "bindings.json");
+    await writeFile(
+      bindingsFile,
+      JSON.stringify({
+        "dead-1": { planPath: "p/dead", cwd: root, boundAt: "2026-01-01T00:00:00Z" },
+        "persisted-1": { planPath: "p/persisted", cwd: root, boundAt: "2026-01-01T00:00:00Z" },
+        "mem-live": { planPath: "p/mem", cwd: root, boundAt: "2026-01-01T00:00:00Z" },
+      }),
+      "utf8",
+    );
+
+    const liveSet = new Set(["mem-live", "s-new-a", "s-new-b"]);
+    const sessions = {
+      get: vi.fn((id: string) => (liveSet.has(id) ? { header: { cwd: root } } : undefined)),
+    };
+    const sessionPersistence = {
+      list: vi.fn(async () => [{ header: { id: "persisted-1" } }]),
+    };
+
+    const h = createMockContext({
+      services: { sessions, sessionPersistence },
+    });
+    apply(h.ctx, {
+      stateFile: join(root, "state.json"),
+      nanoFlowFile: join(root, "nf.json"),
+      bindingsFile,
+      watch: false,
+    });
+    const facade = h.provided.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade;
+
+    // 并发两次 rebind 串行落盘，清理 dead-1，保留 persisted-1 与 mem-live
+    const planA = join(root, ".agents/domains/dsh/plans/active/2026-12-10-A");
+    const planB = join(root, ".agents/domains/dsh/plans/active/2026-12-10-B");
+    await Promise.all([
+      facade.rebindSession("s-new-a", planA, root),
+      facade.rebindSession("s-new-b", planB, root),
     ]);
-  });
 
-  it("serves the nano-flow notes snapshot for a live session", async () => {
-    const directory = await tempDir();
-    const plan = join(directory, ".agents", "domains", "dsh", "plans", "active", "2026-11-08-演示");
-    await mkdir(plan, { recursive: true });
-    await writeFile(
-      join(plan, "001-第一个.md"),
-      "---\nname: '001-第一个'\ndescription: '概述'\nstatus: pending\n---\n",
-      "utf8",
-    );
-    const bindings = join(directory, "bindings.json");
-    const { ctx, routes } = makeHarness({ notesSession: { id: "session-1", cwd: directory } });
-    apply(ctx as never, {
-      stateFile: join(directory, "state.json"),
-      bindingsFile: bindings,
-    });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    // 未绑定 Plan 的会话不显示面板。
-    const unbound = await routes.get(TOOLKIT_NANO_FLOW_NOTES_PATH)?.(
-      new Request(`http://127.0.0.1${TOOLKIT_NANO_FLOW_NOTES_PATH}?sessionId=session-1`),
-    );
-    await expect(unbound?.json()).resolves.toEqual({ snapshot: null });
-
-    await writeFile(
-      bindings,
-      JSON.stringify({
-        "session-1": {
-          planPath: ".agents/domains/dsh/plans/active/2026-11-08-演示",
-          cwd: directory,
-          boundAt: "2026-11-08T00:00:00.000Z",
-        },
-      }),
-      "utf8",
-    );
-    const response = await routes.get(TOOLKIT_NANO_FLOW_NOTES_PATH)?.(
-      new Request(`http://127.0.0.1${TOOLKIT_NANO_FLOW_NOTES_PATH}?sessionId=session-1`),
-    );
-    expect(response?.status).toBe(200);
-    expect(await response?.json()).toMatchObject({
-      snapshot: {
-        planName: "2026-11-08-演示",
-        planPath: ".agents/domains/dsh/plans/active/2026-11-08-演示",
-        notes: [{ name: "001-第一个", status: "pending", description: "概述" }],
-      },
-    });
-
-    const missing = await routes.get(TOOLKIT_NANO_FLOW_NOTES_PATH)?.(
-      new Request(`http://127.0.0.1${TOOLKIT_NANO_FLOW_NOTES_PATH}?sessionId=session-2`),
-    );
-    await expect(missing?.json()).resolves.toEqual({ snapshot: null });
-  });
-
-  it("resolves the notes snapshot from the workspace when the bound cwd is gone", async () => {
-    const directory = await tempDir();
-    const plan = join(directory, ".agents", "domains", "dsh", "plans", "active", "2026-11-09-迁移");
-    await mkdir(plan, { recursive: true });
-    await writeFile(
-      join(plan, "001-第一个.md"),
-      "---\nname: '001-第一个'\ndescription: '概述'\nstatus: pending\n---\n",
-      "utf8",
-    );
-    const bindings = join(directory, "bindings.json");
-    const { ctx, routes } = makeHarness({ notesSession: { id: "session-1", cwd: directory } });
-    apply(ctx as never, {
-      stateFile: join(directory, "state.json"),
-      bindingsFile: bindings,
-    });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    await writeFile(
-      bindings,
-      JSON.stringify({
-        "session-1": {
-          planPath: ".agents/domains/dsh/plans/active/2026-11-09-迁移",
-          cwd: join(directory, "gone"),
-          boundAt: "2026-11-09T00:00:00.000Z",
-        },
-      }),
-      "utf8",
-    );
-    const response = await routes.get(TOOLKIT_NANO_FLOW_NOTES_PATH)?.(
-      new Request(`http://127.0.0.1${TOOLKIT_NANO_FLOW_NOTES_PATH}?sessionId=session-1`),
-    );
-    expect(await response?.json()).toMatchObject({
-      snapshot: { planName: "2026-11-09-迁移" },
-    });
-  });
-
-  it("prunes bindings of sessions the host no longer has when a session binds", async () => {
-    const directory = await tempDir();
-    const plan = join(directory, ".agents", "domains", "dsh", "plans", "active", "2026-11-09-演示");
-    await mkdir(plan, { recursive: true });
-    const bindings = join(directory, "bindings.json");
-    const dead = {
-      planPath: ".agents/domains/dsh/plans/active/2026-11-09-演示",
-      cwd: directory,
-      boundAt: "2026-11-08T00:00:00.000Z",
-    };
-    await writeFile(bindings, JSON.stringify({ ghost: dead, ghost2: dead }), "utf8");
-    const { ctx, routes, provided } = makeHarness({ persistence: { stored: ["session-1"] } });
-    apply(ctx as never, {
-      stateFile: join(directory, "state.json"),
-      bindingsFile: bindings,
-    });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    const facade = provided[NANO_FLOW_SERVICE] as {
-      rebindSession(id: string, plan: string, workspace: string): Promise<void>;
-    };
-    await facade.rebindSession("session-1", plan, directory);
-    const table = JSON.parse(await readFile(bindings, "utf8")) as Record<string, unknown>;
-    expect(Object.keys(table)).toEqual(["session-1"]);
-  });
-
-  it("keeps bindings of sessions that are alive but not persisted yet", async () => {
-    const directory = await tempDir();
-    const plan = join(
-      directory,
-      ".agents",
-      "domains",
-      "dsh",
-      "plans",
-      "active",
-      "2026-11-09-活会话",
-    );
-    await mkdir(plan, { recursive: true });
-    const bindings = join(directory, "bindings.json");
-    const entry = {
-      planPath: ".agents/domains/dsh/plans/active/2026-11-09-活会话",
-      cwd: directory,
-      boundAt: "2026-11-08T00:00:00.000Z",
-    };
-    await writeFile(bindings, JSON.stringify({ "live-1": entry, ghost: entry }), "utf8");
-    const { ctx, routes, provided } = makeHarness({
-      persistence: { stored: [] },
-      liveSessions: ["live-1"],
-    });
-    apply(ctx as never, {
-      stateFile: join(directory, "state.json"),
-      bindingsFile: bindings,
-    });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    const facade = provided[NANO_FLOW_SERVICE] as {
-      rebindSession(id: string, plan: string, workspace: string): Promise<void>;
-    };
-    await facade.rebindSession("session-1", plan, directory);
-    const table = JSON.parse(await readFile(bindings, "utf8")) as Record<string, unknown>;
-    expect(Object.keys(table).sort()).toEqual(["live-1", "session-1"]);
-  });
-
-  it("keeps every binding when the host cannot list sessions", async () => {
-    const directory = await tempDir();
-    const plan = join(
-      directory,
-      ".agents",
-      "domains",
-      "dsh",
-      "plans",
-      "active",
-      "2026-11-09-无列表",
-    );
-    await mkdir(plan, { recursive: true });
-    const bindings = join(directory, "bindings.json");
-    const entry = {
-      planPath: ".agents/domains/dsh/plans/active/2026-11-09-无列表",
-      cwd: directory,
-      boundAt: "2026-11-08T00:00:00.000Z",
-    };
-    await writeFile(bindings, JSON.stringify({ ghost: entry }), "utf8");
-    const { ctx, routes, provided } = makeHarness();
-    apply(ctx as never, {
-      stateFile: join(directory, "state.json"),
-      bindingsFile: bindings,
-    });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    const facade = provided[NANO_FLOW_SERVICE] as {
-      rebindSession(id: string, plan: string, workspace: string): Promise<void>;
-    };
-    await facade.rebindSession("session-1", plan, directory);
-    const table = JSON.parse(await readFile(bindings, "utf8")) as Record<string, unknown>;
-    expect(Object.keys(table).sort()).toEqual(["ghost", "session-1"]);
-  });
-
-  it("keeps every binding when the session list throws", async () => {
-    const directory = await tempDir();
-    const plan = join(directory, ".agents", "domains", "dsh", "plans", "active", "2026-11-09-抛错");
-    await mkdir(plan, { recursive: true });
-    const bindings = join(directory, "bindings.json");
-    const entry = {
-      planPath: ".agents/domains/dsh/plans/active/2026-11-09-抛错",
-      cwd: directory,
-      boundAt: "2026-11-08T00:00:00.000Z",
-    };
-    await writeFile(bindings, JSON.stringify({ ghost: entry }), "utf8");
-    const { ctx, routes, provided, warns } = makeHarness({
-      persistence: { stored: [], fail: true },
-    });
-    apply(ctx as never, {
-      stateFile: join(directory, "state.json"),
-      bindingsFile: bindings,
-    });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    const facade = provided[NANO_FLOW_SERVICE] as {
-      rebindSession(id: string, plan: string, workspace: string): Promise<void>;
-    };
-    await facade.rebindSession("session-1", plan, directory);
-    const table = JSON.parse(await readFile(bindings, "utf8")) as Record<string, unknown>;
-    expect(Object.keys(table).sort()).toEqual(["ghost", "session-1"]);
-    expect(warns).toHaveBeenCalled();
-  });
-
-  it("keeps bindings when the host lists no sessions", async () => {
-    const directory = await tempDir();
-    const plan = join(directory, ".agents", "domains", "dsh", "plans", "active", "2026-11-09-空表");
-    await mkdir(plan, { recursive: true });
-    const bindings = join(directory, "bindings.json");
-    await writeFile(
-      bindings,
-      JSON.stringify({
-        kept: {
-          planPath: ".agents/domains/dsh/plans/active/2026-11-09-空表",
-          cwd: directory,
-          boundAt: "2026-11-08T00:00:00.000Z",
-        },
-      }),
-      "utf8",
-    );
-    const { ctx, routes, provided } = makeHarness({ persistence: { stored: [] } });
-    apply(ctx as never, {
-      stateFile: join(directory, "state.json"),
-      bindingsFile: bindings,
-    });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    const facade = provided[NANO_FLOW_SERVICE] as {
-      rebindSession(id: string, plan: string, workspace: string): Promise<void>;
-    };
-    await facade.rebindSession("session-1", plan, directory);
-    const table = JSON.parse(await readFile(bindings, "utf8")) as Record<string, unknown>;
-    expect(Object.keys(table).sort()).toEqual(["kept", "session-1"]);
-  });
-
-  it("mounts the nested-skill provider once the tool is enabled", async () => {
-    const directory = await tempDir();
-    const { ctx, routes, providerNames } = makeHarness();
-    apply(ctx as never, { stateFile: join(directory, "state.json") });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    await enable(routes, "nested-skill");
-    await vi.waitFor(() => expect(providerNames).toEqual(["nested-agents"]));
-  });
-
-  it("removes the provider when the nested-skill tool is switched off", async () => {
-    const directory = await tempDir();
-    const { ctx, routes, providerNames } = makeHarness();
-    apply(ctx as never, { stateFile: join(directory, "state.json") });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    await enable(routes, "nested-skill");
-    await vi.waitFor(() => expect(providerNames).toEqual(["nested-agents"]));
-
-    const response = await routes.get(TOOLKIT_STATE_PATH)?.(
-      post(TOOLKIT_STATE_PATH, { id: "nested-skill", enabled: false }),
-    );
-    expect(response?.status).toBe(200);
-    expect(providerNames).toEqual([]);
-  });
-
-  it("persists the switch so a remount starts from it", async () => {
-    const directory = await tempDir();
-    const stateFile = join(directory, "state.json");
-    const first = makeHarness();
-    apply(first.ctx as never, { stateFile });
-    await vi.waitFor(() => expect(first.routes.size).toBe(3));
-    await enable(first.routes, "nested-skill");
-    await vi.waitFor(() => expect(first.providerNames).toHaveLength(1));
-
-    const second = makeHarness();
-    apply(second.ctx as never, { stateFile });
-    await vi.waitFor(() => expect(second.providerNames).toEqual(["nested-agents"]));
-  });
-
-  it("skips routes when the host exposes no connection registry", async () => {
-    const directory = await tempDir();
-    const { ctx, routes, providerNames } = makeHarness({ connection: false });
-    apply(ctx as never, { stateFile: join(directory, "state.json") });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(routes.size).toBe(0);
-    expect(providerNames).toEqual([]);
-  });
-
-  it("keeps running when the state file cannot be read", async () => {
-    const { ctx, warns } = makeHarness();
-    apply(ctx as never, {
-      stateFile: join(tmpdir(), "dsh-toolkit-unwritable\u0000", "state.json"),
-    });
-    await vi.waitFor(() => expect(warns).toHaveBeenCalled());
-  });
-
-  it("unwinds the provider on plugin dispose", async () => {
-    const directory = await tempDir();
-    const { ctx, routes, providerNames, disposers } = makeHarness();
-    apply(ctx as never, { stateFile: join(directory, "state.json") });
-    await vi.waitFor(() => expect(routes.size).toBe(3));
-    await enable(routes, "nested-skill");
-    await vi.waitFor(() => expect(providerNames).toEqual(["nested-agents"]));
-    for (const dispose of disposers) dispose();
-    await vi.waitFor(() => expect(providerNames).toEqual([]));
-  });
-
-  it("treats an unreadable service table as unsupported", () => {
-    const { ctx } = makeHarness({ getThrows: true });
-    expect(serviceOf(ctx as { get(key: string): unknown }, "connection")).toBeUndefined();
-    expect(() =>
-      apply(ctx as never, { stateFile: join(tmpdir(), "x", "state.json") }),
-    ).not.toThrow();
-  });
-
-  it("mounts only the compaction bridge when compactBridgeOnly is true", async () => {
-    const compactNow = vi.fn(async () => ({ ok: true }));
-    const disposers: (() => void)[] = [];
-    const routes = new Map<string, unknown>();
-    const provided: Record<string, unknown> = {};
-    const ctx = {
-      logger: { warn: vi.fn(), info: vi.fn() },
-      get: (key: string) => (key === "compaction" ? { compactNow } : undefined),
-      provide: (key: string, value: unknown) => {
-        provided[key] = value;
-      },
-      effect: (callback: () => (() => void) | void) => {
-        const dispose = callback();
-        if (typeof dispose === "function") disposers.push(dispose);
-      },
-      inject: (deps: string[], callback: (child: unknown) => void) => {
-        if (deps.includes("compaction")) callback(ctx);
-      },
-    };
-    apply(ctx as never, { compactBridgeOnly: true });
-    expect(routes.size).toBe(0);
-    expect(provided[NANO_FLOW_SERVICE]).toBeUndefined();
-    const bridge = getCompactionBridge();
-    expect(bridge).toBeDefined();
-    await bridge?.({ id: "agent-1" }, new AbortController().signal);
-    expect(compactNow).toHaveBeenCalledOnce();
-    for (const dispose of disposers) dispose();
-    expect(getCompactionBridge()).toBeUndefined();
-  });
-
-  it("mounts only the nano-flow preset half when nanoFlowOnly is true", () => {
-    const registeredTools: string[] = [];
-    const registeredSections: string[] = [];
-    const disposers: (() => void)[] = [];
-    const provided: Record<string, unknown> = {};
-    const toolsService = {
-      register: (tool: { name: string }) => {
-        registeredTools.push(tool.name);
-        return () => {};
-      },
-    };
-    const systemPrompt = {
-      section: (spec: { name: string }) => {
-        registeredSections.push(spec.name);
-        return () => {};
-      },
-      context: () => () => {},
-    };
-    const services: Record<string, unknown> = {
-      tools: toolsService,
-      systemPrompt,
-    };
-    const ctx = {
-      logger: { warn: vi.fn(), info: vi.fn() },
-      tools: toolsService,
-      systemPrompt,
-      get: (key: string) => services[key],
-      provide: (key: string, value: unknown) => {
-        provided[key] = value;
-      },
-      on: () => () => {},
-      effect: (callback: () => (() => void) | void) => {
-        const dispose = callback();
-        if (typeof dispose === "function") disposers.push(dispose);
-      },
-      inject: (deps: string[], callback: (child: unknown) => void) => {
-        if (deps.includes("tools") && deps.includes("systemPrompt")) callback(ctx);
-      },
-      skills: {
-        registerProvider: () => () => {},
-      },
-    };
-    apply(ctx as never, { nanoFlowOnly: true });
-    expect(provided[NANO_FLOW_SERVICE]).toBeUndefined();
-    expect(registeredSections).toEqual(["nano-flow:system"]);
-    expect(registeredTools.sort()).toEqual([
-      "nano_flow_bind",
-      "nano_flow_check",
-      "nano_flow_create",
-      "nano_flow_dream",
+    const afterClean = await readBindings(bindingsFile);
+    expect(Object.keys(afterClean).sort()).toEqual([
+      "mem-live",
+      "persisted-1",
+      "s-new-a",
+      "s-new-b",
     ]);
-    for (const dispose of disposers) dispose();
+    expect(afterClean["s-new-a"]?.planPath).toBe(".agents/domains/dsh/plans/active/2026-12-10-A");
+    expect(afterClean["s-new-b"]?.planPath).toBe(".agents/domains/dsh/plans/active/2026-12-10-B");
+
+    // 持久化列举返回空列表且内存无存活时返回 undefined，不误删已有绑定
+    sessionPersistence.list.mockResolvedValueOnce([]);
+    sessions.get.mockReturnValue(undefined);
+    await facade.rebindSession("s-keep", planA, root);
+    const afterEmpty = await readBindings(bindingsFile);
+    expect(afterEmpty["persisted-1"]).toBeDefined();
+    expect(afterEmpty["s-keep"]).toBeDefined();
+
+    // 持久化 list 抛错时记告警且不误删已有绑定
+    sessionPersistence.list.mockRejectedValueOnce(new Error("db down"));
+    await facade.rebindSession("s-err-list", planA, root);
+    expect(h.warnings.at(-1)).toContain("listing sessions for binding cleanup failed: db down");
+    expect((await readBindings(bindingsFile))["s-keep"]).toBeDefined();
+
+    // sessions.get 抛错时记 checking live sessions 告警且不误删已有绑定
+    sessionPersistence.list.mockResolvedValueOnce([{ header: { id: "persisted-1" } }]);
+    sessions.get.mockImplementationOnce(() => {
+      throw new Error("live err");
+    });
+    await facade.rebindSession("s-err-live", planA, root);
+    expect(h.warnings.at(-1)).toContain(
+      "checking live sessions for binding cleanup failed: live err",
+    );
+    expect((await readBindings(bindingsFile))["s-err-live"]).toBeDefined();
+
+    // 无 sessionPersistence 服务时不误删已有绑定
+    delete h.services["sessionPersistence"];
+    await facade.rebindSession("s-no-persist", planB, root);
+    expect((await readBindings(bindingsFile))["s-no-persist"]).toBeDefined();
+
+    h.disposeAll();
+  });
+
+  it("notesOf 异步读取快照：支持 cfg.workspace、session.header.cwd、缺绑定/缺目录与异常告警", async () => {
+    const ws = await makeTempDir("dsh-tk-notes-");
+    const planDir = join(ws, ".agents", "domains", "dsh", "plans", "active", "2026-12-10-测试");
+    await mkdir(planDir, { recursive: true });
+    await writeFile(
+      join(planDir, "001-任务一.md"),
+      "---\nname: 001-任务一\ndescription: 第一个任务\nstatus: in_progress\nnext_step: 写测试\n---\n正文\n",
+      "utf8",
+    );
+    await writeFile(
+      join(planDir, "002-已完成.md"),
+      "---\nname: 002-已完成\ndescription: 已完成\nstatus: completed\n---\n",
+      "utf8",
+    );
+
+    const bindingsFile = join(ws, "bindings.json");
+    const sessions = {
+      get: vi.fn((id: string) =>
+        id === "s-cwd" || id === "s-bad" ? { header: { cwd: ws } } : undefined,
+      ),
+    };
+
+    const h = createMockContext({ services: { sessions } });
+    apply(h.ctx, {
+      stateFile: join(ws, "state.json"),
+      nanoFlowFile: join(ws, "nf.json"),
+      bindingsFile,
+      watch: false,
+    });
+    const facade = h.provided.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade;
+    await facade.rebindSession("s-cwd", planDir, ws);
+
+    // 命中 session.header.cwd + 绑定 -> 返回异步快照与 ETag，且过滤 completed
+    const res1 = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s-cwd");
+    expect(res1.status).toBe(200);
+    const etag = res1.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const body1 = (await res1.json()) as C.NanoFlowNotesResponse;
+    expect(body1.snapshot?.planName).toBe("2026-12-10-测试");
+    expect(body1.snapshot?.notes).toEqual([
+      {
+        name: "001-任务一",
+        status: "in_progress",
+        description: "第一个任务",
+        nextStep: "写测试",
+      },
+    ]);
+
+    // If-None-Match 命中 304
+    const res304 = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s-cwd", {
+      headers: { "if-none-match": etag! },
+    });
+    expect(res304.status).toBe(304);
+
+    // 未绑定或无 cwd -> snapshot: null
+    const resUnbound = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=no-such");
+    expect(await resUnbound.json()).toEqual({ snapshot: null });
+
+    // 绑定中 planPath 非字符串触发 resolvePlanDirectory 异常 -> 记告警并返回 null
+    const rawBindings = JSON.parse(await readFile(bindingsFile, "utf8")) as Record<string, unknown>;
+    rawBindings["s-bad"] = { planPath: 123, cwd: ws, boundAt: "2026-01-01T00:00:00Z" };
+    await writeFile(bindingsFile, JSON.stringify(rawBindings), "utf8");
+    const resBad = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s-bad");
+    expect(resBad.status).toBe(200);
+    expect(await resBad.json()).toEqual({ snapshot: null });
+    expect(h.warnings.at(-1)).toContain("notes snapshot failed");
+
+    // 缺 sessions 服务 -> snapshot: null
+    delete h.services["sessions"];
+    const resNoSess = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s-cwd");
+    expect(await resNoSess.json()).toEqual({ snapshot: null });
+
+    h.disposeAll();
+  });
+
+  it("覆盖默认 DSH_HOME 路径、cfg.workspace 优先、缺失 connection 与 provide 异常容错", async () => {
+    const fakeHome = await makeTempDir("dsh-tk-home-");
+    process.env["DSH_HOME"] = fakeHome;
+
+    // 1. provide 抛错 + connection 缺失 + 默认路径（cfg 省略）
+    const h1 = createMockContext({
+      services: { connection: undefined },
+      provideImpl: () => {
+        throw new Error("provide boom");
+      },
+    });
+    apply(h1.ctx);
+    expect(
+      h1.warnings.some((w) => w.includes("providing toolkitNanoFlow failed: provide boom")),
+    ).toBe(true);
+    expect(h1.routes.size).toBe(0);
+    h1.disposeAll();
+
+    // 2. ctx 无 provide 方法 + cfg.workspace 覆盖 session.header.cwd
+    const ws = await makeTempDir("dsh-tk-ws-");
+    const planDir = join(ws, "plans", "2026-12-10-ws");
+    await mkdir(planDir, { recursive: true });
+    const bindingsFile = join(ws, "b.json");
+    await writeFile(
+      bindingsFile,
+      JSON.stringify({ s1: { planPath: "plans/2026-12-10-ws", cwd: ws, boundAt: "2026-01-01" } }),
+      "utf8",
+    );
+    const h2 = createMockContext({
+      omitProvide: true,
+      services: { sessions: { get: () => undefined } },
+    });
+    apply(h2.ctx, {
+      stateFile: join(ws, "s.json"),
+      nanoFlowFile: join(ws, "n.json"),
+      bindingsFile,
+      workspace: ws,
+      watch: false,
+    });
+    const res = await h2.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s1");
+    expect(((await res.json()) as C.NanoFlowNotesResponse).snapshot?.planName).toBe(
+      "2026-12-10-ws",
+    );
+    h2.disposeAll();
+
+    // 3. 设置 cfg.workspace 且不提供 sessions 服务时 notesOf 仍正常返回快照
+    const h3 = createMockContext({ services: {} });
+    apply(h3.ctx, {
+      stateFile: join(ws, "s3.json"),
+      nanoFlowFile: join(ws, "n3.json"),
+      bindingsFile,
+      workspace: ws,
+      watch: false,
+    });
+    const res3 = await h3.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s1");
+    expect(res3.status).toBe(200);
+    expect(((await res3.json()) as C.NanoFlowNotesResponse).snapshot?.planName).toBe(
+      "2026-12-10-ws",
+    );
+    h3.disposeAll();
   });
 });

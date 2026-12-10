@@ -1,0 +1,230 @@
+import React, { useEffect, useRef, useState, type ReactElement } from "react";
+import * as UI from "@deepseek-ai/dsh-client-ui-primitives";
+import * as C from "../contract.js";
+import * as api from "./api.js";
+import { ensureToolkitStyles } from "./styles.js";
+const { Button: Btn, Input, Switch, Tooltip } = UI;
+const Rst = UI.IconRefreshOutlineRegular;
+const Chev = UI.IconChevronDownOutlineRegular;
+const DEF = C.DEFAULT_NANO_FLOW_SETTINGS;
+const KB_FMT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+const INP = { className: "dshtk-input", type: "text", inputMode: "decimal" as const };
+const TIP = { label: "Nano Flow 设置", side: "top" as const, portal: true };
+const UNIT: Record<string, string> = { KB: "大小/KB", 字: "字数" };
+const errOf = api.describeHostError;
+const FIELDS =
+  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例"
+    .split("|")
+    .map((s) => s.split(":") as [keyof C.NanoFlowSettings, string, string]);
+type Draft = Readonly<Record<keyof C.NanoFlowSettings, string>>;
+type PanelSt = {
+  tools: readonly C.ToolkitToolInfo[];
+  error: string;
+  loading: boolean;
+  open: boolean;
+  pending: ReadonlySet<string>;
+};
+const fmt = (v: number, u: string): string => (u === "KB" ? KB_FMT.format(v / 1024) : String(v));
+const toDraft = (s: C.NanoFlowSettings): Draft =>
+  Object.fromEntries(FIELDS.map(([k, , u]) => [k, fmt(s[k], u)])) as Draft;
+const parsePatch = (d: Draft): { patch: Partial<C.NanoFlowSettings> } | { error: string } => {
+  const patch: Partial<Record<keyof C.NanoFlowSettings, number>> = {};
+  for (const [k, label, u] of FIELDS) {
+    const raw = d[k].replace(/[, ]/gu, "");
+    const n = raw ? Number(raw) : Number.NaN;
+    if (!Number.isFinite(n)) return { error: label + " 必须是数字" };
+    const sc = u === "KB" ? 1024 : 1;
+    patch[k] = k === "rotateAt" ? n * sc : Math.round(n * sc);
+  }
+  return { patch };
+};
+interface SettingsFormProps {
+  readonly onClose?: () => void;
+}
+export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
+  props: SettingsFormProps,
+): ReactElement => {
+  const { onClose } = props;
+  const [st, setSt] = useState({ status: "loading", draft: toDraft(DEF), err: "", saving: false });
+  const saveCtrl = useRef<AbortController | undefined>(undefined);
+  const set = (p: Partial<typeof st>): void => setSt((s) => ({ ...s, ...p }));
+  const setOne = (k: keyof C.NanoFlowSettings, v: string): void =>
+    setSt((s) => ({ ...s, draft: { ...s.draft, [k]: v } }));
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void api.fetchNanoFlowSettings(ctrl.signal).then(
+      (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), status: "" }),
+      (r: unknown) => !ctrl.signal.aborted && set({ status: errOf(r) }),
+    );
+    return () => (ctrl.abort(), saveCtrl.current?.abort());
+  }, []);
+  const save = (): void => {
+    const parsed = parsePatch(st.draft);
+    if ("error" in parsed) return set({ err: parsed.error });
+    saveCtrl.current?.abort();
+    const ctrl = (saveCtrl.current = new AbortController());
+    set({ saving: true });
+    void api
+      .updateNanoFlowSettings(parsed.patch, ctrl.signal)
+      .then(
+        (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), err: "" }),
+        (r: unknown) => !ctrl.signal.aborted && set({ err: errOf(r) }),
+      )
+      .finally(() => !ctrl.signal.aborted && set({ saving: false }));
+  };
+  if (st.status === "loading") return <p className="dshtk-row-hint">正在读取设置…</p>;
+  if (st.status) return <p className="dshtk-notice">{st.status}</p>;
+  const reset = (): void => set({ draft: toDraft(DEF) });
+  return (
+    <div className="dshtk-settings">
+      {st.err && <p className="dshtk-notice">{st.err}</p>}
+      <div className="dshtk-field-grid">
+        {FIELDS.map(([k, label, u]) => (
+          <div key={k} className="dshtk-field">
+            <span className="dshtk-field-label">{`${label}（${UNIT[u] ?? u}）`}</span>
+            <span className="dshtk-field-control">
+              <Input
+                {...INP}
+                value={st.draft[k]}
+                aria-label={`${label} ${u}`}
+                onChange={(e) => setOne(k, e.target.value)}
+              />
+              <button
+                type="button"
+                className="dshtk-field-reset"
+                title={"恢复默认：" + label}
+                onClick={() => setOne(k, fmt(DEF[k], u))}
+              >
+                <Rst size={14} />
+              </button>
+            </span>
+          </div>
+        ))}
+      </div>
+      <div className="dshtk-actions">
+        {onClose && (
+          <Btn variant="ghost" type="button" onClick={onClose}>
+            取消
+          </Btn>
+        )}
+        <Btn variant="outline" type="button" onClick={reset}>
+          恢复默认
+        </Btn>
+        <Btn variant="primary" type="button" disabled={st.saving} onClick={save}>
+          {st.saving ? "保存中…" : "保存"}
+        </Btn>
+      </div>
+    </div>
+  );
+};
+const renderTool = (
+  t: C.ToolkitToolInfo,
+  busy: boolean,
+  open: boolean,
+  onToggle: (on: boolean) => void,
+  onOpen: () => void,
+): ReactElement => {
+  const show = t.id === C.TOOL_IDS.nanoFlow && t.enabled;
+  const cfg = {
+    variant: "ghost" as const,
+    size: "sm" as const,
+    "aria-label": "Nano Flow 设置",
+    "aria-expanded": open,
+    onClick: onOpen,
+  };
+  return (
+    <li key={t.id} className="dshtk-row-card">
+      <div className="dshtk-row-head">
+        <span className="dshtk-row-identity">
+          <span className="dshtk-row-name">{t.title}</span>
+          <code className="dshtk-row-tag">{t.id}</code>
+        </span>
+        <span className="dshtk-row-actions">
+          {show && (
+            <Tooltip {...TIP}>
+              <Btn {...cfg}>
+                <Chev size={14} />
+              </Btn>
+            </Tooltip>
+          )}
+          <Switch checked={t.enabled} label={t.title} disabled={busy} onChange={onToggle} />
+        </span>
+      </div>
+      <p className="dshtk-row-hint">{t.description}</p>
+      {show && open && (
+        <div className="dshtk-settings-popover" role="group" aria-label="Nano Flow 上限">
+          <NanoFlowSettingsForm onClose={onOpen} />
+        </div>
+      )}
+    </li>
+  );
+};
+interface ToolkitPanelProps {}
+export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
+  _props: ToolkitPanelProps,
+): ReactElement => {
+  const [st, setSt] = useState<PanelSt>(() => ({
+    tools: [],
+    error: "",
+    loading: true,
+    open: false,
+    pending: new Set(),
+  }));
+  const ref = useRef({ seq: 0, applied: 0, ctrls: new Set<AbortController>() });
+  const set = (p: Partial<PanelSt>): void => setSt((s) => ({ ...s, ...p }));
+  const mark = (id: string, on: boolean): void =>
+    setSt((s) => ({
+      ...s,
+      pending: new Set(on ? [...s.pending, id] : [...s.pending].filter((x) => x !== id)),
+    }));
+  const onErr = (c: AbortController) => (r: unknown) =>
+    !c.signal.aborted && set({ error: errOf(r) });
+  useEffect(() => {
+    const ctrl = new AbortController();
+    const active = ref.current.ctrls;
+    void api
+      .fetchToolkitState(ctrl.signal)
+      .then((tools) => !ctrl.signal.aborted && set({ tools, error: "" }), onErr(ctrl))
+      .finally(() => !ctrl.signal.aborted && set({ loading: false }));
+    return () => (ctrl.abort(), active.forEach((c) => c.abort()), active.clear());
+  }, []);
+  const toggle = (t: C.ToolkitToolInfo, on: boolean): void => {
+    if (t.id === C.TOOL_IDS.nanoFlow && !on) set({ open: false });
+    const ctrl = new AbortController();
+    ref.current.ctrls.add(ctrl);
+    const seq = (ref.current.seq += 1);
+    mark(t.id, true);
+    void api
+      .setToolEnabled(t.id, on, ctrl.signal)
+      .then(
+        (tools) =>
+          !ctrl.signal.aborted &&
+          seq >= ref.current.applied &&
+          ((ref.current.applied = seq), set({ tools, error: "" })),
+        onErr(ctrl),
+      )
+      .finally(() => (ref.current.ctrls.delete(ctrl), !ctrl.signal.aborted && mark(t.id, false)));
+  };
+  const toggleOpen = (): void => setSt((s) => ({ ...s, open: !s.open }));
+  ensureToolkitStyles();
+  return (
+    <div className="dshtk-panel">
+      <div className="dshtk-section">
+        <h1 className="dshtk-title">toolkit</h1>
+        <p className="dshtk-intro">
+          工作区自研的工具集合。每个工具可以单独开关，开关状态保存在宿主侧，刷新与重启后保持。
+        </p>
+        {st.error && <p className="dshtk-notice">{st.error}</p>}
+        {st.loading ? (
+          <p className="dshtk-row-hint">正在读取工具状态…</p>
+        ) : (
+          <ul className="dshtk-rows">
+            {st.tools.map((t) =>
+              renderTool(t, st.pending.has(t.id), st.open, (on) => toggle(t, on), toggleOpen),
+            )}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+};

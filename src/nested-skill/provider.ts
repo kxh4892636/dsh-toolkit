@@ -1,272 +1,250 @@
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
+import type { FileSystem, FsTarget } from "@deepseek-ai/dsh-fs";
 import { resolveAgentsHome } from "@deepseek-ai/dsh-home-paths";
-import type {
-  SkillCandidate,
-  SkillDefinition,
-  SkillLookupOptions,
-  SkillProvider,
-  SkillProviderControl,
-  SkillProviderObservation,
-} from "@deepseek-ai/dsh-skill";
-import { defaultHostFs, type HostFs } from "./boundary.js";
-import { parseSkillText } from "./parse.js";
-import {
-  defaultWatchFactory,
-  NestedWatchManager,
-  type WatchFactory,
-  type WatchOptions,
-} from "./watch-manager.js";
-
-/** 嵌套 skill 的来源标签；与内建 filesystem provider 的来源名一致。 */
-export type NestedSkillSource = "project-agents" | "custom" | "user-agents";
-
-/**
- * 同来源一层形态的 rank 加一：同来源内嵌套候选输给内建一层形态，跨来源仍按上游来源序
- * （project-agents 200 / custom 300 / user-agents 500）。
- */
-export const NESTED_SKILL_RANKS: Readonly<Record<NestedSkillSource, number>> = {
-  "project-agents": 201,
-  custom: 301,
-  "user-agents": 501,
-};
-
-/** 取某个来源的嵌套候选 rank。 */
-export const nestedRank = (source: NestedSkillSource): number => NESTED_SKILL_RANKS[source];
-/** 出现在 skill 目录中的 provider 标签。 */
-export const PROVIDER_NAME = "nested-agents";
-
-/** 扫描时剪除的默认目录名清单。 */
-export const DEFAULT_EXCLUDED_DIRS = [
-  "node_modules",
-  ".git",
-  "dist",
-  "build",
-  "coverage",
-  "out",
-  ".turbo",
-];
-
-/** provider、watcher 与 schema 共用的插件有效配置。 */
-export interface NestedSkillOptions {
-  watch?: boolean;
-  watchUsePolling?: boolean;
-  watchPollIntervalMs?: number;
-  watchStabilityThresholdMs?: number;
-  includeUserRoots?: boolean;
-  agentsHome?: string;
-  excludedDirs?: string[];
-  extraRoots?: string[];
-}
-
-interface ResolvedOptions extends WatchOptions {
-  includeUserRoots: boolean;
-  agentsHome: string | undefined;
-  excluded: ReadonlySet<string>;
-  extraRoots: string[];
-}
-
-interface SkillRoot {
+import type * as DshSkill from "@deepseek-ai/dsh-skill";
+import { isRecord } from "../shared/guards.js";
+import { parseSkillMeta, parseSkillText, type ParsedSkillMeta } from "./parse.js";
+import * as Watch from "./watch.js";
+const MISSING = new Set(["ENOENT", "ENOTDIR", "FS_NOT_FOUND", "FS_NOT_DIRECTORY"]);
+const META_CACHE_MAX = 2048;
+const RANKS = { "project-agents": 201, custom: 301, "user-agents": 501 } as const;
+type Source = keyof typeof RANKS;
+type Stat = { mtimeMs: number; size: number };
+type Head = Stat & { text: string; truncated: boolean };
+type Entry = Partial<Stat> & {
+  name: string;
   path: string;
-  source: NestedSkillSource;
-}
-
-interface DiscoveredFile {
-  path: string;
-  directory: string;
-}
-
-const resolveOptions = (options: NestedSkillOptions): ResolvedOptions => {
-  return {
-    watch: options.watch ?? true,
-    watchUsePolling: options.watchUsePolling ?? false,
-    watchPollIntervalMs: options.watchPollIntervalMs ?? 100,
-    watchStabilityThresholdMs: options.watchStabilityThresholdMs ?? 200,
-    includeUserRoots: options.includeUserRoots ?? true,
-    agentsHome: options.agentsHome,
-    excluded: new Set(options.excludedDirs ?? DEFAULT_EXCLUDED_DIRS),
-    extraRoots: options.extraRoots ?? [],
-  };
+  kind: "file" | "directory";
+  target?: FsTarget;
 };
-
-/**
- * 在 `.agents` 树内任意深度发现嵌套 SKILL.md 的 skill provider。内建
- * filesystem provider 保留一层形态（`.agents/skills/<name>/SKILL.md`），
- * 本 provider 补充所有更深层的命中。
- */
-export class NestedSkillProvider implements SkillProvider {
-  readonly name = PROVIDER_NAME;
-  private readonly options: ResolvedOptions;
-  private readonly adapter: HostFs;
-  private readonly watchManager: NestedWatchManager;
-  private disposal: Promise<void> | undefined;
-
-  constructor(
-    ctx: Context,
-    control: SkillProviderControl,
-    options: NestedSkillOptions = {},
-    adapter?: HostFs,
-    watchFactory: WatchFactory = defaultWatchFactory,
-  ) {
-    this.options = resolveOptions(options);
-    this.adapter = adapter ?? defaultHostFs(ctx);
-    const invalidate = (): void => control.invalidate();
-    this.watchManager = new NestedWatchManager(ctx.logger, invalidate, this.options, watchFactory);
-    control.signal.addEventListener(
-      "abort",
-      () => {
-        void this.dispose();
-      },
-      { once: true },
-    );
-  }
-
-  /**
-   * 为工作区发现嵌套 skill。
-   * @param options - 查找选项；`cwd` 选择项目的 `.agents` 根。
-   * @returns 按路径排序的候选，使同 provider 同名冲突确定性解决；监听启动失败时
-   *   以 `complete: false` 标注本次目录不权威，交给注册表保留上一份结果。
-   */
-  async list(options: SkillLookupOptions): Promise<SkillCandidate[] | SkillProviderObservation> {
-    const roots = await this.roots(options.cwd);
-    let complete = true;
-    try {
-      await this.watchManager.observeRoots(roots);
-    } catch (error) {
-      // 关闭中的失败属于正常拆除，其余失败只让本次目录失去权威性。
-      if (this.disposal !== undefined) throw error;
-      complete = false;
-    }
-    const candidates: SkillCandidate[] = [];
-    for (const root of roots) {
-      for (const candidate of await this.discover(root)) candidates.push(candidate);
-    }
-    candidates.sort((left, right) => (left.path ?? "").localeCompare(right.path ?? ""));
-    return complete ? candidates : { candidates, complete };
-  }
-
-  /**
-   * 加载完整的嵌套 skill 正文。
-   * @param candidate - 本 provider 返回的胜出候选。
-   * @param options - 查找选项；signal 取消文件系统读取。
-   * @returns 完整 skill；文件消失或变为无效时为 undefined。
-   */
-  async get(
-    candidate: SkillCandidate,
-    options: SkillLookupOptions,
-  ): Promise<SkillDefinition | undefined> {
-    const locator = candidate.locator as { path: string; directory: string };
-    const raw = await this.adapter.readText(locator.path);
-    options.signal?.throwIfAborted();
-    if (raw === undefined) return undefined;
-    const parsed = parseSkillText(raw);
-    if (parsed === undefined) return undefined;
-    return {
-      name: parsed.name,
-      description: parsed.description,
-      ...(parsed.whenToUse !== undefined ? { whenToUse: parsed.whenToUse } : {}),
-      invocation: parsed.invocation,
-      source: candidate.source,
-      provider: this.name,
-      resourceBase: { kind: "directory", path: locator.directory },
-      path: locator.path,
-      ...(parsed.metadata !== undefined ? { metadata: parsed.metadata } : {}),
-      content: parsed.content,
-    };
-  }
-
-  /** 扫描根内出现第一方文件系统变更时使目录失效。 */
-  observeHostMutation(path: string): void {
-    this.watchManager.observeHostMutation(path);
-  }
-
-  /** 关闭 watcher 并吞掉迟到的通知。 */
-  dispose(): Promise<void> {
-    this.disposal ??= this.watchManager.dispose();
-    return this.disposal;
-  }
-
-  private async roots(cwd: string | undefined): Promise<SkillRoot[]> {
-    const roots: SkillRoot[] = [];
-    if (cwd !== undefined) {
-      const projectRoot = await findProjectRoot(resolve(cwd), this.adapter);
-      roots.push({ path: join(projectRoot, ".agents"), source: "project-agents" });
-    }
-    if (this.options.includeUserRoots) {
-      roots.push({ path: resolveAgentsHome(this.options.agentsHome), source: "user-agents" });
-    }
-    for (const extra of this.options.extraRoots) {
-      roots.push({ path: resolve(extra), source: "custom" });
-    }
-    return roots;
-  }
-
-  private async discover(root: SkillRoot): Promise<SkillCandidate[]> {
-    const candidates: SkillCandidate[] = [];
-    for (const file of await walkSkillFiles(root.path, this.adapter, this.options.excluded)) {
-      const raw = await this.adapter.readText(file.path);
-      if (raw === undefined) continue;
-      const parsed = parseSkillText(raw);
-      if (parsed === undefined) continue;
-      candidates.push({
-        name: parsed.name,
-        description: parsed.description,
-        ...(parsed.whenToUse !== undefined ? { whenToUse: parsed.whenToUse } : {}),
-        invocation: parsed.invocation,
-        provider: this.name,
-        source: root.source,
-        rank: nestedRank(root.source),
-        locator: { path: file.path, directory: file.directory },
-        resourceBase: { kind: "directory", path: file.directory },
-        path: file.path,
-        ...(parsed.metadata !== undefined ? { metadata: parsed.metadata } : {}),
-      });
-    }
-    return candidates;
-  }
+type MetaCache = Map<string, Stat & { meta: ParsedSkillMeta | undefined }>;
+export interface HostFs {
+  listDir(path: string, target?: FsTarget): Promise<Entry[]>;
+  readText(path: string, target?: FsTarget): Promise<string | undefined>;
+  exists(path: string): Promise<boolean>;
+  statFile?(path: string): Promise<Stat | undefined>;
+  readHead?(path: string, maxBytes: number): Promise<Head | undefined>;
 }
-
-/** 在 `.agents` 树中任意深度遍历嵌套 SKILL.md，剪除隐藏目录与排除清单。 */
-export const walkSkillFiles = async (
-  root: string,
-  fs: HostFs,
-  excluded: ReadonlySet<string>,
-): Promise<DiscoveredFile[]> => {
-  const results: DiscoveredFile[] = [];
-  const stack: { path: string; segments: string[] }[] = [{ path: root, segments: [] }];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    if (current === undefined) continue;
-    for (const entry of await fs.listDir(current.path)) {
-      const segments = [...current.segments, entry.name];
-      if (entry.kind === "directory") {
-        if (isSkippedDirectory(entry.name, excluded)) continue;
-        stack.push({ path: entry.path, segments });
-        continue;
+export const DEFAULT_EXCLUDED_DIRS = "node_modules .git dist build coverage out .turbo".split(" ");
+export type NestedSkillOptions = Omit<Watch.WatchOptions, "excluded"> &
+  Partial<{
+    includeUserRoots: boolean;
+    agentsHome: string;
+    excludedDirs: string[];
+    extraRoots: string[];
+  }>;
+const ignoreMissing = async <T>(fn: () => Promise<T>, fb: T): Promise<T> => {
+  try {
+    return await fn();
+  } catch (e) {
+    if (isRecord(e) && typeof e["code"] === "string" && MISSING.has(e["code"])) return fb;
+    throw e;
+  }
+};
+const statOf = (p: string): Promise<Stat | undefined> =>
+  ignoreMissing(
+    () => stat(p).then((s) => (s.isFile() ? { mtimeMs: s.mtimeMs, size: s.size } : undefined)),
+    undefined,
+  );
+export const nodeHostFs: HostFs = {
+  listDir: (dir) =>
+    ignoreMissing(async () => {
+      const out: Entry[] = [];
+      await Promise.all(
+        (await readdir(dir, { withFileTypes: true })).map(async (d) => {
+          const path = join(dir, d.name);
+          if (d.isDirectory() || d.isFile())
+            out.push({ name: d.name, path, kind: d.isDirectory() ? "directory" : "file" });
+          else if (d.isSymbolicLink()) {
+            const s = await statOf(path);
+            if (s) out.push({ name: d.name, path, kind: "file", ...s });
+          }
+        }),
+      );
+      return out;
+    }, []),
+  readText: (p) => ignoreMissing(() => readFile(p, "utf8"), undefined),
+  exists: (p) => ignoreMissing(() => stat(p).then(() => true), false),
+  statFile: statOf,
+  readHead: (p, max) =>
+    ignoreMissing(async () => {
+      const h = await open(p, "r");
+      try {
+        const s = await h.stat();
+        if (!s.isFile()) return undefined;
+        const buf = Buffer.allocUnsafe(Math.min(s.size, max));
+        const { bytesRead: n } = await h.read(buf, 0, buf.length, 0);
+        const { mtimeMs, size } = s;
+        return { text: buf.toString("utf8", 0, n), truncated: size > n, mtimeMs, size };
+      } finally {
+        await h.close().catch(() => {});
       }
-      if (entry.name !== "SKILL.md") continue;
-      if (isShippedOneLayerForm(segments)) continue;
-      results.push({ path: entry.path, directory: current.path });
-    }
+    }, undefined),
+};
+export const fsServiceHostFs = (fs: FileSystem): HostFs => ({
+  listDir: (dir, target) =>
+    ignoreMissing(async () => {
+      const out: Entry[] = [];
+      for (const { name, type, target: t, size } of await fs.listDir(
+        target ?? (await fs.resolve(dir)),
+      ))
+        if (type === "file" || type === "directory")
+          out.push({
+            name,
+            path: t.displayPath,
+            kind: type,
+            target: t,
+            ...(size === undefined ? {} : { size }),
+          });
+      return out;
+    }, []),
+  readText: (p, target) =>
+    ignoreMissing(async () => {
+      const r = target ?? (await fs.resolve(p));
+      return !target && (await fs.stat(r))?.type !== "file" ? undefined : fs.readText(r);
+    }, undefined),
+  exists: (p) => ignoreMissing(() => fs.resolve(p).then(() => true), false),
+});
+const runBounded = async <T, R>(items: readonly T[], fn: (x: T) => Promise<R>): Promise<R[]> => {
+  const out: R[] = [];
+  let i = 0;
+  const worker = async () => {
+    for (let k = i++; k < items.length; k = i++) out[k] = await fn(items[k]!);
+  };
+  await Promise.all(Array.from({ length: Math.min(16, items.length) }, worker));
+  return out;
+};
+const readMeta = async (
+  fs: HostFs,
+  cache: MetaCache,
+  f: Entry,
+): Promise<ParsedSkillMeta | undefined> => {
+  if (!fs.readHead || !fs.statFile)
+    return parseSkillMeta((await fs.readText(f.path, f.target)) ?? "");
+  const st = f.mtimeMs !== undefined && f.size !== undefined ? f : await fs.statFile(f.path);
+  if (!st) return void cache.delete(f.path);
+  const hit = cache.get(f.path);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    cache.delete(f.path);
+    cache.set(f.path, hit);
+    return hit.meta;
   }
-  return results;
+  const head = await fs.readHead(f.path, 4096);
+  if (!head) return void cache.delete(f.path);
+  const meta =
+    parseSkillMeta(head.text) ??
+    (head.truncated && head.text.startsWith("---")
+      ? parseSkillMeta((await fs.readText(f.path, f.target)) ?? "")
+      : undefined);
+  cache.delete(f.path);
+  cache.set(f.path, { mtimeMs: head.mtimeMs, size: head.size, meta });
+  while (cache.size > META_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return meta;
 };
-
-export const isShippedOneLayerForm = (segments: string[]): boolean => {
-  return segments.length === 3 && segments[0] === "skills";
+const mk = (source: string, dir: string, path: string) => ({
+  provider: "nested-agents",
+  source,
+  resourceBase: { kind: "directory" as const, path: dir },
+  path,
+});
+type Root = { path: string; source: Source };
+const discoverRoot = async (
+  fs: HostFs,
+  cache: MetaCache,
+  ex: ReadonlySet<string>,
+  r: Root,
+): Promise<DshSkill.SkillCandidate[]> => {
+  const found: (Entry & { dir: string })[] = [];
+  type Node = { path: string; depth: number; inSkills: boolean; target?: FsTarget };
+  for (let lvl: Node[] = [{ path: r.path, depth: 0, inSkills: false }]; lvl.length > 0;) {
+    const next: Node[] = [];
+    const listed = await runBounded(lvl, (d) => fs.listDir(d.path, d.target));
+    lvl.forEach((cur, i) => {
+      for (const e of listed[i] ?? []) {
+        if (e.kind === "directory") {
+          if (e.name[0] !== "." && !ex.has(e.name))
+            next.push({
+              path: e.path,
+              depth: cur.depth + 1,
+              inSkills: cur.depth === 0 ? e.name === "skills" : cur.inSkills,
+              ...(e.target ? { target: e.target } : {}),
+            });
+        } else if (e.name === "SKILL.md" && !(cur.inSkills && cur.depth === 2))
+          found.push({ ...e, dir: cur.path });
+      }
+    });
+    lvl = next;
+  }
+  const metas = await runBounded(found, (f) => readMeta(fs, cache, f));
+  return found.flatMap(({ path, dir, target }, i) => {
+    const m = metas[i];
+    if (!m) return [];
+    const locator = target ? { path, directory: dir, target } : { path, directory: dir };
+    return [{ ...m, ...mk(r.source, dir, path), rank: RANKS[r.source], locator }];
+  });
 };
-
-export const isSkippedDirectory = (name: string, excluded: ReadonlySet<string>): boolean => {
-  return name.startsWith(".") || excluded.has(name);
-};
-
-/** 从 cwd 上溯到携带 `.git`（目录或 worktree 文件）的项目根。 */
-export const findProjectRoot = async (cwd: string, fs: HostFs): Promise<string> => {
-  let current = cwd;
-  while (true) {
-    if (await fs.exists(join(current, ".git"))) return current;
-    const parent = dirname(current);
-    if (parent === current) return cwd;
-    current = parent;
+const gitRoot = async (cwd: string, fs: HostFs): Promise<string> => {
+  for (let c = cwd; ; c = dirname(c)) {
+    if (await fs.exists(join(c, ".git"))) return c;
+    if (dirname(c) === c) return cwd;
   }
 };
+type POpts = NestedSkillOptions & {
+  ctx: Context;
+  control: DshSkill.SkillProviderControl;
+  adapter?: HostFs;
+  watchFactory?: Watch.WatchFactory;
+};
+export const createNestedSkillProvider = (opts: POpts) => {
+  const { ctx, control, watchFactory } = opts;
+  const ex = new Set(opts.excludedDirs ?? DEFAULT_EXCLUDED_DIRS);
+  const s = ctx.get("fs");
+  const fs =
+    opts.adapter ??
+    (isRecord(s) && typeof s["resolve"] === "function"
+      ? fsServiceHostFs(s as unknown as FileSystem)
+      : nodeHostFs);
+  const cache: MetaCache = new Map();
+  const watcher = Watch.createWatchManager(
+    ctx.logger,
+    () => control.invalidate(),
+    { ...opts, excluded: ex },
+    watchFactory,
+  );
+  let disposal: Promise<void> | undefined;
+  const dispose = (): Promise<void> => (disposal ??= watcher.dispose());
+  control.signal.addEventListener("abort", () => void dispose(), { once: true });
+  const provider: DshSkill.SkillProvider = {
+    name: "nested-agents",
+    list: async (o) => {
+      const roots: Root[] = [];
+      if (o.cwd !== undefined)
+        roots.push({
+          path: join(await gitRoot(resolve(o.cwd), fs), ".agents"),
+          source: "project-agents",
+        });
+      if (opts.includeUserRoots ?? true)
+        roots.push({ path: resolveAgentsHome(opts.agentsHome), source: "user-agents" });
+      for (const r of opts.extraRoots ?? []) roots.push({ path: resolve(r), source: "custom" });
+      const complete = watcher.observeRoots(roots);
+      const all = (await Promise.all(roots.map((r) => discoverRoot(fs, cache, ex, r))))
+        .flat()
+        .sort((a, b) => (a.path ?? "").localeCompare(b.path ?? ""));
+      return complete ? all : { candidates: all, complete };
+    },
+    get: async (c, o) => {
+      const loc = c.locator as { path: string; directory: string; target?: FsTarget };
+      const raw = await fs.readText(loc.path, loc.target);
+      o.signal?.throwIfAborted();
+      const p = raw ? parseSkillText(raw) : undefined;
+      return p && { ...p, ...mk(c.source, loc.directory, loc.path) };
+    },
+  };
+  return { provider, observeHostMutation: watcher.observeHostMutation, dispose };
+};
+export type NestedSkillHandle = ReturnType<typeof createNestedSkillProvider>;

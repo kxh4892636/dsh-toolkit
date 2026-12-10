@@ -181,7 +181,7 @@ metadata:
   `nano_flow_check` 生效，不再向提示词注入「篇幅限制」块。
 - 记忆维护由 **dream** 承担：`skills/dream/SKILL.md` 是随包技能（`disable-model-invocation`，只能人工或定时任务点名调用）；
   宿主每天 08:00 的定时任务只投一句「调用 dream 技能」，指令本体在技能里；
-  输入由 `nano_flow_dream` 工具的 `scan` 提供（实现是随包 `scripts/dream-scan.mjs`，
+  输入由 `nano_flow_dream` 工具的 `scan` 提供（进程内实现 `src/nano-flow/dream/scan.ts`，
   按「Plan + 会话」记游标于 `$DSH_HOME/toolkit/nano-flow-dream.json`），只输出新 turn；
   dream 处理后跑 check 并 commit，成功后用同工具的 `mark` 推进游标。五 pass 写回领域文档与 `GUIDE.md`，并同步 `.agents/skills/domain-*`。互链写在页面文末
   `## 相关` 段（`- [链接](相对.md) — 原因`），check 校验目标与原因。
@@ -211,10 +211,9 @@ metadata:
   assistant 消息才允许再次轮转，避免压缩空转时每条消息都多跑两轮注入。轮转只能自动触发，
   没有手动命令。
 - 轮转不写在预设行里：预设行读不到 `ctx.agent`（cordis 对服务属性做 inject 守卫），而根插件
-  又不能声明 `agent` 依赖（根上下文里没有 agent）。`nano-flow-mount.json` 的 `stages` 记录每一步，
-  挂载/轮转是否生效看这个文件即可（`rotation` 里记 tokenMeter / agents / sessionController 是否就位）。
-- `nano-flow/scripts/check-domain.mjs` 是唯一校验与索引生成实现，`nano_flow_check` 用
-  `process.execPath` 调用它，并把当前设置作为 `--limits` 传入。
+  又不能声明 `agent` 依赖（根上下文里没有 agent），因此由宿主半通过 `ctx.inject(["sessionController"])` 挂载，异常统一走 `ctx.logger.warn`。
+- `src/nano-flow/documents/` 是唯一校验与索引生成实现，`nano_flow_check` 在进程内直接调用
+  `checkWorkspace` 并读取当前设置（`runtime.limits()`），不再拉起子进程脚本。
 
 **已删除的旧能力**
 
@@ -236,16 +235,14 @@ metadata:
    替换消息，再跑一轮「读回 spec 与 `notes_index.md` 并执行 `nano_flow_check`」，最后才轮到用户
    消息；会话 id 不变、GUI 历史仍在，下一条请求的 `usage.totalTokens` 回落；轮转前起的子 agent
    与后台 job 仍存活。
-7. 挂载诊断：`$DSH_HOME/toolkit/nano-flow-mount.json` 的 `stages` 应同时有 `entry`
-   (`via: preset`)、`apply`、`ready` 与 `rotation`；缺哪个就说明哪一步没生效。
-8. 把一条 note 置 `blocked` 但不写 `reason`：`nano_flow_check` 报"缺少 reason"；补上后通过，
+7. 把一条 note 置 `blocked` 但不写 `reason`：`nano_flow_check` 报"缺少 reason"；补上后通过，
    spec 的状态与 `## 追踪 Note` 自动更新。
-9. 在 nano-flow 会话里改一条未完成 note 的 `status`：输入框上方的 Note 面板默认展开、5s 内更新；
+8. 在 nano-flow 会话里改一条未完成 note 的 `status`：输入框上方的 Note 面板默认展开、5s 内更新；
    hover 显示该 note 的 `description`，有 `reason`（阻塞）与 `next_step` 时各多一行；note 全部完成，或该会话没有绑定/绑定目录失效时面板消失。
-10. 先在新会话调用 `nano_flow_bind`，再正常对话几轮（至少触发一次工具调用）：当前 Plan 目录出现
-    `log.jsonl`，首行是本会话段头，其后每轮一行 `turn`（sessionId/turn/user/assistant/tools/usage/seq）。
-    重启/重开会话后历史正常加载，会话日志里不再出现 `nano-flow/notes`。
-11. 在同一会话用 `nano_flow_bind` 切到另一个 Plan：Note 看板立即换 Plan，后续轮次写入新 Plan 的
+9. 先在新会话调用 `nano_flow_bind`，再正常对话几轮（至少触发一次工具调用）：当前 Plan 目录出现
+   `log.jsonl`，首行是本会话段头，其后每轮一行 `turn`（sessionId/turn/user/assistant/tools/usage/seq）。
+   重启/重开会话后历史正常加载，会话日志里不再出现 `nano-flow/notes`。
+10. 在同一会话用 `nano_flow_bind` 切到另一个 Plan：Note 看板立即换 Plan，后续轮次写入新 Plan 的
     `log.jsonl`；旧 Plan 的日志保留已写入的轮次，不再追加。
 
 ## 配置
@@ -294,9 +291,9 @@ metadata:
 `>=0.2.1-rc.3`,任何更新的宿主(预发布或稳定)都满足;没有 `engines.dsh`,因此 0.2.x 的
 兼容性评估对每一版都通过.
 
-客户端半的契约(slot 名,面板的 owner props,平台模块表里的
-`@deepseek-ai/dsh-client-ui-primitives`)按宿主 `0.2.1-rc.5` 的实装取证,
-结构声明集中在 `src/client/contract.ts`;宿主升级后若形状漂移,会在真机验收暴露.
+前后端共享协议集中在 `src/contract.ts`;客户端半对宿主 `0.2.1-rc.5` 平台模块表
+`@deepseek-ai/dsh-client-ui-primitives` 的声明在 `src/client/primitives.d.ts`,slot 注册契约在
+`src/client/index.tsx`.宿主升级后若形状漂移,会在真机验收暴露.
 
 ## 验证
 
@@ -323,11 +320,11 @@ pnpm --filter @kxh4892636/dsh-toolkit build
 打包用 `pnpm pack`:`prepack` 是 `vp run --no-cache build`,先跑一次完整 `build`,所以
 tarball 一定带 `dist/nano-flow/`.`pnpm pack` 的生命周期只有 `prepack` / `prepare` /
 `postpack`,**不执行 `prepublishOnly`**--把构建挂在那里的写法会让本地打包静默带上陈旧
-`dist`(缺 nano-flow 资产,装进去运行时 `locateAssetsRoot()` 直接抛错).要禁用 `vp run`
+`dist`(缺 nano-flow 资产,装进去运行时 `resolveAssetsRoot()` 直接抛错).要禁用 `vp run`
 的缓存,flag 必须写在脚本名之前(`vp run --no-cache build`),写在后面会被转发给被调脚本.
-该契约由 `src/packaging.test.ts` 守住.
 
-`build` 分两步:`vp pack` 出宿主半 `dist/index.mjs` 与客户端半的 CJS 中间产物,
-`scripts/wrap-client.mjs` 把后者包成宿主模块载体的形态(`window.__ModuleLoader__.load`),
-校验它只 require 平台模块表里的裸说明符,并真正执行一次确认导出了 `inject` / `apply`.
-`react`,`react-dom` 与 UI 基座必须保持外部--它们由宿主页面提供,自带一份会拆开 hook 上下文.
+`build` 分两步:`vp pack` 按 `vite.config.ts` 顺序产出宿主半 `dist/index.mjs` 与客户端半
+`dist/client.js`(后者通过 banner/footer 直接包成宿主模块载体的 `window.__ModuleLoader__.load`
+形态),`scripts/copy-nano-flow-assets.mjs` 将 `prompts/` 与 `skills/` 复制到 `dist/nano-flow/`.
+`react`,`react-dom` 与 UI 基座必须保持外部--它们由宿主页面提供,自带一份会拆开 hook 上下文,
+浏览器打包边界由 `src/layering.test.ts` 守住.
