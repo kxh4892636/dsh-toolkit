@@ -36,6 +36,11 @@ describe("固定提示词的硬规则", () => {
     expect(prompt).toContain("scripts/");
   });
 
+  it("plan 目录允许 artifacts 子目录保存当前 plan 独有的引用产物", () => {
+    expect(prompt).toContain("artifacts/");
+    expect(prompt).toContain("当前 Plan 独有的引用产物");
+  });
+
   it("用户提示词仍是每轮注入的短文本，含条件触发运行时规则、subagent 边界与 plain language", () => {
     expect(userPrompt.length).toBeGreaterThan(0);
     expect(userPrompt.length).toBeLessThan(1_000);

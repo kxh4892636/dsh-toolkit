@@ -21,12 +21,13 @@ const scanPlanNotes = (ctx, planDirectory) => {
   const notes = [];
   for (const entry of readEntries(planDirectory, ctx)) {
     if (entry.isDirectory()) {
+      if (entry.name === "artifacts") continue;
       addIssue(
         ctx.errors,
         ctx.rootDir,
         path.join(planDirectory, entry.name),
         "layout",
-        "Plan 内不允许嵌套目录",
+        "Plan 内只允许 artifacts 子目录",
       );
       continue;
     }

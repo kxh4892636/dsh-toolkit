@@ -157,6 +157,34 @@ describe("checkWorkspace", () => {
     expect(checkWorkspace(root).ok).toBe(true);
   });
 
+  it("allows an artifacts subdirectory inside a plan and rejects other subdirectories", async () => {
+    const root = await makeRoot();
+    await setupDomain(root, "demo", "演示");
+    const plan = ".agents/domains/demo/plans/active/2026-12-10-产物目录";
+    await writeDoc(root, `${plan}/spec.md`, specMd("产物目录"));
+    await writeDoc(root, `${plan}/001-任务.md`, noteMd("001-任务", "pending"));
+    await writeDoc(root, `${plan}/artifacts/draft.md`, "# 无 YAML 头的引用产物\n");
+    await writeDoc(root, `${plan}/artifacts/sub/data.json`, '{"ok":true}\n');
+
+    const ok = checkWorkspace(root);
+    expect(ok.ok).toBe(true);
+    const index = await readFile(join(root, plan, "notes_index.md"), "utf8");
+    expect(index).toContain("001-任务");
+    expect(index).not.toContain("draft");
+
+    await writeDoc(root, `${plan}/other/file.txt`, "unexpected\n");
+    const rejected = checkWorkspace(root);
+    expect(rejected.ok).toBe(false);
+    expect(
+      rejected.errors.some(
+        (issue) =>
+          issue.path === `${plan}/other` &&
+          issue.rule === "layout" &&
+          issue.message.includes("artifacts"),
+      ),
+    ).toBe(true);
+  });
+
   it("rejects spec-N.md split files and expects details to be linked from spec.md", async () => {
     const root = await makeRoot();
     await setupDomain(root, "demo", "演示");

@@ -116,7 +116,8 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
         └── YYYY-MM-DD-中文工作名/
             ├── spec.md
             ├── notes_index.md     # 生成
-            └── 001-中文标题.md
+            ├── 001-中文标题.md
+            └── artifacts/         # 可选：当前 Plan 独有的引用产物
 ```
 
 story 已并入 spec，不再创建 `story.md`。索引文件都是生成物，模型不需要手改；`nano_flow_check`
