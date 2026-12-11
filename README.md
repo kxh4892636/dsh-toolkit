@@ -83,14 +83,14 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
 
 挂载后会话里多出六样东西:
 
-| 类别       | 内容                                                                                                                                                                                                 |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 固定提示词 | `prompts/system.md` 与 `.agents/domains/GUIDE.md` 的当前快照拼接, 作为系统提示词段 `order: 1` 注入                                                                                                   |
-| 每轮提示词 | `prompts/user.md`, 作为运行时上下文在每轮第一次 pre-step 后追加; 不冒充用户消息, UI 以 context 卡片显示                                                                                              |
-| 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan)、`nano_flow_check`(校验 + 自动修复 + 生成全部索引) 与 `nano_flow_dream`(按游标扫描新 turn 与推进游标)        |
-| skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`dream`,`hallmark`,`code-spec`,`kxh-flow`,`learning`,`ponytail`,`ponytail-audit`,`ponytail-review`,`show-me`,`pretty-doc`,`diagram-design` |
-| Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由                        |
-| Plan 日志  | 已绑定会话每轮把 `<plan>/log.jsonl` 追加一条 compact 轨迹(user/assistant/工具摘要/usage/seq), 绑定表在 `$DSH_HOME/toolkit/nano-flow-plan-bindings.json`                                              |
+| 类别       | 内容                                                                                                                                                                                                                                                  |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 固定提示词 | `prompts/system.md` 与 `.agents/domains/GUIDE.md` 的当前快照拼接, 作为系统提示词段 `order: 1` 注入                                                                                                                                                    |
+| 每轮提示词 | `prompts/user.md`, 作为运行时上下文在每轮第一次 pre-step 后追加; 不冒充用户消息, UI 以 context 卡片显示                                                                                                                                               |
+| 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan)、`nano_flow_check`(校验 + 自动修复 + 生成全部索引) 与 `nano_flow_dream`(按游标扫描新 turn 与推进游标)                                                         |
+| skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`dream`,`kaizen`,`hallmark`,`code-spec`,`kxh-flow`,`learning`,`ponytail`,`ponytail-audit`,`ponytail-review`,`show-me`,`pretty-doc`,`diagram-design`,`sharpen`,`reframe`,`in-your-own-words` |
+| Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由                                                                         |
+| Plan 日志  | 已绑定会话每轮把 `<plan>/log.jsonl` 追加纯 v2 轨迹(`session`/`turn`/`event`, 输入输出与工具参数结果全量无截断, 子代理会话共写同文件并标 `parent`), 绑定表在 `$DSH_HOME/toolkit/nano-flow-plan-bindings.json`                                          |
 
 `pretty-doc` 只可手调：把素材写成飞书文档；画板走 diagram-design 的 SVG，嵌入前用 `scripts/larkify_svg.py` 内联样式（飞书画板不认 CSS，ADR 017）。
 
@@ -167,8 +167,8 @@ metadata:
   同时生成/更新 `CONTEXT-MAP.md`、`questions/index.md`、`adr/index.md`、`workflows/index.md`、
   `notes_index.md` 与 spec 的 `## 追踪 Note`。可用 `domain` / `plan` 缩小范围，`strict=false`
   把旧格式文档记为警告并跳过。**check 不写 Plan 绑定**。
-- `nano_flow_dream`：dream 会话专用工具。`action=scan` 按「Plan + 会话」游标扫描 `log.jsonl`，
-  只列出游标之后的新 turn；`action=mark` 在 `nano_flow_check` 与 `git commit` 成功后推进游标（只进不退）。
+- `nano_flow_dream`：dream 会话专用工具。`action=scan` 按「Plan + 会话」`turn` 游标（v3 状态文件）扫描纯 v2 `log.jsonl`，
+  只列出游标之后的新 turn 并标注子代理会话；`action=mark` 在 `nano_flow_check` 与 `git commit` 成功后按 `turn` 上界推进游标（只进不退）。
 - 确定性自动修复（结果进「已自动修复 N 项」，只报不改的仍进 errors）：spec 状态按 note 派生、
   name 与文件名不一致时对齐并联动 `related_noted`、非 blocked 的 note 去掉 `reason`、
   多行头字段折成单行、域下缺 `questions/` 时建目录。
@@ -180,11 +180,11 @@ metadata:
   单个 active Plan 的 note 数，以及会话轮转阈值。体积字段在面板里以 **KB** 输入
   （1 KB = 1024 字节，存储仍是字节）。ADR 数量与追踪 Note 行数不限制。上限只由面板与
   `nano_flow_check` 生效，不再向提示词注入「篇幅限制」块。
-- 记忆维护由 **dream** 承担：`skills/dream/SKILL.md` 是随包技能（`disable-model-invocation`，只能人工或定时任务点名调用）；
+- 记忆维护由 **dream** 承担：`skills/kxh-dream/SKILL.md` 是随包技能（`disable-model-invocation`，只能人工或定时任务点名调用）；
   宿主每天 08:00 的定时任务只投一句「调用 dream 技能」，指令本体在技能里；
   输入由 `nano_flow_dream` 工具的 `scan` 提供（进程内实现 `src/nano-flow/dream/scan.ts`，
-  按「Plan + 会话」记游标于 `$DSH_HOME/toolkit/nano-flow-dream.json`），只输出新 turn；
-  dream 处理后跑 check 并 commit，成功后用同工具的 `mark` 推进游标。五 pass 写回领域文档与 `GUIDE.md`，并同步 `.agents/skills/domain-*`。互链写在页面文末
+  按「Plan + 会话」记 `lastTurn` 游标于 `$DSH_HOME/toolkit/nano-flow-dream.json` v3），只读取纯 v2 记录并输出新 turn；
+  dream 处理后跑 check 并 commit，成功后用同工具的 `mark` 按 `turn` 上界推进游标。五 pass 写回领域文档与 `GUIDE.md`，并同步 `.agents/skills/domain-*`。互链写在页面文末
   `## 相关` 段（`- [链接](相对.md) — 原因`），check 校验目标与原因。
 - 预设挂 `@deepseek-ai/dsh-compaction-basic`（`auto: false`，且**不挂** `dsh-command-compact`）：
   没有 `/compact` 命令，也不按步或按模型切换自动压缩。轮转只在压力达阈值时手动调一次
@@ -241,7 +241,7 @@ metadata:
 8. 在 nano-flow 会话里改一条未完成 note 的 `status`：输入框上方的 Note 面板默认展开、5s 内更新；
    hover 显示该 note 的 `description`，有 `reason`（阻塞）与 `next_step` 时各多一行；note 全部完成，或该会话没有绑定/绑定目录失效时面板消失。
 9. 先在新会话调用 `nano_flow_bind`，再正常对话几轮（至少触发一次工具调用）：当前 Plan 目录出现
-   `log.jsonl`，首行是本会话段头，其后每轮一行 `turn`（sessionId/turn/user/assistant/tools/usage/seq）。
+   纯 v2 `log.jsonl`（`v: 2`），首行是本会话 `session` 段头，其后每轮一行 `turn`（`sessionId`/`turn`/`input`/`output`/`tools`/`usage`，无截断；若派发子代理则同文件追加带 `parent` 的子会话记录）。
    重启/重开会话后历史正常加载，会话日志里不再出现 `nano-flow/notes`。
 10. 在同一会话用 `nano_flow_bind` 切到另一个 Plan：Note 看板立即换 Plan，后续轮次写入新 Plan 的
     `log.jsonl`；旧 Plan 的日志保留已写入的轮次，不再追加。

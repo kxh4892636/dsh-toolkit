@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 ## 1. 取输入
 
-调 `nano_flow_dream`，`action: "scan"`，拿输入清单。游标读写与 seq 口径（turn 的区间上界）都在工具里，不自己扫 `log.jsonl`；工具报错时如实报告并停止。
+调 `nano_flow_dream`，`action: "scan"`，拿输入清单。游标读写与 turn 上界口径都在工具里，不自己扫 `log.jsonl`；工具报错时如实报告并停止。
 
 清单按域给三类输入，用法不同：
 

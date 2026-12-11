@@ -1,26 +1,71 @@
-import { existsSync } from "node:fs";
-import { appendFile, readFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 
 import { NANO_FLOW_PRESET_ID } from "../../contract.js";
 import { describeError, isRecord } from "../../shared/guards.js";
+import * as S from "../log-schema.js";
 import { setBounded } from "../runtime.js";
 import { readBindings, resolvePlanDirectory, type PlanBinding } from "./state.js";
 
-const TOOL_LIMIT = 4096;
-const MSG_LIMIT = 8192;
 const MAX_SESSIONS = 1024;
-const MAX_PRESETS = 2048;
+const MAX_META = 2048;
+const RAW_FORMAT = "dsh-v4";
 const BUFFERED = new Set(
   "turn/start,turn/end,user/message,assistant/message,tool/call,tool/result".split(","),
 );
+const COMPACTION_EVENTS = new Set(["compaction/end", "compaction/summary"]);
+const SUBAGENT_KINDS = new Set(["subagent-settled", "agent-message"]);
+type UsageKey = Exclude<keyof S.LogUsage, "llmCalls">;
+const USAGE_KEYS =
+  "inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,totalTokens,costUsd".split(
+    ",",
+  ) as readonly UsageKey[];
 
+const RE_NOISE: readonly RegExp[] = [
+  /<system-reminder>[\s\S]*?<\/system-reminder>/gu,
+  /<skill_content\s+name="[^"]+">[\s\S]*?<\/skill_content>/gu,
+  /\r?\n?Time sampled while preparing turn[^\r\n]*(?:\r?\n(?:Browser time zone|Elapsed since)[^\r\n]*){0,2}/gu,
+];
+const RE_SKILL_TAG = /<skill_content\s+name="([^"]+)">/gu;
+const RE_UNWRAP = /<\/?system-reminder>|<skill_content\s+name="[^"]+">|<\/skill_content>/gu;
+const RE_SLASH_SKILL = /(?:^|\s)\/([a-zA-Z][a-zA-Z0-9_-]*)(?=$|[\s,.;:!?，。；：！？、)）])/gu;
+const RE_SUBAGENT_HEAD = /^(?:Background subagent|Agent)\s+([^\s:：]+)/u;
+const RE_SUBCALL = /\btools(?:\.([A-Za-z_$][\w$]*)\s*\(|\[["']([^"']+)["']\])/gu;
+const RE_PTC_SKILL =
+  /\btools(?:\.skill|\[\s*["']skill["']\s*\])\s*\(\s*\{[^}]*?(?:\bname|["']name["'])\s*:\s*(["'])([^"']+)\1/gu;
+
+type Rec = Record<string, unknown>;
 type Ev = { type?: string; seq?: number; time?: number; data?: unknown };
+type RawUser = { readonly text: string; readonly sourceKind: string };
+type CallEntry = {
+  readonly name: string;
+  readonly args: string;
+  readonly time: number | undefined;
+};
+type ResultEntry = {
+  readonly text: string;
+  readonly isError: boolean;
+  readonly time: number | undefined;
+};
+type BuiltRecords = { readonly lines: string[]; readonly keys: readonly string[] };
+type EndMeta = { readonly stopReason?: S.LogStopReason; readonly error?: string };
+type CandEntry = [number, readonly Ev[]];
+type Meta = {
+  parentSession?: string | undefined;
+  depth?: number | undefined;
+  agentName?: string | undefined;
+  preset?: string | undefined;
+  isSubagent?: boolean | undefined;
+  createdAt?: string | number | undefined;
+};
 export interface PersistenceLike {
   open(
     id: string,
     mode: "read",
   ): Promise<{
+    readonly inheritedEventCount?: number;
     read(offset?: number, length?: number): Promise<{ readonly events: readonly Ev[] }>;
     close(): void | Promise<void>;
   }>;
@@ -29,244 +74,511 @@ type Opts = {
   bindingsFile: string;
   subscribe: (l: (s: unknown, e: unknown) => void) => () => void;
   getPersistence?: () => PersistenceLike | undefined;
+  getSessionHeader?: (sid: string) => Rec | undefined;
   logger: { warn(m: string): void };
 };
+type LogCtx = { opts: Opts; metaMap: Map<string, Meta>; fileLocks: Map<string, Promise<void>> };
+type State = {
+  sid: string;
+  ws: string;
+  turn?: number | undefined;
+  lastTurn?: number;
+  buf: Ev[];
+  binding?: PlanBinding;
+  seen: Set<string>;
+  hdr?: boolean;
+  backfilled?: boolean;
+  warned?: boolean;
+  chain: Promise<void>;
+};
 
-const makeState = (sid: string, ws: string) => ({
+const noop = (): void => {};
+const rec = (v: unknown): Rec => (isRecord(v) ? v : {});
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+const makeState = (sid: string, ws: string): State => ({
   sid,
   ws,
-  turn: undefined as number | undefined,
-  buf: [] as Ev[],
-  binding: undefined as PlanBinding | undefined,
-  seen: new Set<string>(),
-  hdr: false,
-  backfilled: false,
-  warned: false,
+  buf: [],
+  seen: new Set(),
   chain: Promise.resolve(),
 });
-type State = ReturnType<typeof makeState>;
-
-const rec = (v: unknown): Record<string, unknown> => (isRecord(v) ? v : {});
-const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const safeWarn = (logger: { warn(m: string): void }, m: string): void => {
   try {
     logger.warn(`nano-flow: plan log ${m}`);
   } catch {}
 };
+const toIso = (v: unknown): string | undefined => {
+  const ms = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Date.parse(v) : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+};
+const parseJsonRec = (raw: string): Rec | undefined => {
+  try {
+    const p: unknown = JSON.parse(raw);
+    return isRecord(p) ? p : undefined;
+  } catch {
+    return undefined;
+  }
+};
+const stripNoise = (text: string): string =>
+  RE_NOISE.reduce((acc: string, re: RegExp): string => acc.replace(re, ""), text).trim();
 
-const clip = (text: string, limit: number) => {
-  const bytes = Buffer.byteLength(text, "utf8");
-  return bytes <= limit
-    ? { text, truncated: false, bytes }
-    : {
-        text: Buffer.from(text, "utf8")
-          .subarray(0, limit)
-          .toString("utf8")
-          .replace(/\uFFFD$/u, ""),
-        truncated: true,
-        bytes,
-      };
+const textOf = (c: unknown, reasoning = false): string => {
+  if (!Array.isArray(c)) return "";
+  const out: string[] = [];
+  for (const b of c) {
+    if (!isRecord(b)) continue;
+    const ok = reasoning
+      ? b["type"] === "reasoning" || b["type"] === "thinking"
+      : b["type"] === "text";
+    const t = ok ? str(b["text"]) || (reasoning ? str(b["thinking"]) : "") : "";
+    if (t) out.push(t);
+  }
+  return out.join("\n");
 };
 
-const textOf = (c: unknown): string =>
-  Array.isArray(c)
-    ? c
-        .flatMap((b) =>
-          isRecord(b) && b["type"] === "text" && typeof b["text"] === "string" ? [b["text"]] : [],
-        )
-        .join("\n")
-    : "";
+const attachmentsOf = (c: unknown): S.LogAttachment[] => {
+  if (!Array.isArray(c)) return [];
+  const out: S.LogAttachment[] = [];
+  for (const b of c) {
+    if (!isRecord(b) || !["image", "file", "audio"].includes(str(b["type"]))) continue;
+    const a = rec(b["attachment"]);
+    const name = str(a["name"] ?? b["name"]);
+    const mime = str(a["mediaType"] ?? a["mime"] ?? b["mediaType"] ?? b["mime"]);
+    const ref = str(
+      a["attachmentId"] ?? a["path"] ?? a["url"] ?? b["ref"] ?? b["path"] ?? b["url"],
+    );
+    out.push({
+      kind: b["type"] as S.LogAttachment["kind"],
+      ...(name && { name }),
+      ...(mime && { mime }),
+      ...(ref && { ref }),
+    });
+  }
+  return out;
+};
 
-const buildTurnRecord = (sessionId: string, turn: number, events: readonly Ev[]) => {
-  const users: string[] = [];
-  const assistants: string[] = [];
-  const calls = new Map<string, [string, string]>();
-  const results = new Map<string, [string, boolean]>();
-  let usage: Record<string, number> = {};
-  let first = Infinity;
-  let last = -1;
-  let startedAt: number | undefined;
-  let endedAt: number | undefined;
-  for (const e of events) {
-    if (typeof e.seq === "number") {
-      first = Math.min(first, e.seq);
-      last = Math.max(last, e.seq);
+const parseUserInput = (
+  msgs: readonly RawUser[],
+  attachments: readonly S.LogAttachment[],
+  toolSkills: readonly string[],
+): S.LogTurnRecord["input"] => {
+  const [rawParts, cleanParts, kinds]: [string[], string[], string[]] = [[], [], []];
+  for (const m of msgs) {
+    if (m.text) rawParts.push(m.text);
+    const c = stripNoise(m.text);
+    if (c) cleanParts.push(c);
+    kinds.push(m.sourceKind);
+  }
+  const [rawText, cleaned] = [rawParts.join("\n\n"), cleanParts.join("\n\n")];
+  const hasSub = kinds.some((k: string): boolean => SUBAGENT_KINDS.has(k));
+  const subMatch = RE_SUBAGENT_HEAD.exec(rawText.trimStart()) ?? RE_SUBAGENT_HEAD.exec(cleaned);
+  let source: S.LogInputSource = S.LOG_INPUT_SOURCE.human;
+  let subagent: { readonly name?: string } | undefined;
+  if (kinds.includes("schedule")) source = S.LOG_INPUT_SOURCE.schedule;
+  else if (hasSub || (!kinds.includes("user") && subMatch)) {
+    source = S.LOG_INPUT_SOURCE.subagent;
+    if (subMatch?.[1]) subagent = { name: subMatch[1] };
+  } else if (kinds.length > 0 && kinds.every((k: string): boolean => k !== "" && k !== "user"))
+    source = kinds.includes("hook") ? S.LOG_INPUT_SOURCE.hook : S.LOG_INPUT_SOURCE.system;
+  let text = cleaned;
+  if (source === S.LOG_INPUT_SOURCE.human && !text && rawText.trim()) {
+    source = S.LOG_INPUT_SOURCE.system;
+    text = rawText.replace(RE_UNWRAP, "").trim() || rawText.trim();
+  }
+  const skillSet = new Set<string>();
+  for (const m of rawText.matchAll(RE_SKILL_TAG)) if (m[1]) skillSet.add(m[1]);
+  for (const m of text.matchAll(RE_SLASH_SKILL)) if (m[1]) skillSet.add(m[1]);
+  for (const s of toolSkills) if (s) skillSet.add(s);
+  return {
+    source,
+    text,
+    ...(skillSet.size > 0 && { skills: [...skillSet] }),
+    ...(attachments.length > 0 && { attachments }),
+    ...(subagent && { subagent }),
+  };
+};
+
+const buildToolItems = (
+  calls: ReadonlyMap<string, CallEntry>,
+  results: ReadonlyMap<string, ResultEntry>,
+): { readonly tools: S.LogToolItem[]; readonly toolSkills: string[] } => {
+  const [tools, toolSkills]: [S.LogToolItem[], string[]] = [[], []];
+  for (const [callId, call] of calls.entries()) {
+    const res = results.get(callId);
+    const subSet = new Set<string>();
+    if (call.name === "run_code") {
+      const code = str(parseJsonRec(call.args)?.["code"]) || call.args;
+      for (const m of code.matchAll(RE_SUBCALL)) if (m[1] ?? m[2]) subSet.add((m[1] ?? m[2])!);
+      for (const m of code.matchAll(RE_PTC_SKILL)) if (m[2]?.trim()) toolSkills.push(m[2].trim());
+    } else if (call.name === "skill") {
+      const s = str(parseJsonRec(call.args)?.["name"]).trim();
+      if (s) toolSkills.push(s);
     }
+    const hasT = call.time !== undefined && res?.time !== undefined;
+    tools.push({
+      callId,
+      name: call.name,
+      args: call.args,
+      ok: res !== undefined && !res.isError,
+      result: res?.text ?? "",
+      ...(hasT && { durationMs: Math.max(0, res.time! - call.time!) }),
+      ...(subSet.size > 0 && { subCalls: [...subSet] }),
+    });
+  }
+  return { tools, toolSkills };
+};
+
+const accumulateUsage = (acc: Partial<Record<UsageKey, number>>, raw: unknown): boolean => {
+  if (!isRecord(raw)) return false;
+  let hit = false;
+  for (const k of USAGE_KEYS)
+    if (typeof raw[k] === "number" && Number.isFinite(raw[k])) {
+      acc[k] = (acc[k] ?? 0) + raw[k];
+      hit = true;
+    }
+  return hit;
+};
+
+const parseTurnEnd = (data: Rec): EndMeta => {
+  const raw = data["reason"];
+  const kind = typeof raw === "string" ? raw : str(rec(raw)["kind"]);
+  if (kind === "completed") return { stopReason: S.LOG_STOP_REASON.endTurn };
+  if (kind === "max-tokens") return { stopReason: S.LOG_STOP_REASON.maxTokens };
+  if (kind === "aborted" || kind === "interrupted")
+    return { stopReason: S.LOG_STOP_REASON.aborted };
+  if (kind !== "error") return {};
+  const errRaw = isRecord(raw) ? (raw["error"] ?? data["error"]) : data["error"];
+  const errMsg = str(errRaw) || str(rec(errRaw)["message"]) || str(rec(errRaw)["code"]);
+  return { stopReason: S.LOG_STOP_REASON.error, ...(errMsg && { error: errMsg }) };
+};
+
+const buildTurnRecord = (sid: string, turn: number, evs: readonly Ev[]): S.LogTurnRecord | null => {
+  const [userMsgs, attachments]: [RawUser[], S.LogAttachment[]] = [[], []];
+  const [assistants, reasonings]: [string[], string[]] = [[], []];
+  const [calls, results] = [new Map<string, CallEntry>(), new Map<string, ResultEntry>()];
+  const usageAcc: Partial<Record<UsageKey, number>> = {};
+  let [llmCalls, first, last] = [0, Infinity, -1];
+  let model: S.LogTurnRecord["model"];
+  let endMeta: EndMeta = {};
+  let [startedAt, endedAt]: [number | undefined, number | undefined] = [undefined, undefined];
+  for (const e of evs) {
+    if (typeof e.seq === "number") [first, last] = [Math.min(first, e.seq), Math.max(last, e.seq)];
     const d = rec(e.data);
     if (e.type === "turn/start") startedAt = e.time;
-    else if (e.type === "turn/end") endedAt = e.time;
+    else if (e.type === "turn/end") [endedAt, endMeta] = [e.time, parseTurnEnd(d)];
     else if (e.type === "user/message") {
-      const t = textOf(d["content"]);
-      if (t) users.push(t);
+      userMsgs.push({ text: textOf(d["content"]), sourceKind: str(rec(d["source"])["kind"]) });
+      attachments.push(...attachmentsOf(d["content"]));
     } else if (e.type === "assistant/message") {
-      const t = textOf(rec(d["message"])["content"]);
-      if (t) assistants.push(t);
-      if (isRecord(d["usage"])) {
-        usage = {};
-        for (const [k, v] of Object.entries(d["usage"])) if (typeof v === "number") usage[k] = v;
-      }
-    } else if (e.type === "tool/call" && typeof d["callId"] === "string")
-      calls.set(d["callId"], [str(d["name"]) || "unknown", str(d["arguments"])]);
-    else if (e.type === "tool/result") {
       const m = rec(d["message"]);
-      const cid = str(rec(m["source"])["callId"]) || str(m["toolCallId"]);
-      if (cid) results.set(cid, [textOf(m["content"]), m["isError"] === true]);
+      const [t, r] = [textOf(m["content"]), textOf(m["content"], true)];
+      if (t) assistants.push(t);
+      if (r) reasonings.push(r);
+      const [provider, id] = [str(rec(m["source"])["provider"]), str(rec(m["source"])["model"])];
+      if (provider || id) model = { ...(provider && { provider }), ...(id && { id }) };
+      if (accumulateUsage(usageAcc, d["usage"])) llmCalls += 1;
+    } else if (e.type === "tool/call" && typeof d["callId"] === "string") {
+      const [name, args] = [str(d["name"]) || "unknown", str(d["arguments"])];
+      calls.set(d["callId"], { name, args, time: e.time });
+    } else if (e.type === "tool/result") {
+      const m = rec(d["message"]);
+      const [cid, text] = [
+        str(rec(m["source"])["callId"]) || str(m["toolCallId"]),
+        textOf(m["content"]),
+      ];
+      if (cid) results.set(cid, { text, isError: m["isError"] === true, time: e.time });
     }
   }
-  if (!users.length && !assistants.length && !calls.size) return null;
-  const startMs = startedAt ?? (Number.isFinite(first) ? events[0]?.time : undefined);
-  const endMs = endedAt ?? events.at(-1)?.time;
-  const tools = [...calls.entries()].map(([id, [name, rawArgs]]) => {
-    const res = results.get(id);
-    const a = clip(rawArgs, TOOL_LIMIT);
-    const o = clip(res?.[0] ?? "", TOOL_LIMIT);
-    return {
-      name,
-      args: a.text,
-      ok: res !== undefined && !res[1],
-      result: o.text,
-      truncated: { args: a.truncated, result: o.truncated },
-      resultBytes: o.bytes,
-    };
-  });
+  const hasInput =
+    userMsgs.some((m: RawUser): boolean => m.text.length > 0) || attachments.length > 0;
+  if (!hasInput && !assistants.length && !reasonings.length && !calls.size) return null;
+  const { tools, toolSkills } = buildToolItems(calls, results);
+  const startMs = startedAt ?? evs.find((e: Ev): boolean => typeof e.time === "number")?.time ?? 0;
+  const endMs = endedAt ?? evs.at(-1)?.time ?? startMs;
+  const reasoning = reasonings.join("\n\n");
+  const usage: S.LogUsage | undefined = llmCalls > 0 ? { ...usageAcc, llmCalls } : undefined;
   return {
-    type: "turn",
-    v: 1,
-    sessionId,
+    v: S.LOG_VERSION,
+    type: S.LOG_RECORD_TYPE.turn,
+    id: `${sid}:t${turn}`,
+    sessionId: sid,
     turn,
-    startedAt: new Date(startMs ?? 0).toISOString(),
-    endedAt: new Date(endMs ?? startMs ?? 0).toISOString(),
-    user: clip(users.join("\n\n"), MSG_LIMIT).text,
-    assistant: clip(assistants.join("\n\n"), MSG_LIMIT).text,
+    startedAt: new Date(startMs).toISOString(),
+    endedAt: new Date(endMs).toISOString(),
+    durationMs: Math.max(0, endMs - startMs),
+    ...(model && { model }),
+    input: parseUserInput(userMsgs, attachments, toolSkills),
+    output: {
+      text: assistants.join("\n\n"),
+      ...(reasoning && { reasoning }),
+      ...(endMeta.stopReason && { stopReason: endMeta.stopReason }),
+      ...(endMeta.error && { error: endMeta.error }),
+    },
     tools,
-    usage,
-    seq: [Number.isFinite(first) ? first : 0, Math.max(last, 0)],
+    ...(usage && { usage }),
+    rawRef: { format: RAW_FORMAT, range: [Number.isFinite(first) ? first : 0, Math.max(last, 0)] },
+  };
+};
+
+const buildSessionRecord = (
+  sid: string,
+  cwd: string,
+  b: PlanBinding,
+  m?: Meta,
+): S.LogSessionRecord => {
+  const parent: S.LogSessionParent | undefined = m?.parentSession
+    ? {
+        sessionId: m.parentSession,
+        ...(m.depth && m.depth > 0 && { depth: m.depth }),
+        ...(m.agentName && { agentName: m.agentName }),
+      }
+    : undefined;
+  const ts = toIso(m?.createdAt) || (parent ? "" : b.boundAt) || new Date().toISOString();
+  return {
+    v: S.LOG_VERSION,
+    type: S.LOG_RECORD_TYPE.session,
+    id: `sess:${sid}`,
+    sessionId: sid,
+    ts,
+    agent: { harness: "dsh", ...(m?.preset && { preset: m.preset }) },
+    workspace: { cwd, planPath: b.planPath },
+    ...(parent && { parent }),
+  };
+};
+
+const buildCompactionEvent = (sid: string, ev: Ev, afterTurn?: number): S.LogEventRecord => {
+  const d = rec(ev.data);
+  const turn = typeof d["turn"] === "number" ? d["turn"] : afterTurn;
+  const summary = (typeof d["summary"] === "string" ? d["summary"] : textOf(d["summary"])).trim();
+  const error = ev.type === "compaction/end" ? str(d["error"]).trim() : "";
+  const seq = typeof ev.seq === "number" ? ev.seq : undefined;
+  return {
+    v: S.LOG_VERSION,
+    type: S.LOG_RECORD_TYPE.event,
+    id: `${sid}:evt:compaction:${str(d["compactionId"]) || (ev.seq ?? ev.time ?? 0)}`,
+    sessionId: sid,
+    ts: new Date(ev.time ?? Date.now()).toISOString(),
+    ...(turn !== undefined && { afterTurn: turn }),
+    kind: S.LOG_EVENT_KIND.compaction,
+    ...(summary && { summary }),
+    ...(error && { details: { error } }),
+    ...(seq !== undefined && { rawRef: { format: RAW_FORMAT, range: [seq, seq] } }),
   };
 };
 
 const groupByTurn = (events: readonly Ev[]): Map<number, Ev[]> => {
   const turns = new Map<number, Ev[]>();
   let cur: number | undefined;
-  for (const e of [...events].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))) {
+  const sorted = events
+    .filter((e: Ev): boolean => Boolean(e.type && BUFFERED.has(e.type)))
+    .sort((a: Ev, b: Ev): number => (a.seq ?? 0) - (b.seq ?? 0));
+  for (const e of sorted) {
     const raw = rec(e.data)["turn"];
     const own = typeof raw === "number" ? raw : undefined;
     if (e.type === "turn/start" && own !== undefined) cur = own;
     const t = own ?? cur;
     if (t !== undefined) {
-      const list = turns.get(t) ?? [];
+      let list = turns.get(t);
+      if (!list) turns.set(t, (list = []));
       list.push(e);
-      turns.set(t, list);
     }
-    if (e.type === "turn/end" && own !== undefined) cur = undefined;
+    if (e.type === "turn/end") cur = undefined;
   }
   return turns;
 };
 
 const scanLog = async (file: string): Promise<[Set<string>, Set<string>]> => {
-  const seen = new Set<string>();
-  const headers = new Set<string>();
-  for (const line of (await readFile(file, "utf8").catch(() => "")).split("\n")) {
-    try {
-      const p: unknown = line.trim() ? JSON.parse(line) : null;
-      if (!isRecord(p) || typeof p["sessionId"] !== "string") continue;
-      if (p["type"] === "session") headers.add(p["sessionId"]);
-      else if (p["type"] === "turn" && typeof p["turn"] === "number")
+  const [seen, headers] = [new Set<string>(), new Set<string>()];
+  const stream = createReadStream(file, { encoding: "utf8" });
+  const rl = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      const p = line.trim() ? parseJsonRec(line) : undefined;
+      if (!p || p["v"] !== S.LOG_VERSION || typeof p["sessionId"] !== "string") continue;
+      if (typeof p["id"] === "string") seen.add(p["id"]);
+      if (p["type"] === S.LOG_RECORD_TYPE.session) headers.add(p["sessionId"]);
+      else if (p["type"] === S.LOG_RECORD_TYPE.turn && typeof p["turn"] === "number")
         seen.add(`${p["sessionId"]}#${p["turn"]}`);
-    } catch {}
+    }
+    return [seen, headers];
+  } catch (err: unknown) {
+    if (isRecord(err) && err["code"] === "ENOENT") return [seen, headers];
+    throw err;
+  } finally {
+    rl.close();
+    stream.destroy();
   }
-  return [seen, headers];
+};
+
+const withFileLock = <T>(
+  locks: Map<string, Promise<void>>,
+  file: string,
+  fn: () => Promise<T>,
+): Promise<T> => {
+  const run = (locks.get(file) ?? Promise.resolve()).then(fn, fn);
+  const tail = run.then(noop, noop);
+  locks.set(file, tail);
+  void tail.finally((): void => {
+    if (locks.get(file) === tail) locks.delete(file);
+  });
+  return run;
+};
+
+const updateMeta = (map: Map<string, Meta>, sid: string, h: Rec, patch?: Partial<Meta>): Meta => {
+  const p = map.get(sid);
+  const parentSession = str(h["parentSession"]) || p?.parentSession;
+  const depth = typeof h["delegationDepth"] === "number" ? h["delegationDepth"] : p?.depth;
+  const preset = patch?.preset ?? (str(h["agentPreset"]) || p?.preset);
+  const isSubagent =
+    h["origin"] === "subagent" || Boolean(parentSession) || (depth ?? 0) > 0 || p?.isSubagent;
+  const c = h["createdAt"];
+  const createdAt = typeof c === "number" || typeof c === "string" ? c : p?.createdAt;
+  const agentName = patch?.agentName || p?.agentName;
+  const next: Meta = { parentSession, depth, agentName, preset, isSubagent, createdAt };
+  setBounded(map, sid, next, MAX_META);
+  return next;
+};
+
+const resolveBinding = async (sid: string, ctx: LogCtx): Promise<PlanBinding | undefined> => {
+  const bindings = await readBindings(ctx.opts.bindingsFile);
+  const visited = new Set<string>();
+  for (let cur: string | undefined = sid; cur && !visited.has(cur);) {
+    visited.add(cur);
+    if (bindings[cur]) return bindings[cur];
+    cur =
+      ctx.metaMap.get(cur)?.parentSession ||
+      str(rec(ctx.opts.getSessionHeader?.(cur))["parentSession"]) ||
+      undefined;
+  }
+  return undefined;
+};
+
+const appendRecords = async (
+  st: State,
+  b: PlanBinding,
+  build: () => BuiltRecords,
+  ctx: LogCtx,
+): Promise<boolean> => {
+  const cwd = st.ws || b.cwd;
+  if (!cwd) return false;
+  const planDir = resolvePlanDirectory(b, cwd);
+  const logFile = join(planDir, "log.jsonl");
+  if (!st.binding || st.binding.cwd !== b.cwd || st.binding.planPath !== b.planPath) {
+    const [seen, headers] = await scanLog(logFile);
+    Object.assign(st, { binding: b, seen, hdr: headers.has(st.sid), warned: false });
+  }
+  if (!existsSync(planDir)) {
+    if (!st.warned) safeWarn(ctx.opts.logger, `plan directory missing, skip logging: ${planDir}`);
+    st.warned = true;
+    return false;
+  }
+  const { lines, keys } = build();
+  if (!lines.length) return true;
+  if (!st.hdr) {
+    const hostHdr = ctx.opts.getSessionHeader?.(st.sid);
+    const meta = hostHdr ? updateMeta(ctx.metaMap, st.sid, hostHdr) : ctx.metaMap.get(st.sid);
+    lines.unshift(JSON.stringify(buildSessionRecord(st.sid, cwd, b, meta)));
+  }
+  const write = (): Promise<void> => appendFile(logFile, `${lines.join("\n")}\n`, "utf8");
+  await withFileLock(ctx.fileLocks, logFile, write);
+  st.hdr = true;
+  for (const k of keys) st.seen.add(k);
+  return true;
 };
 
 const flushTurn = async (
   st: State,
   turn: number,
-  turnEvents: readonly Ev[],
-  opts: Opts,
+  buf: readonly Ev[],
+  ctx: LogCtx,
 ): Promise<void> => {
-  const binding = (await readBindings(opts.bindingsFile))[st.sid];
-  if (!binding) return void (st.backfilled = true);
-  const planDir = resolvePlanDirectory(binding, st.ws);
-  const logFile = join(planDir, "log.jsonl");
-  const needBackfill = !st.backfilled && !st.binding;
-  const bindingChanged =
-    !st.binding || st.binding.cwd !== binding.cwd || st.binding.planPath !== binding.planPath;
-  const cands = new Map<number, readonly Ev[]>([[turn, turnEvents]]);
-  const p = needBackfill ? opts.getPersistence?.() : undefined;
+  const binding = await resolveBinding(st.sid, ctx);
+  if (!binding) return;
+  const cands = new Map<number, readonly Ev[]>([[turn, buf]]);
+  const p = !st.backfilled ? ctx.opts.getPersistence?.() : undefined;
   if (p) {
     const h = await p.open(st.sid, "read");
     const evs = await h
-      .read(0)
-      .then((r) => r.events)
-      .finally(() => Promise.resolve(h.close()).catch(() => {}));
+      .read(h.inheritedEventCount ?? 0)
+      .then((r: { readonly events: readonly Ev[] }): readonly Ev[] => r.events)
+      .finally((): Promise<void> => Promise.resolve(h.close()).catch(noop));
     const boundMs = Date.parse(binding.boundAt);
     for (const [bt, be] of groupByTurn(evs)) {
-      const end = be.find((e) => e.type === "turn/end");
-      if (
-        end &&
-        (!Number.isFinite(boundMs) || typeof end.time !== "number" || end.time >= boundMs) &&
-        (bt !== turn || be.length > turnEvents.length)
-      )
+      const end = be.find((e: Ev): boolean => e.type === "turn/end");
+      if (!end || (bt === turn && be.length <= buf.length)) continue;
+      if (!Number.isFinite(boundMs) || typeof end.time !== "number" || end.time >= boundMs)
         cands.set(bt, be);
     }
   }
-  if (bindingChanged) {
-    const [seen, headers] = await scanLog(logFile);
-    Object.assign(st, { binding, seen, hdr: headers.has(st.sid), warned: false });
-  }
-  st.backfilled = true;
-  if (!existsSync(planDir)) {
-    if (!st.warned) safeWarn(opts.logger, `plan directory missing, skip logging: ${planDir}`);
-    st.warned = true;
-    return;
-  }
-  const lines: string[] = [];
-  const keys: string[] = [];
-  for (const [t, events] of [...cands.entries()].sort((a, b) => a[0] - b[0])) {
-    const key = `${st.sid}#${t}`;
-    if (st.seen.has(key)) continue;
-    const r = buildTurnRecord(st.sid, t, events);
-    if (r) {
+  const build = (): BuiltRecords => {
+    const [lines, keys]: [string[], string[]] = [[], []];
+    const entries = [...cands.entries()].sort((a: CandEntry, b: CandEntry): number => a[0] - b[0]);
+    for (const [t, events] of entries) {
+      const [turnId, turnKey] = [`${st.sid}:t${t}`, `${st.sid}#${t}`];
+      if (st.seen.has(turnId) || st.seen.has(turnKey)) continue;
+      const r = buildTurnRecord(st.sid, t, events);
+      if (!r) continue;
       lines.push(JSON.stringify(r));
-      keys.push(key);
+      keys.push(turnId, turnKey);
     }
-  }
-  if (!lines.length) return;
-  if (!st.hdr) {
-    const { sid: sessionId, ws: cwd } = st;
-    const { planPath, boundAt } = binding;
-    lines.unshift(JSON.stringify({ type: "session", v: 1, sessionId, cwd, planPath, boundAt }));
-  }
-  await appendFile(logFile, `${lines.join("\n")}\n`, "utf8");
-  st.hdr = true;
-  for (const k of keys) st.seen.add(k);
+    return { lines, keys };
+  };
+  if (await appendRecords(st, binding, build, ctx)) st.backfilled = true;
 };
 
-// 订阅 session/event：内存缓冲 6 类事件，仅 turn/end 合并落盘；重启首次已绑定单次回填。
+const flushCompaction = async (st: State, e: Ev, ctx: LogCtx, after?: number): Promise<void> => {
+  const binding = await resolveBinding(st.sid, ctx);
+  if (!binding) return;
+  const r = buildCompactionEvent(st.sid, e, after);
+  const build = (): BuiltRecords =>
+    st.seen.has(r.id) ? { lines: [], keys: [] } : { lines: [JSON.stringify(r)], keys: [r.id] };
+  await appendRecords(st, binding, build, ctx);
+};
+
+// 订阅 session/event：缓冲 6 类轮次事件并记录子代理谱系与 compaction，按 v2 schema 落盘。
 export const attachPlanLog = (options: Opts): (() => Promise<void>) => {
-  const sessions = new Map<string, State>();
-  const presets = new Map<string, boolean>();
-  const unsub = options.subscribe((rawSession, rawEvent) => {
+  const [sessions, presets] = [new Map<string, State>(), new Map<string, boolean>()];
+  const ctx: LogCtx = { opts: options, metaMap: new Map(), fileLocks: new Map() };
+  const ensureState = (sid: string, cwd: string): State => {
+    const st = sessions.get(sid) ?? makeState(sid, cwd);
+    if (!st.ws && cwd) st.ws = cwd;
+    if (!sessions.has(sid) || sessions.size >= MAX_SESSIONS)
+      setBounded(sessions, sid, st, MAX_SESSIONS);
+    return st;
+  };
+  const enqueue = (st: State, label: string, fn: () => Promise<void>): void => {
+    st.chain = st.chain
+      .then(fn)
+      .catch((err: unknown): void =>
+        safeWarn(options.logger, `${label} failed for ${st.sid}: ${describeError(err)}`),
+      );
+  };
+  const unsub = options.subscribe((rawSession: unknown, rawEvent: unknown): void => {
     if (!isRecord(rawSession) || !isRecord(rawEvent)) return;
-    const sid = str(rawSession["id"]);
-    const e = rawEvent as Ev;
+    const [sid, e] = [str(rawSession["id"]), rawEvent as Ev];
     if (!sid || !e.type) return;
+    const h = rec(rawSession["header"]);
+    const meta = updateMeta(ctx.metaMap, sid, h);
     if (e.type === "agent-preset/selected") {
-      setBounded(presets, sid, rec(e.data)["agentPreset"] === NANO_FLOW_PRESET_ID, MAX_PRESETS);
+      const preset = str(rec(e.data)["agentPreset"]);
+      if (preset) updateMeta(ctx.metaMap, sid, h, { preset });
+      setBounded(presets, sid, preset === NANO_FLOW_PRESET_ID, MAX_META);
       return;
     }
-    const h = rec(rawSession["header"]);
-    if (
-      h["origin"] === "subagent" ||
-      Number(h["delegationDepth"]) > 0 ||
-      presets.get(sid) === false ||
-      !BUFFERED.has(e.type)
-    )
-      return;
+    if (e.type === "subagent/descriptor") {
+      const label = str(rec(e.data)["label"]);
+      return void (label && updateMeta(ctx.metaMap, sid, h, { agentName: label }));
+    }
+    if (!meta.isSubagent && presets.get(sid) === false) return;
     const cwd = str(h["cwd"]);
-    if (!cwd) return;
-    let st = sessions.get(sid);
-    if (!st) setBounded(sessions, sid, (st = makeState(sid, cwd)), MAX_SESSIONS);
-    else if (sessions.size >= MAX_SESSIONS) setBounded(sessions, sid, st, MAX_SESSIONS);
+    if (!cwd && !meta.parentSession) return;
+    if (COMPACTION_EVENTS.has(e.type)) {
+      const st = ensureState(sid, cwd);
+      const after = st.turn ?? st.lastTurn;
+      return enqueue(st, "flush event", (): Promise<void> => flushCompaction(st, e, ctx, after));
+    }
+    if (!BUFFERED.has(e.type)) return;
+    const st = ensureState(sid, cwd);
     const own = rec(e.data)["turn"];
     if (e.type === "turn/start") {
       if (st.buf.length > 0) st.buf = [];
@@ -274,20 +586,14 @@ export const attachPlanLog = (options: Opts): (() => Promise<void>) => {
     }
     st.buf.push(e);
     if (e.type !== "turn/end") return;
-    const turn = typeof own === "number" ? own : (st.turn ?? 0);
-    const turnEvents = st.buf;
-    st.buf = [];
-    st.turn = undefined;
-    st.chain = st.chain
-      .then(() => flushTurn(st, turn, turnEvents, options))
-      .catch((err: unknown) =>
-        safeWarn(options.logger, `flush failed for ${st.sid}: ${describeError(err)}`),
-      );
+    const [turn, turnEvents] = [typeof own === "number" ? own : (st.turn ?? 0), st.buf];
+    [st.buf, st.turn, st.lastTurn] = [[], undefined, turn];
+    enqueue(st, "flush", (): Promise<void> => flushTurn(st, turn, turnEvents, ctx));
   });
   return async (): Promise<void> => {
     unsub();
-    for (const st of sessions.values()) await st.chain.catch(() => {});
-    sessions.clear();
-    presets.clear();
+    for (const st of sessions.values()) await st.chain.catch(noop);
+    for (const lock of ctx.fileLocks.values()) await lock.catch(noop);
+    for (const m of [sessions, presets, ctx.metaMap, ctx.fileLocks]) m.clear();
   };
 };

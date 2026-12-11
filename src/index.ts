@@ -113,10 +113,16 @@ const attachHost = (
   });
   ctx.inject(["sessionPersistence"], (c: Context) => {
     const p = svc.serviceOf<PersistenceLike>(c, "sessionPersistence");
+    const getSessionHeader = (sid: string): Record<string, unknown> | undefined => {
+      const s = svc.serviceOf<Sess>(c, "sessions");
+      const h = svc.hasMethod<Sess>(s, "get") ? s.get(sid)?.header : undefined;
+      return isRecord(h) ? h : undefined;
+    };
     const stop = attachPlanLog({
       bindingsFile: bf,
       subscribe: sub(c),
       logger,
+      getSessionHeader,
       ...(svc.hasMethod<PersistenceLike>(p, "open") ? { getPersistence: () => p } : {}),
     });
     c.effect(() => () => void stop(), "toolkit: plan log");

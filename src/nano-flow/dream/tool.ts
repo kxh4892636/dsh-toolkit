@@ -10,20 +10,20 @@ const readMarks = (args: unknown): dream.DreamMark[] => {
     throw new Error(Array.isArray(raw) ? "mark 至少传一条 marks" : "mark 需要 marks 数组");
   return raw.map((item) => {
     if (!isRecord(item)) throw new Error("marks 的每一项必须是对象");
-    const { planPath, sessionId, seq } = item;
+    const { planPath, sessionId, turn } = item;
     if (typeof planPath !== "string" || !planPath.trim()) throw new Error("marks[].planPath 必填");
     if (typeof sessionId !== "string" || !sessionId.trim())
       throw new Error("marks[].sessionId 必填");
-    if (typeof seq !== "number" || !Number.isFinite(seq) || seq < 0)
-      throw new Error("marks[].seq 必须是非负数字");
-    return { planPath: planPath.trim(), sessionId: sessionId.trim(), seq };
+    if (typeof turn !== "number" || !Number.isInteger(turn) || turn < 0)
+      throw new Error("marks[].turn 必须是非负整数");
+    return { planPath: planPath.trim(), sessionId: sessionId.trim(), turn };
   });
 };
 
 export const createDreamTool = (runtime: ToolRuntime): ToolDefinition => ({
   name: "nano_flow_dream",
   description:
-    "dream 会话专用：action=scan 按「Plan + 会话」游标扫 log.jsonl，列出游标之后的新 turn（不要自己扫日志）；action=mark 在 nano_flow_check 与 git commit 成功后推进游标，只前进不后退。",
+    "dream 会话专用：action=scan 按「Plan + 会话」turn 游标扫纯 v2 log.jsonl，列出游标之后的新 turn（不要自己扫日志）；action=mark 在 nano_flow_check 与 git commit 成功后按 turn 上界推进游标，只前进不后退。",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -38,9 +38,9 @@ export const createDreamTool = (runtime: ToolRuntime): ToolDefinition => ({
           properties: {
             planPath: p("string", "相对工作区的 Plan 目录"),
             sessionId: p("string", "会话 id"),
-            seq: p("number", "该会话已处理到的 seq 上界"),
+            turn: p("integer", "该会话已处理到的 turn 上界"),
           },
-          required: ["planPath", "sessionId", "seq"],
+          required: ["planPath", "sessionId", "turn"],
         },
       },
       statePath: p(

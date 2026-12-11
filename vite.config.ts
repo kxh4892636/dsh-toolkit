@@ -15,7 +15,10 @@ const CLIENT_FOOTER = ["    return module.exports;", "  },", "});"].join("\n");
 const VENDOR_SKILL_IGNORES = [
   "src/nano-flow/skills/diagram-design/**",
   "src/nano-flow/skills/hallmark/**",
+  "src/nano-flow/skills/in-your-own-words/**",
   "src/nano-flow/skills/ponytail*/**",
+  "src/nano-flow/skills/reframe/**",
+  "src/nano-flow/skills/sharpen/**",
   "src/nano-flow/skills/show-me/**",
   "src/nano-flow/skills/writing-for-agents/**",
 ];
