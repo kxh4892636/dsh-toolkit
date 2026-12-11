@@ -1163,6 +1163,15 @@ describe("validate.ts", () => {
     expect(fs.readFileSync(join(root, `${d1}/workflows/index.md`), "utf8")).toContain(
       "001-发布流程/001-发布流程.md",
     );
+    const overWf = checkWorkspace(root, { limits: { workflowMaxBytes: 10 } });
+    expect(
+      overWf.errors.some(
+        (e) =>
+          e.rule === "size" &&
+          e.path.endsWith("001-发布流程.md") &&
+          e.message.includes("按领域功能垂直划分子目录"),
+      ),
+    ).toBe(true);
   });
 
   it("strict: false 将缺失/无效 frontmatter 降级为警告且不写 CONTEXT-MAP", () => {

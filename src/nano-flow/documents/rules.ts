@@ -38,7 +38,8 @@ export const SIZE_ADVICE: Readonly<Record<DocKind, string>> = {
   adr: "；单个 ADR 放不下时拆成多个独立 ADR 文件（各自新的 NNN 编号）",
   spec: "；请把细节下沉到 note 或领域文档，并在 spec.md 留指针",
   context: "；CONTEXT 上限足够大，请压缩，不拆分",
-  workflow: "；workflow 放不下时把细节下沉到同目录的 reference 文档，入口只留步骤",
+  workflow:
+    "；workflow 放不下时按领域功能垂直划分子目录，把细节下沉到对应功能目录（不按 reference/scripts 水平分层），入口只留步骤",
 };
 type Rec = Record<string, unknown>;
 type Fail = (r: string, m: string) => void;

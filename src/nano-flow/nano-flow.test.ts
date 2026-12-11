@@ -51,7 +51,10 @@ describe("runtime.ts", () => {
 
     const realAssets = resolveAssetsRoot();
     expect(skillsDirAsset(realAssets)).toBe(join(realAssets, "skills"));
-    expect(readPromptAsset(realAssets, "system.md")).toContain("# Nano Flow");
+    const sysPrompt = readPromptAsset(realAssets, "system.md");
+    expect(sysPrompt).toContain("# Nano Flow");
+    expect(sysPrompt).toContain("按领域功能垂直划分子目录");
+    expect(sysPrompt).toContain("不按 `reference/`、`scripts/` 做水平分层");
     expect(readPromptAsset(realAssets, "user.md")).toContain("处理用户输入时");
   });
 

@@ -111,7 +111,8 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
     ├── workflows/
     │   ├── index.md               # 生成
     │   └── 001-中文工作流/
-    │       └── 001-中文工作流.md
+    │       ├── 001-中文工作流.md  # 入口文档；内部按领域功能垂直划分子目录（不按 reference/scripts 水平分层）
+    │       └── <领域功能>/        # 可选：按功能就近放该功能的细节文档、脚本与静态资源
     └── plans/{active|reference|archived}/
         └── YYYY-MM-DD-中文工作名/
             ├── spec.md

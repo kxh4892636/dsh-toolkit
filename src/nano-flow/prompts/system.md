@@ -28,7 +28,7 @@
 - `{domain-name}/`（kebab-case）：
   - `CONTEXT.md`：领域统一语言文档。
   - `questions/`、`adr/`：跨 Plan 复发的问题与架构决策，内含只读 `index.md` 与 `001-中文标题.md`。
-  - `workflows/`：跨 Plan 可复用流程，内含只读 `index.md` 与 `001-中文工作流/`（目录结构同 skill：入口 `001-中文工作流.md` 写步骤，细节下沉 `reference/`，脚本放 `scripts/`，静态资源放同级；`nano_flow_check` 只校验入口）。
+  - `workflows/`：跨 Plan 可复用流程，内含只读 `index.md` 与 `001-中文工作流/`（入口 `001-中文工作流.md` 写步骤；内部按领域功能垂直划分子目录，每个功能目录就近放该功能的细节文档、脚本与静态资源，不按 `reference/`、`scripts/` 做水平分层；`nano_flow_check` 只校验入口）。
   - `plans/{active|reference|archived}/YYYY-MM-DD-中文工作名/`：含 `spec.md`、只读 `notes_index.md`、`001-中文标题.md`（note）与可选 `artifacts/` 子目录（当前 Plan 独有的引用产物全部保存在此，`nano_flow_check` 不校验其内容）。
 
 所有生成物（`CONTEXT-MAP.md`、各 `index.md`、`notes_index.md`、`spec.md` 的 `## 追踪 Note`）只由 `nano_flow_check` 写入。
