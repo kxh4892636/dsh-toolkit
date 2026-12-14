@@ -282,7 +282,7 @@ metadata:
 1. 在侧边栏打开 toolkit。`enabled` 表示保存的开关，`status` 表示 `disabled`、`starting`、`active` 或 `failed`。预设装配失败时查看 `error`。
 2. 在本地工作区启用嵌套技能，验证新会话可发现多层目录中的技能。指定远程执行主机时不扫描本地目录。
 3. 打开 Office 屏蔽，验证内置 `office` 不可见，关闭后恢复。
-4. 启用 Nano Flow，在新会话预设列表选择它，确认 `run_code` 提供四个工具。
+4. 启用 Nano Flow，在新会话预设列表选择它，确认 `run_code` 提供四个 Nano Flow 工具及 goal 工具。
 
 ## 卸载
 

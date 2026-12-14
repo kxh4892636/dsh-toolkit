@@ -45,6 +45,8 @@ export const createNanoFlowPreset = (entryUrl: string): PresetDefinition => {
       dsh("skill-filesystem"),
       dsh("tool-skill"),
       dsh("tool-schedule"),
+      dsh("command-goal"),
+      dsh("tool-goal"),
       // auto: false 关掉自动压缩；不挂 dsh-command-compact 不暴露 /compact，由轮转经 serviceFor 取用。
       group("compaction", { compaction: true }, [
         dsh("compaction-basic", { config: { auto: false } }),

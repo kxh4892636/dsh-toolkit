@@ -379,6 +379,15 @@ describe("preset.ts", () => {
 
     // PTC 注册表与 present / delegation 组
     expect(allNames).toContain("@deepseek-ai/dsh-tool-registry-ptc");
+    // goal 命令与模型工具，与 DSH 内置 ptc 预设一致
+    expect(preset.plugins.find((p) => p.id === "command-goal")).toEqual({
+      id: "command-goal",
+      name: "@deepseek-ai/dsh-command-goal",
+    });
+    expect(preset.plugins.find((p) => p.id === "tool-goal")).toEqual({
+      id: "tool-goal",
+      name: "@deepseek-ai/dsh-tool-goal",
+    });
     expect(preset.plugins.find((p) => p.id === "present")?.name).toBe(
       "@deepseek-ai/dsh-tool-present",
     );
