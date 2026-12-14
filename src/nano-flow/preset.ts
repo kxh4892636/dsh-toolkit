@@ -39,7 +39,7 @@ export const createNanoFlowPreset = (entryUrl: string): PresetDefinition => {
       dsh("tool-registry-ptc"),
       dsh("tool-bash", { disabled: isWin }),
       dsh("tool-pwsh", { disabled: !isWin }),
-      dsh("tool-fs", { config: { applyPatch: false } }),
+      dsh("tool-fs"),
       dsh("tool-fs-search", { config: { sampleOverCapGlobResults: false } }),
       dsh("tool-jobs"),
       dsh("skill-filesystem"),
