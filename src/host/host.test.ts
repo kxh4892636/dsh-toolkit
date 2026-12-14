@@ -322,9 +322,17 @@ describe("host/store", () => {
     expect(updated).toEqual(fullPatch);
     expect(JSON.parse(io.text!)).toEqual({ version: 1, ...fullPatch });
 
+    const notified: number[] = [];
+    const stop = store.subscribe(() => notified.push(store.current().rotateAt));
     const partial = await store.update({ specMaxBytes: undefined, rotateAt: 0.01 });
     expect(partial.specMaxBytes).toBe(1000);
     expect(partial.rotateAt).toBe(0.01);
+    expect(notified).toEqual([0.01]);
+    await expect(store.update({ rotateAt: 99 })).rejects.toThrow(InvalidNanoFlowSettingsError);
+    expect(notified).toEqual([0.01]);
+    stop();
+    await store.update({ rotateAt: 0.02 });
+    expect(notified).toEqual([0.01]);
 
     const err = new InvalidNanoFlowSettingsError("bad");
     expect(err.name).toBe("InvalidNanoFlowSettingsError");

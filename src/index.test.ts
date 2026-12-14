@@ -206,6 +206,11 @@ describe("src/index", () => {
     const tokenMeter = {
       contextPressure: vi.fn(() => ({ pressureTokens: 10, contextWindow: 1000 })),
     };
+    const projectionUnwatch = vi.fn();
+    const sessionProjections = {
+      getProjections: vi.fn(() => ({ values: {} })),
+      onChanged: vi.fn(() => projectionUnwatch),
+    };
     const sessions = {
       get: vi.fn((id: string) => (id === "live-1" ? { id, header: { cwd: root } } : undefined)),
     };
@@ -223,6 +228,7 @@ describe("src/index", () => {
         skills: skillsSvc,
         sessionController,
         tokenMeter,
+        sessionProjections,
         sessions,
         sessionPersistence,
       },
@@ -269,12 +275,14 @@ describe("src/index", () => {
     expect(sessionController.prompt).not.toBe(origPrompt);
     await sessionController.prompt({ mode: "queue", sessionId: "live-1" } as never);
     expect(sessions.get).toHaveBeenCalledWith("live-1");
-    expect(tokenMeter.contextPressure).toHaveBeenCalled();
+    expect(origPrompt).toHaveBeenCalledTimes(1);
+    expect(sessionProjections.onChanged).toHaveBeenCalledTimes(1);
 
     // 清理卸载：恢复 skills、恢复 prompt、释放路由与 service
     h.disposeAll();
     expect(provideDisposer).toHaveBeenCalledTimes(1);
     expect(sessionController.prompt).toBe(origPrompt);
+    expect(projectionUnwatch).toHaveBeenCalledTimes(1);
     expect(skillsSvc.get).toBe(origGet);
     for (const u of h.routeUnregs) expect(u).toHaveBeenCalledTimes(1);
   });

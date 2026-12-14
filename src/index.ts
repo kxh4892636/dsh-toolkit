@@ -101,24 +101,29 @@ const attachSessionTools = (
   ctx: Context,
   bf: string,
   settings: store.NanoFlowSettingsStore["current"],
+  onSettingsChange: store.NanoFlowSettingsStore["subscribe"],
 ): void => {
   const { logger } = ctx;
-  ctx.inject(["sessionController", "sessions", "tokenMeter"], (c: Context) => {
-    const sessionOf = (id: string) =>
-      c.get("sessions")?.get(id as SessionId) as unknown as RotationSession | undefined;
-    c.effect(
-      () =>
-        attachRotation({
-          services: c,
-          logger,
-          presetId: NANO_FLOW_PRESET_ID,
-          settings,
-          subscribe: sub(c),
-          sessionOf,
-        }),
-      "toolkit: nano-flow rotation",
-    );
-  });
+  ctx.inject(
+    ["sessionController", "sessions", "tokenMeter", "sessionProjections"],
+    (c: Context) => {
+      const sessionOf = (id: string) =>
+        c.get("sessions")?.get(id as SessionId) as unknown as RotationSession | undefined;
+      c.effect(
+        () =>
+          attachRotation({
+            services: c,
+            logger,
+            presetId: NANO_FLOW_PRESET_ID,
+            settings,
+            subscribe: sub(c),
+            onSettingsChange,
+            sessionOf,
+          }),
+        "toolkit: nano-flow rotation",
+      );
+    },
+  );
   ctx.inject(["sessionPersistence"], (c: Context) => {
     const p = svc.serviceOf<PersistenceLike>(c, "sessionPersistence");
     const getSessionHeader = (sid: string): Record<string, unknown> | undefined => {
@@ -162,7 +167,7 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
     tk.createOfficeSkillsTool(),
     tk.createNanoFlowTool({
       entryUrl: nanoFlowEntryUrl(import.meta.url),
-      attach: (c) => attachSessionTools(c, bf, () => nf.current()),
+      attach: (c) => attachSessionTools(c, bf, () => nf.current(), nf.subscribe),
     }),
   ];
   const ctrl = tk.createToolkitController({ ctx, logger, store: stateStore, tools });

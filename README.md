@@ -177,31 +177,40 @@ metadata:
   dream 处理后跑 check 并 commit，成功后用同工具的 `mark` 按 `turn` 上界推进游标。五 pass 写回领域文档与 `GUIDE.md`，并同步 `.agents/skills/domain-*`。互链写在页面文末
   `## 相关` 段（`- [链接](相对.md) — 原因`），check 校验目标与原因。
 - 预设挂 `@deepseek-ai/dsh-compaction-basic`（`auto: false`，且**不挂** `dsh-command-compact`）：
-  没有 `/compact` 命令，也不按步或按模型切换自动压缩。轮转只在压力达阈值时手动调一次
-  `agent.ctx.get('compaction').compactNow(agent, signal)`，由宿主的压缩引擎摘要旧历史 ——
-  插件自己不再维护上下文。
-- 轮转挂在**宿主半**：用户每发一条**排队**消息（queue）时，先按会话 id 找到存活会话与 agent，
-  再用日志里最后一条 `agent-preset/selected` 判断它是否跑 Nano Flow（live header 的
-  `agentPreset` 在恢复会话时不可靠），优先读取 `contextPressure` 投影的 `projectedTokens`，缺少投影时取 `tokenMeter.contextPressure` 的 `pressureTokens`。达到 `rotateAt × contextWindow` 时，用户那条消息先扣住，
-  串行跑四步：
-  1. 注入一轮 `prompt`：「更新当前 Plan 的 `spec.md` 与 note（进度、证据、下一步）」，等这一轮结束；
-  2. `compactNow(agent, signal)`：引擎内部自己 `sessions.flush`，写 `compaction/start|summary|end`
-     与一条 `compact-checkpoint` 替换消息；手动路径只保留最后一个 surface 节点，其余全部摘要化；
-  3. 再注入一轮：「读取 `spec.md` 与 `notes_index.md`，然后执行 `nano_flow_check`」，等这一轮结束；
-  4. 放行用户原来那条消息。
-     注入走的是包装前的真实 `prompt`（换一个新 `requestId`），所以不会再进本闸门，也不改写用户原文。
-     会话 id 与日志都不变，子 agent、后台 job 与 Plan 绑定原样存活，客户端不需要跟随跳转。
-- 「这一轮跑完了」由宿主半的 seam 判定：`src/index.ts` 订阅 `session/event`，等该会话下一个
-  `turn/end`（10 分钟超时）。缺这个 seam、缺 `agents` 服务、或预设里没有 `compaction` 引擎时，
-  轮转不介入、原样放行（与「缺 tokenMeter 就放行」同风格）。
-- 失败策略：第 1、3 步抛错或超时只 warn，继续往下；第 2 步抛 `ManualCompactionError`
-  （如 `busy` —— agent 不在 idle 或会话有开着的 turn）同样只 warn，然后照常放行用户消息。
-  等待空闲超过 10 分钟或关闭开关时，停止后续注入，按接收顺序转交原消息。已交给宿主执行的维护轮无法撤回。
-- 两道闸：只在上一轮已 `turn/end` 后才动手（手动压缩要求 idle）；一次轮转之后要产出过新的
-  assistant 消息才允许再次轮转，避免压缩空转时每条消息都多跑两轮注入。轮转只能自动触发，
-  没有手动命令。
+  没有 `/compact` 命令，也不按步或按模型切换自动压缩。自动轮转到点后调用一次
+  `compactNow(agent, signal)`，由宿主的压缩引擎摘要旧历史 —— 插件自己不再维护上下文。
+- 轮转挂在**宿主半**并监听压力：订阅 `sessionProjections.onChanged` 的 `contextPressure` 更新，
+  只处理主会话（非 subagent、`delegationDepth` 为 0）、实际组合预设为 `nano-flow`、有活体 agent
+  且具备 `compaction.compactNow` 的会话。组合预设优先取 `composedPreset(agent.ctx)`，取不到再扫
+  日志里最后一条 `agent-preset/selected` / header。压力优先取投影的 `projectedTokens`，缺失时取
+  `pressureTokens`（再缺时退回 `tokenMeter.contextPressure`），达到 `rotateAt × contextWindow`
+  即越线登记，**不再等用户发下一条消息**。挂载后先扫描一次当前 live sessions；面板保存设置触发订阅，
+  复查全部 live sessions（调低阈值立即生效）。阈值与默认值仍在工具栏面板维护，无手动轮转命令。
+  agent 或预设暂时不匹配时不写锁存，后续仍高压的事件可再次尝试；只有确定缺压缩服务时按高压期去重告警一次。
+- 越线后的流程（同一会话、同一活体 agent，日志不换）：
+  1. 立即为会话登记 `pending` 并锁存；不取消、不打断正在执行的 turn。先等 `agent.whenIdle()`
+     （10 分钟超时，含此前已入队的消息）到空闲，再经包装前的真实 `prompt` 注入一轮
+     「更新当前 Plan 的 `spec.md` 与 note（进度、证据、下一步）」，等这一轮 `turn/end`（10 分钟超时）；
+  2. 等 agent 空闲后 `compactNow(agent, signal)`：引擎内部自己 `sessions.flush`，写
+     `compaction/start|summary|end` 与一条 `compact-checkpoint` 替换消息；手动路径只保留最后一个
+     surface 节点，其余全部摘要化；
+  3. 再注入一轮：「读取 `spec.md` 与 `notes_index.md`，然后执行 `nano_flow_check`」，等它结束；
+  4. 按 FIFO 放行轮转期间暂存的同会话用户 queue 请求。自动路径没有原始用户请求要补投。
+     注入都换新 `requestId`、直接走原 `prompt`，不再进暂存闸门，也不改写用户原文。
+- 暂存规则：从登记起到达的同会话 `queue` 请求在轮转收尾前保持未决，**不提前回 `accepted`**。调用方
+  `AbortSignal` 在入队前与等待中都生效：已中止直接拒绝；等待中取消会移出 FIFO 并拒绝原 Promise，之后
+  不再投递。轮转收尾用各调用者原来的 receiver 身份与原信号调用真实 `prompt` 交给宿主准入，以宿主
+  成功/失败/拒绝结果结算各自的原 Promise；宿主拒绝会原样拒绝调用方并 `warn`。`steer` 不暂存，其他会话、
+  子 agent 与后台 job 不受影响。这些消息不承担触发或压力判断；轮转前已经进入宿主 inbox 的消息会先
+  自然跑完，再由轮转接管。
+- 防重入：确认目标后登记 `pending` 并按存活会话对象写入高水位锁存（`WeakSet`，不设淘汰容量）；轮转期间
+  即使压缩把压力降下来也不提前解锁。收尾时读当前压力：仍高就保持该会话锁存，低于阈值才清理；之后要观测到
+  回落到阈值以下，下一次越线才会再触发。这样压缩无效时不会每条消息/每个事件反复注入，其他会话也不会挤掉它。
+- 失败策略：检查点与恢复轮抛错、拒绝或超时只 `warn`，继续往下；压缩异常只 `warn`，收尾仍结算暂存
+  请求。等待空闲超时或关闭开关时停止后续注入，并按接收顺序把仍有效的暂存请求交宿主准入；已交给宿主
+  执行的维护轮无法撤回。缺 `sessionController`、`sessionProjections.onChanged`、token 读数或 `subscribe` 时整段不挂载。
 - 轮转不写在预设行里：预设行读不到 `ctx.agent`（cordis 对服务属性做 inject 守卫），而根插件
-  又不能声明 `agent` 依赖（根上下文里没有 agent），因此由宿主半通过 `ctx.inject(["sessionController", "sessions", "tokenMeter"])` 挂载，异常统一走 `ctx.logger.warn`。
+  又不能声明 `agent` 依赖（根上下文里没有 agent），因此由宿主半通过 `ctx.inject(["sessionController", "sessions", "tokenMeter", "sessionProjections"])` 挂载，异常统一走 `ctx.logger.warn`。
 - `src/nano-flow/documents/` 是唯一校验与索引生成实现，`nano_flow_check` 在进程内直接调用
   `checkWorkspace` 并读取当前设置（`runtime.limits()`），不再拉起子进程脚本。
 
@@ -220,11 +229,11 @@ metadata:
 4. 在空工作区让模型建 domain、plan、note：出现 `CONTEXT-MAP.md`、域文档骨架、`GUIDE.md` 空模板、
    `spec.md`、`notes_index.md`；`nano_flow_check` 通过并列出更新的索引。
 5. 打开 toolkit 面板的"Nano Flow 设置"，改一个上限并保存；重启后值保持，下一次 check 生效。
-6. 把轮转阈值调到很低（如 0.05），再发一条排队消息：用户那条消息先被扣住，会话里先跑一轮
-   「更新 spec 与 note」，随后日志多出 `compaction/start|summary|end` 与一条 `compact-checkpoint`
-   替换消息，再跑一轮「读回 spec 与 `notes_index.md` 并执行 `nano_flow_check`」，最后才轮到用户
-   消息；会话 id 不变、GUI 历史仍在，下一条请求的 `usage.totalTokens` 回落；轮转前起的子 agent
-   与后台 job 仍存活。
+6. 把轮转阈值调到很低（如 0.05）并正常对话：压力在轮转中越线即自动登记，当前 turn 与已入队消息
+   自然结束后（不被打断）先跑一轮「更新 spec 与 note」，随后日志多出 `compaction/start|summary|end`
+   与一条 `compact-checkpoint` 替换消息，再跑一轮「读回 spec 与 `notes_index.md` 并执行 `nano_flow_check`」，
+   最后才放行登记后新到的排队消息；会话 id 不变、GUI 历史仍在，下一条请求的 `usage.totalTokens` 回落；
+   轮转前起的子 agent 与后台 job 仍存活。
 7. 把一条 note 置 `blocked` 但不写 `reason`：`nano_flow_check` 报"缺少 reason"；补上后通过，
    spec 的状态与 `## 追踪 Note` 自动更新。
 8. 在 nano-flow 会话里改一条未完成 note 的 `status`：输入框上方的 Note 面板默认展开、5s 内更新；
