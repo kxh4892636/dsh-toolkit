@@ -120,8 +120,10 @@ describe("分层依赖", () => {
       expect(bundle).not.toMatch(/require\(["']node:/u);
       const allowedExternal = new Set([
         "react",
+        "react/jsx-runtime",
         "react-dom",
-        "@deepseek-ai/dsh-client-ui-primitives",
+        "react-dom/client",
+        "@deepseek-ai/dsh-client-ui-primitives/client",
       ]);
       const externalReqs = [...bundle.matchAll(/require\((["'])([^"']+)\1\)/g)].map((m) => m[2]!);
       for (const req of externalReqs) {

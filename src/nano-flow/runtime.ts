@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import type { ToolDefinition as HostTool } from "@deepseek-ai/dsh-tools";
+
 import { DEFAULT_NANO_FLOW_SETTINGS, type NanoFlowSettings } from "../contract.js";
 import { NANO_FLOW_SERVICE, serviceOf, type ToolkitNanoFlowFacade } from "../host/services.js";
 import { isRecord } from "../shared/guards.js";
@@ -13,10 +15,7 @@ export type NanoFlowConfig = {
 };
 export type ToolCallContext = { readonly cwd?: string; readonly sessionId?: string };
 export type WarnLogger = { warn(message: string): void };
-export interface ToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly parameters: Record<string, unknown>;
+export interface ToolDefinition extends Pick<HostTool, "name" | "description" | "parameters"> {
   execute(args: unknown, ctx?: ToolCallContext): Promise<string> | string;
 }
 export interface ToolRuntime {

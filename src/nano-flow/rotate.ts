@@ -1,3 +1,4 @@
+import { getPropertyDescriptor } from "@deepseek-ai/cordis";
 import { randomUUID } from "node:crypto";
 
 import { NANO_FLOW_PRESET_ID, type NanoFlowSettings } from "../contract.js";
@@ -21,7 +22,8 @@ export interface RotationSession {
     readonly delegationDepth?: number;
     readonly agentPreset?: string;
   };
-  snapshotEvents?(): readonly EventSnap[];
+  readonly inheritedEventCount?: number;
+  snapshotEvents?(fromSeq?: number): readonly EventSnap[];
 }
 type PromptFn = (req: Rec, sig: AbortSignal) => Promise<{ accepted: boolean }>;
 type Sub = (listener: (session: unknown, event: unknown) => void) => () => void;
@@ -69,7 +71,7 @@ const scanEvents = (s: RotationSession, anchor?: number) => {
   let lastTurn: number | undefined;
   let maxSeq: number | undefined;
   let preset = s.header?.agentPreset;
-  for (const e of tryOr(() => s.snapshotEvents?.()) ?? []) {
+  for (const e of tryOr(() => s.snapshotEvents?.(s.inheritedEventCount)) ?? []) {
     if (typeof e.seq === "number") maxSeq = Math.max(maxSeq ?? -Infinity, e.seq);
     if (
       e.type === "agent-preset/selected" &&
@@ -93,72 +95,147 @@ const scanEvents = (s: RotationSession, anchor?: number) => {
   return { preset, closed: !open, advanced, lastTurn, maxSeq };
 };
 
+const interruptible = async <T>(
+  task: Promise<T>,
+  signal: AbortSignal,
+  idle = false,
+): Promise<T> => {
+  let cleanup!: () => void;
+  const result = new Promise<T>((resolve, reject) => {
+    const abort = (): void => reject(signal.reason);
+    const timer = idle
+      ? setTimeout(() => reject(new Error("agent idle timeout")), TURN_WAIT_MS)
+      : undefined;
+    cleanup = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    task.then(resolve, reject);
+  });
+  try {
+    return await result;
+  } finally {
+    cleanup();
+  }
+};
+
+type Delivery = { req: Rec; orig: PromptFn };
+
 type RotationDeps = {
-  readonly pending: Map<string, Rec[]>;
+  readonly signal: AbortSignal;
+  readonly pending: Map<string, Delivery[]>;
   readonly rotatedAt: Map<string, number>;
-  readonly orig: PromptFn;
   readonly wait: WaitFn;
   readonly warn: (m: string) => void;
 };
 
 const runRotation = async (
   s: RotationSession,
-  req: Rec,
+  { req, orig }: Delivery,
   agent: unknown,
   comp: Compaction,
   deps: RotationDeps,
 ): Promise<void> => {
-  const { pending, rotatedAt, orig, wait, warn } = deps;
+  const { pending, rotatedAt, wait, warn, signal } = deps;
   const detached = new AbortController().signal;
   const inject = async (text: string, stage: string): Promise<boolean> => {
+    if (signal.aborted) return false;
     const gate = new AbortController();
     const settled = wait(
       s.id,
-      AbortSignal.any([detached, gate.signal]),
+      AbortSignal.any([signal, gate.signal]),
       TURN_WAIT_MS,
       scanEvents(s).lastTurn,
     );
     settled.catch(() => {});
     try {
-      const res = await orig(
-        { ...req, requestId: randomUUID(), content: [{ type: "text", text }] },
-        detached,
+      const res = await interruptible(
+        orig({ ...req, requestId: randomUUID(), content: [{ type: "text", text }] }, signal),
+        signal,
       );
       if (res.accepted === false) throw new Error("turn was not accepted");
       await settled;
       return true;
     } catch (err) {
       gate.abort();
-      warn(`nano-flow: rotation ${stage} turn failed: ${describeError(err)}`);
+      if (!signal.aborted) warn(`nano-flow: rotation ${stage} turn failed: ${describeError(err)}`);
       return false;
     }
   };
-  const release = async (item: Rec): Promise<void> => {
+  const release = async (item: Delivery): Promise<void> => {
     try {
-      await orig(item, detached);
+      await item.orig(item.req, detached);
     } catch (err) {
       warn(`nano-flow: rotation release failed: ${describeError(err)}`);
     }
   };
   try {
     if (await inject(PRE_PROMPT, "pre-compact")) {
-      await comp.compactNow(agent, detached).catch((err: unknown) => {
+      try {
+        // turn/end 先于 agent 退出运行态，compactNow 只接受空闲 agent。
+        if (signal.aborted) return;
+        if (hasMethod<{ whenIdle(): Promise<void> }>(agent, "whenIdle")) {
+          try {
+            await interruptible(agent.whenIdle(), signal, true);
+          } catch (err) {
+            if (!signal.aborted)
+              warn(`nano-flow: rotation idle wait failed: ${describeError(err)}`);
+            return;
+          }
+        }
+        if (signal.aborted) return;
+        await interruptible(comp.compactNow(agent, signal), signal);
+      } catch (err) {
+        if (signal.aborted) return;
         const c =
           isRecord(err) && typeof err["code"] === "string" && err["code"]
             ? ` (${err["code"]})`
             : "";
         warn(`nano-flow: rotation compaction failed${c}: ${describeError(err)}`);
-      });
+      }
     }
     await inject(POST_PROMPT, "post-compact");
   } finally {
-    await release(req);
+    await release({ req, orig });
     const queue = pending.get(s.id);
     while (queue && queue.length > 0) await release(queue.shift()!);
     pending.delete(s.id);
     const { maxSeq } = scanEvents(s);
     if (maxSeq !== undefined) setBounded(rotatedAt, s.id, maxSeq, MAX_ROTATED_AT);
   }
+};
+
+const pressureCheck = (services: { get(k: string): unknown }) => {
+  type Pressure = { pressureTokens?: number; contextWindow?: number };
+  const meter = serviceOf<{ contextPressure(s: RotationSession): Pressure }>(
+    services,
+    "tokenMeter",
+  );
+  const projections = serviceOf<{
+    getProjections(
+      s: RotationSession,
+      keys: string[],
+    ): {
+      values: { contextPressure?: Pressure & { projectedTokens?: number } };
+    };
+  }>(services, "sessionProjections");
+
+  if (!meter) return undefined;
+  return (s: RotationSession, threshold: number): boolean => {
+    const view = tryOr(
+      () => projections?.getProjections(s, ["contextPressure"]).values.contextPressure,
+    );
+    const p = view ?? tryOr(() => meter.contextPressure(s));
+    const used = view?.projectedTokens ?? p?.pressureTokens;
+    return (
+      used !== undefined &&
+      typeof p?.contextWindow === "number" &&
+      p.contextWindow > 0 &&
+      used >= p.contextWindow * threshold
+    );
+  };
 };
 
 // O(1) 压力快路径 + 4 步后台脱手轮转。
@@ -173,62 +250,78 @@ export const attachRotation = (opts: {
   const { services, logger, settings, sessionOf } = opts;
   const svc = <T>(k: string): T | undefined => serviceOf<T>(services, k);
   const ctrl = svc<{ prompt: PromptFn }>("sessionController");
-  const meter = svc<{ contextPressure(s: RotationSession): Record<string, number | undefined> }>(
-    "tokenMeter",
-  );
+  const highPressure = pressureCheck(services);
   const wait = opts.subscribe ? createWaitForTurnEnd(opts.subscribe) : undefined;
-  if (!ctrl || typeof ctrl.prompt !== "function" || !meter || !wait) return () => {};
+  if (!ctrl || typeof ctrl.prompt !== "function" || !highPressure || !wait) return () => {};
   const presetId = opts.presetId ?? NANO_FLOW_PRESET_ID;
-  const prev = ctrl.prompt;
-  const orig = ctrl.prompt.bind(ctrl);
-  const pending = new Map<string, Rec[]>();
+  const lifetime = new AbortController();
+  const prev = Object.getOwnPropertyDescriptor(ctrl, "prompt");
+  const original: PromptFn = getPropertyDescriptor(ctrl, "prompt")?.value;
+  if (typeof original !== "function") return () => {};
+  const pending = new Map<string, Delivery[]>();
   const rotatedAt = new Map<string, number>();
-  const deps: RotationDeps = { pending, rotatedAt, orig, wait, warn: (m) => logger.warn(m) };
-
-  const wrapped: PromptFn = async (req, signal) => {
-    if (req["mode"] !== "queue" || typeof req["sessionId"] !== "string") return orig(req, signal);
-    const s = sessionOf(req["sessionId"]);
-    const h = s?.header ?? {};
-    if (!s || h.origin === "subagent" || (h.delegationDepth ?? 0) > 0) return orig(req, signal);
-    const queued = pending.get(s.id);
-    if (queued) {
-      queued.push(req);
-      return { accepted: true };
-    }
-    const p = meter.contextPressure(s);
-    const used = p["projectedTokens"] ?? p["pressureTokens"];
-    if (
-      used === undefined ||
-      !(typeof p["contextWindow"] === "number" && p["contextWindow"] > 0) ||
-      used < p["contextWindow"] * settings().rotateAt
-    )
-      return orig(req, signal);
-    const agent = svc<{ get(id: string): unknown }>("agents")?.get(s.id);
-    const presets = svc<{
-      composedPreset?(c: unknown): string | undefined;
-      serviceFor?(a: unknown, n: string): unknown;
-    }>("agentPresets");
-    const composed =
-      isRecord(agent) && agent["ctx"] !== undefined
-        ? tryOr(() => presets?.composedPreset?.(agent["ctx"])) || undefined
-        : undefined;
-    const ev = scanEvents(s, rotatedAt.get(s.id));
-    if ((composed ?? ev.preset) !== presetId || agent == null || !ev.closed || !ev.advanced)
-      return orig(req, signal);
-    const comp = tryOr(() => presets?.serviceFor?.(agent, "compaction"));
-    if (!hasMethod<Compaction>(comp, "compactNow")) {
-      logger.warn(
-        `nano-flow: rotation skipped for "${s.id}": this preset exposes no compaction service`,
-      );
-      return orig(req, signal);
-    }
-    pending.set(s.id, []);
-    void runRotation(s, req, agent, comp, deps);
-    return { accepted: true };
+  const deps: RotationDeps = {
+    signal: lifetime.signal,
+    pending,
+    rotatedAt,
+    wait,
+    warn: (m) => logger.warn(m),
   };
+
+  // RPC 的调用身份在接收者上，排队后仍须逐条保留。
+  const wrapped = new Proxy(original, {
+    apply: async (
+      target: PromptFn,
+      receiver: unknown,
+      [req, signal]: Parameters<PromptFn>,
+    ): ReturnType<PromptFn> => {
+      const orig = target.bind(receiver);
+      if (
+        lifetime.signal.aborted ||
+        req["mode"] !== "queue" ||
+        typeof req["sessionId"] !== "string"
+      )
+        return orig(req, signal);
+      const s = sessionOf(req["sessionId"]);
+      const h = s?.header ?? {};
+      if (!s || h.origin === "subagent" || (h.delegationDepth ?? 0) > 0) return orig(req, signal);
+      const queued = pending.get(s.id);
+      if (queued) {
+        queued.push({ req, orig });
+        return { accepted: true };
+      }
+      if (!highPressure(s, settings().rotateAt)) return orig(req, signal);
+      const agent = svc<{ get(id: string): unknown }>("agents")?.get(s.id);
+      const presets = svc<{
+        composedPreset?(c: unknown): string | undefined;
+        serviceFor?(a: unknown, n: string): unknown;
+      }>("agentPresets");
+      const composed =
+        isRecord(agent) && agent["ctx"] !== undefined
+          ? tryOr(() => presets?.composedPreset?.(agent["ctx"])) || undefined
+          : undefined;
+      const ev = scanEvents(s, rotatedAt.get(s.id));
+      if ((composed ?? ev.preset) !== presetId || agent == null || !ev.closed || !ev.advanced)
+        return orig(req, signal);
+      const comp = tryOr(() => presets?.serviceFor?.(agent, "compaction"));
+      if (!hasMethod<Compaction>(comp, "compactNow")) {
+        logger.warn(
+          `nano-flow: rotation skipped for "${s.id}": this preset exposes no compaction service`,
+        );
+        return orig(req, signal);
+      }
+      pending.set(s.id, []);
+      void runRotation(s, { req, orig }, agent, comp, deps);
+      return { accepted: true };
+    },
+  });
 
   ctrl.prompt = wrapped;
   return () => {
-    if (ctrl.prompt === wrapped) ctrl.prompt = prev;
+    lifetime.abort();
+    // Cordis 每次读取方法都生成新代理，只有属性描述符能识别原包装。
+    if (Object.getOwnPropertyDescriptor(ctrl, "prompt")?.value !== wrapped) return;
+    if (prev) Object.defineProperty(ctrl, "prompt", prev);
+    else Reflect.deleteProperty(ctrl, "prompt");
   };
 };

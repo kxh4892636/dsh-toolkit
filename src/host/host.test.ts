@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { Context } from "@deepseek-ai/cordis";
-import type * as DshSkill from "@deepseek-ai/dsh-skill";
+import { Context } from "@deepseek-ai/cordis";
+import * as DshSkill from "@deepseek-ai/dsh-skill";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import * as C from "../contract.js";
@@ -332,14 +332,22 @@ describe("host/store", () => {
 });
 
 describe("host/tools", () => {
-  it("isDshOfficeSkill 精确识别 dsh-office provider 与 bundled office/office-* 技能", () => {
+  it("真实技能服务经过 Cordis 代理后仍能撤销 Office 屏蔽", () => {
+    const ctx = new Context();
+    const skills = new DshSkill.SkillRegistry(ctx);
+    const keys = ["snapshot", "get", "list"];
+    const descriptors = () => keys.map((key) => Object.getOwnPropertyDescriptor(skills, key));
+    const before = descriptors();
+    const stop = installSkillMask(ctx, isDshOfficeSkill);
+    expect(descriptors()).not.toEqual(before);
+    stop();
+    expect(descriptors()).toEqual(before);
+  });
+  it("isDshOfficeSkill 仅屏蔽 dsh-office provider", () => {
     expect(
       isDshOfficeSkill(makeSkillSummary({ provider: DSH_OFFICE_PROVIDER, name: "anything" })),
     ).toBe(true);
-    expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "office" }))).toBe(true);
-    expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "office-docx" }))).toBe(
-      true,
-    );
+    expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "office" }))).toBe(false);
     expect(isDshOfficeSkill(makeSkillSummary({ source: "bundled", name: "officehelper" }))).toBe(
       false,
     );
@@ -349,23 +357,13 @@ describe("host/tools", () => {
     );
   });
 
-  it("installSkillMask: 缺服务告警、list 复用 snapshot 无双重过滤、get 前置拦截不调原 get、卸载还原 own 与原型方法", async () => {
-    // 1. 缺失 skills 或方法不完整时告警并返回空清理函数
+  it("installSkillMask: 缺服务报错、list 复用 snapshot 无双重过滤、get 前置拦截不调原 get、卸载还原 own 与原型方法", async () => {
     const warn = vi.fn();
-    const missingCtx = { get: () => undefined, logger: { warn } } as unknown as Context;
-    const noopDispose = installSkillMask(missingCtx, isDshOfficeSkill);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(() => noopDispose()).not.toThrow();
-
-    const incompleteCtx = {
-      get: () => ({ list: async () => [] }),
-      logger: { warn },
-    } as unknown as Context;
-    installSkillMask(incompleteCtx, isDshOfficeSkill);
-    expect(warn).toHaveBeenCalledTimes(2);
+    const missingCtx = { get: () => undefined } as unknown as Context;
+    expect(() => installSkillMask(missingCtx, isDshOfficeSkill)).toThrow("skills service");
 
     // 2. own 属性服务：验证 list() 复用 snapshot、get() 前置拦截、snapshot 失败回落与卸载还原
-    const officeSkill = makeSkillSummary({ provider: DSH_OFFICE_PROVIDER, name: "office-xlsx" });
+    const officeSkill = makeSkillSummary({ provider: DSH_OFFICE_PROVIDER, name: "office" });
     const normalSkill = makeSkillSummary({ provider: "custom", name: "code-spec" });
     const hiddenOffice = makeSkillDef({ provider: DSH_OFFICE_PROVIDER, name: "sneaky-office" });
     const normalDef = makeSkillDef({ provider: "custom", name: "code-spec" });
@@ -400,7 +398,7 @@ describe("host/tools", () => {
     expect(snap).toEqual({ skills: [normalSkill], revision: 7 });
 
     // get() 对 snapshot 中被屏蔽的 office 技能前置拦截，完全不调用原 get
-    expect(await ownSvc.get("office-xlsx")).toBeUndefined();
+    expect(await ownSvc.get("office")).toBeUndefined();
     expect(origGet).not.toHaveBeenCalled();
 
     // get() 对未屏蔽技能放行
@@ -434,7 +432,7 @@ describe("host/tools", () => {
         return { skills: [officeSkill, normalSkill] };
       }
       async get(this: void, n: string) {
-        return n === "office-xlsx" ? makeSkillDef(officeSkill) : normalDef;
+        return n === "office" ? makeSkillDef(officeSkill) : normalDef;
       }
     }
     const protoSvc = new ProtoSkillsService();
@@ -446,7 +444,7 @@ describe("host/tools", () => {
     expect(Object.hasOwn(protoSvc, "get")).toBe(false);
     const uninstallProto = installSkillMask(protoCtx, isDshOfficeSkill);
     expect(Object.hasOwn(protoSvc, "get")).toBe(true);
-    expect(await protoSvc.get("office-xlsx")).toBeUndefined();
+    expect(await protoSvc.get("office")).toBeUndefined();
 
     uninstallProto();
     expect(Object.hasOwn(protoSvc, "list")).toBe(false);
@@ -549,6 +547,7 @@ describe("host/tools", () => {
     failApply = true;
     await ctrl.setEnabled("t2", false);
     await ctrl.setEnabled("t2", true);
+    expect((await ctrl.list())[1]).toMatchObject({ status: "failed", error: "apply boom" });
     expect(warnings.at(-1)).toContain('tool "t2" failed to apply: apply boom');
 
     // dispose 抛错时记告警不崩溃
@@ -587,7 +586,7 @@ describe("host/tools", () => {
       defaultEnabled: false,
       apply: () => {
         events.push("apply:a");
-        return () => events.push("dispose:a");
+        return () => void events.push("dispose:a");
       },
     };
     const ctrl = createToolkitController({
@@ -605,7 +604,7 @@ describe("host/tools", () => {
 
     expect(resOn[0]?.enabled).toBe(true);
     expect(resOff[0]?.enabled).toBe(false);
-    expect(ctrl.list()[0]?.enabled).toBe(false);
+    expect((await ctrl.list())[0]?.enabled).toBe(false);
     expect(store.snapshot().tools["a"]).toBe(false);
     expect(events).toEqual(["apply:a", "dispose:a"]);
     await ctrl.dispose();
@@ -674,81 +673,56 @@ describe("host/tools", () => {
     await Promise.resolve();
     expect(invalidate).toHaveBeenCalledTimes(2);
 
-    stopNested();
+    observedHandler!({ displayPath: join(dir, "SKILL.md") }, undefined, { name: "apply_patch" });
+    await Promise.resolve();
+    expect(invalidate).toHaveBeenCalledTimes(3);
+    await stopNested();
     expect(unsubObserved).toHaveBeenCalledTimes(1);
     expect(unregProvider).toHaveBeenCalledTimes(1);
 
     // 2. createOfficeSkillsTool
     const officeTool = createOfficeSkillsTool();
     expect(officeTool.id).toBe(C.TOOL_IDS.officeSkills);
-    const officeWarn = vi.fn();
-    const stopOffice = officeTool.apply({
-      get: () => undefined,
-      logger: { warn: officeWarn },
-    } as unknown as Context);
-    expect(officeWarn).toHaveBeenCalledTimes(1);
-    stopOffice();
+    expect(() => officeTool.apply({ get: () => undefined } as unknown as Context)).toThrow(
+      "skills service",
+    );
+  });
 
-    // 3. createNanoFlowTool：正常注册卸载、延迟完成自动清理与注册失败告警
-    const nfTool = createNanoFlowTool({ entryUrl: "file:///tmp/index.mjs" });
-    expect(nfTool.id).toBe(C.TOOL_IDS.nanoFlow);
+  it("预设注册期间关闭时只注销一次且不再启动会话监听", async () => {
+    const ctx = new Context();
+    const gate = deferred<() => Promise<void>>();
+    const register = vi.fn(() => gate.promise);
+    ctx.provide("agentPresets", { register });
+    const attach = vi.fn();
+    const tool = createNanoFlowTool({ entryUrl: "file:///tmp/index.mjs", attach });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    const closing = stop();
+    const unregister = vi.fn(async () => {});
+    gate.resolve(unregister);
+    await closing;
+    expect(unregister).toHaveBeenCalledOnce();
+    expect(attach).not.toHaveBeenCalled();
+  });
 
-    // 3a. 正常注册并在 dispose 时调用 unreg 与 inj.dispose
-    const unregPreset = vi.fn(async () => {});
-    const injDispose = vi.fn(async () => {});
-    const nfCtx1 = {
-      logger: { warn: vi.fn() },
-      inject: (_deps: string[], fn: (c: Context) => void) => {
-        fn({
-          get: (k: string) =>
-            k === "agentPresets" ? { register: async () => unregPreset } : undefined,
-        } as unknown as Context);
-        return { dispose: injDispose };
-      },
-    } as unknown as Context;
-
-    const stopNf1 = nfTool.apply(nfCtx1);
-    await Promise.resolve();
-    stopNf1();
-    expect(injDispose).toHaveBeenCalledTimes(1);
-    expect(unregPreset).toHaveBeenCalledTimes(1);
-
-    // 3b. dispose 发生在 register 完成之前时，resolve 后自动调用返回的 unreg
-    const lateGate = deferred<() => Promise<void>>();
-    const lateUnreg = vi.fn(async () => {
-      throw new Error("swallowed");
-    });
-    const nfCtx2 = {
-      logger: { warn: vi.fn() },
-      inject: (_deps: string[], fn: (c: Context) => void) => {
-        fn({
-          get: () => ({ register: () => lateGate.promise }),
-        } as unknown as Context);
-        return {};
-      },
-    } as unknown as Context;
-    const stopNf2 = nfTool.apply(nfCtx2);
-    stopNf2();
-    lateGate.resolve(lateUnreg);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(lateUnreg).toHaveBeenCalledTimes(1);
-
-    // 3c. register 失败记告警
-    const nfWarn = vi.fn();
-    const nfCtx3 = {
-      logger: { warn: nfWarn },
-      inject: (_deps: string[], fn: (c: Context) => void) => {
-        fn({
-          get: () => ({ register: () => Promise.reject(new Error("preset err")) }),
-        } as unknown as Context);
-        return {};
-      },
-    } as unknown as Context;
-    nfTool.apply(nfCtx3);
-    await vi.waitFor(() => {
-      expect(nfWarn).toHaveBeenCalledWith(expect.stringContaining("preset err"));
-    });
+  it("真实 Cordis 作用域支持预设诊断、释放和重新挂载", async () => {
+    const ctx = new Context();
+    const unregister = vi.fn(async () => {});
+    const list = vi.fn(async (): Promise<{ id: string; broken?: string }[]> => [
+      { id: C.NANO_FLOW_PRESET_ID },
+    ]);
+    ctx.provide("agentPresets", { register: async () => unregister, list });
+    const tool = createNanoFlowTool({ entryUrl: "file:///tmp/index.mjs" });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(async () => expect(await tool.health?.()).toEqual({ status: "active" }));
+    list.mockResolvedValueOnce([{ id: C.NANO_FLOW_PRESET_ID, broken: "missing package" }]);
+    expect(await tool.health?.()).toEqual({ status: "failed", error: "missing package" });
+    await stop();
+    expect(unregister).toHaveBeenCalledTimes(1);
+    const again = tool.apply(ctx);
+    await vi.waitFor(async () => expect(await tool.health?.()).toEqual({ status: "active" }));
+    await again();
+    expect(unregister).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -775,11 +749,11 @@ describe("host/routes", () => {
       },
     };
     const tools: C.ToolkitToolInfo[] = [
-      { id: "nested-skill", title: "Nested", description: "d", enabled: false },
+      { id: "nested-skill", title: "Nested", description: "d", enabled: false, status: "disabled" },
     ];
     const warnings: string[] = [];
     const controller = {
-      list: () => tools,
+      list: async () => tools,
       initialize: async () => tools,
       setEnabled:
         overrides.setEnabled ??
@@ -811,7 +785,7 @@ describe("host/routes", () => {
     const setEnabled = vi.fn(async (id: string, enabled: boolean) => {
       if (id === "missing") throw new UnknownToolError(id);
       if (id === "boom") throw new Error("io failed");
-      return [{ id, title: "Nested", description: "d", enabled }];
+      return [{ id, title: "Nested", description: "d", enabled, status: "active" as const }];
     });
     const { call, warnings, stop, unregs } = setupRoutes({ setEnabled });
 
@@ -821,7 +795,15 @@ describe("host/routes", () => {
     expect(resGet.headers.get("cache-control")).toBe("no-store");
     expect(resGet.headers.get("content-type")).toContain("application/json");
     expect(await resGet.json()).toEqual({
-      tools: [{ id: "nested-skill", title: "Nested", description: "d", enabled: false }],
+      tools: [
+        {
+          id: "nested-skill",
+          title: "Nested",
+          description: "d",
+          enabled: false,
+          status: "disabled",
+        },
+      ],
     });
 
     // POST 正常
@@ -831,7 +813,9 @@ describe("host/routes", () => {
     });
     expect(resOk.status).toBe(200);
     expect(await resOk.json()).toEqual({
-      tools: [{ id: "nested-skill", title: "Nested", description: "d", enabled: true }],
+      tools: [
+        { id: "nested-skill", title: "Nested", description: "d", enabled: true, status: "active" },
+      ],
     });
 
     // POST 非法 JSON / 空体 -> 400

@@ -1,10 +1,13 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite-plus";
 
+import { TOOLKIT_CSS } from "./src/client/styles.js";
+
 const CLIENT_BANNER = [
   "// @kxh4892636/dsh-toolkit — browser half, wrapped for the DSH client module loader.",
   "window.__ModuleLoader__.load({",
   '  id: "@kxh4892636/dsh-toolkit",',
+  `  meta: () => ({ stylesheets: { "toolkit.css": { text: () => ${JSON.stringify(TOOLKIT_CSS)} } } }),`,
   "  factory: (require) => {",
   "    var module = { exports: {} };",
   "    var exports = module.exports;",
@@ -46,7 +49,13 @@ export default defineConfig({
       banner: { js: CLIENT_BANNER },
       footer: { js: CLIENT_FOOTER },
       deps: {
-        neverBundle: ["react", "react-dom", "@deepseek-ai/dsh-client-ui-primitives"],
+        neverBundle: [
+          "react",
+          "react/jsx-runtime",
+          "react-dom",
+          "react-dom/client",
+          "@deepseek-ai/dsh-client-ui-primitives/client",
+        ],
       },
     },
   ],
@@ -62,7 +71,7 @@ export default defineConfig({
   },
   test: {
     alias: {
-      "@deepseek-ai/dsh-client-ui-primitives": fileURLToPath(
+      "@deepseek-ai/dsh-client-ui-primitives/client": fileURLToPath(
         new URL("./src/client/test-primitives.ts", import.meta.url),
       ),
     },

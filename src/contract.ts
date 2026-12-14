@@ -4,6 +4,8 @@ export type ToolkitToolInfo = {
   readonly title: string;
   readonly description: string;
   readonly enabled: boolean;
+  readonly status: "disabled" | "starting" | "active" | "failed";
+  readonly error?: string;
 };
 export type ToolkitStateResponse = { readonly tools: readonly ToolkitToolInfo[] };
 export type ToolkitStateRequest = { readonly id: string; readonly enabled: boolean };

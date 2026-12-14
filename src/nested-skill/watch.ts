@@ -40,6 +40,24 @@ const mkOpts = (root: string, o: WatchOptions): ChokidarOptions => {
     },
   };
 };
+const observeChanges = (
+  watches: ReadonlyMap<string, FSWatcher>,
+  root: string,
+  w: FSWatcher,
+  failed: Map<string, number>,
+  queue: () => void,
+): void => {
+  for (const ev of WATCH_EVENTS)
+    w.on(ev, (p: string): void => {
+      if (watches.get(root) === w && (ev.endsWith("Dir") || basename(p) === "SKILL.md")) queue();
+    });
+  w.once("ready", (): void => {
+    if (watches.get(root) !== w) return;
+    failed.delete(root);
+    // ignoreInitial 会吞掉首次扫描到监听就绪之间的变更。
+    queue();
+  });
+};
 // 有界 LRU（上限 8 根）递归 watcher，后台非阻塞启动。
 export const createWatchManager = (
   logger: Logger,
@@ -79,9 +97,7 @@ export const createWatchManager = (
       return fail(e);
     }
     watches.set(root, w);
-    for (const ev of WATCH_EVENTS)
-      w.on(ev, (p: string) => (ev.endsWith("Dir") || basename(p) === "SKILL.md") && queue());
-    w.once("ready", () => watches.get(root) === w && failed.delete(root));
+    observeChanges(watches, root, w, failed, queue);
     w.on("error", (e: unknown) => {
       if (closing || watches.get(root) !== w) return;
       fail(e);
@@ -95,6 +111,8 @@ export const createWatchManager = (
       if (closing) return true;
       const wanted = new Set(roots.map((r) => resolve(r.path)));
       const [changed, now] = [!sameRoots(wanted, active), Date.now()];
+      // 禁用磁盘监听时，上一目录离开活动集合后无法再收到宿主编辑。
+      if (opts.watch === false && changed && active.size > 0) queue();
       active.clear();
       let ok = true;
       for (const r of wanted) {
@@ -107,13 +125,19 @@ export const createWatchManager = (
         else if (shouldRetry(failedAt, changed, now) && !start(r)) ok = false;
       }
       for (const r of failed.keys()) if (!wanted.has(r)) failed.delete(r);
-      for (const r of watches.keys()) if (watches.size > 8 && !wanted.has(r)) drop(r);
+      for (const r of watches.keys()) {
+        if (watches.size <= 8) break;
+        if (!wanted.has(r)) {
+          drop(r);
+          queue();
+        }
+      }
       return ok;
     },
     observeHostMutation: (p: string): void => {
       if (closing || basename(p) !== "SKILL.md") return;
       const abs = resolve(p);
-      for (const r of active)
+      for (const r of new Set([...active, ...watches.keys()]))
         if (inside(r, abs)) {
           if (failed.has(r)) failed.set(r, -Infinity);
           return queue();

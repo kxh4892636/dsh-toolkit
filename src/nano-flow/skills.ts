@@ -9,6 +9,7 @@ import type {
 } from "@deepseek-ai/dsh-skill";
 
 import { parseSkillText } from "../nested-skill/parse.js";
+import { isRecord } from "../shared/guards.js";
 
 // 优先级略高于项目 .agents/skills（201）；仅缓存非空目录，读失败或为空时清理以便重试。
 const RANK = 200;
@@ -73,7 +74,7 @@ export const createAssetSkillProvider = (skillsDir: string): SkillProvider => {
     list: async (o: SkillLookupOptions): Promise<readonly SkillCandidate[]> =>
       o.signal?.aborted ? [] : await catalog().then((c) => (o.signal?.aborted ? [] : c.candidates)),
     get: async (c: SkillCandidate, o: SkillLookupOptions): Promise<SkillDefinition | undefined> => {
-      const file = (c.locator as { file?: unknown } | undefined)?.file;
+      const file = isRecord(c.locator) ? c.locator["file"] : undefined;
       if (o.signal?.aborted || typeof file !== "string") return undefined;
       const content = (await catalog()).contents.get(file);
       if (o.signal?.aborted || content === undefined) return undefined;

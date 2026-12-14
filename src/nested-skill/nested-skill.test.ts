@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -212,7 +212,27 @@ describe("nested-skill/parse", () => {
 });
 
 describe("nested-skill/provider", () => {
-  it("nodeHostFs 支持目录/文件/文件软链、跳过目录软链与悬空软链，readHead 区分截断", async () => {
+  it("nodeHostFs 支持文件软链并跳过悬空软链", async ({ skip }) => {
+    const root = await makeTempDir("dsh-ns-link-");
+    const sub = join(root, "sub");
+    await mkdir(sub);
+    const realFile = join(root, "real.md");
+    await writeFile(realFile, "short");
+    try {
+      await symlink(realFile, join(sub, "file-link.md"));
+    } catch (error) {
+      if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM")
+        skip("Windows 当前账户没有创建文件软链的权限");
+      throw error;
+    }
+    await symlink(join(root, "does-not-exist"), join(sub, "broken-link"));
+    const entries = await nodeHostFs.listDir(sub);
+    expect(entries.map((e) => [e.name, e.kind])).toEqual([["file-link.md", "file"]]);
+    expect(entries[0]?.size).toBe(5);
+    expect(typeof entries[0]?.mtimeMs).toBe("number");
+  });
+
+  it("nodeHostFs 支持目录/文件、跳过目录软链，readHead 区分截断", async () => {
     const root = await makeTempDir("dsh-ns-fs-");
     const sub = join(root, "sub");
     const targetDir = join(root, "ext-dir");
@@ -224,14 +244,8 @@ describe("nested-skill/provider", () => {
     const largeFile = join(root, "large.md");
     await writeFile(largeFile, "x".repeat(5000), "utf8");
 
-    await symlink(realFile, join(sub, "file-link.md"));
-    await symlink(targetDir, join(sub, "dir-link"));
-    await symlink(join(root, "does-not-exist"), join(sub, "broken-link"));
-
-    const entries = await nodeHostFs.listDir(sub);
-    expect(entries.map((e) => [e.name, e.kind])).toEqual([["file-link.md", "file"]]);
-    expect(entries[0]?.size).toBe(5);
-    expect(typeof entries[0]?.mtimeMs).toBe("number");
+    await symlink(targetDir, join(sub, "dir-link"), "junction");
+    expect(await nodeHostFs.listDir(sub)).toEqual([]);
 
     // 缺失目录返回空数组，缺失文件 readText / statFile / readHead 返回 undefined
     expect(await nodeHostFs.listDir(join(root, "missing"))).toEqual([]);
@@ -292,7 +306,7 @@ describe("nested-skill/provider", () => {
     await expect(adapter.exists("/perm")).rejects.toThrow("denied");
   });
 
-  it("createNestedSkillProvider: 根发现 rank、排除隐藏与 excludedDirs、跳过一层 skills/<name>、目录/文件软链与 get", async () => {
+  it("createNestedSkillProvider: 根发现 rank、排除隐藏与 excludedDirs、跳过一层 skills/<name>、目录软链、文件链接与 get", async () => {
     const base = await makeTempDir("dsh-ns-prov-");
     const repo = join(base, "repo");
     const cwd = join(repo, "packages", "app");
@@ -328,13 +342,14 @@ describe("nested-skill/provider", () => {
     // - 无效 SKILL.md 静默跳过
     await writeFile(join(projAgents, "domains", "SKILL.md"), "not valid skill");
 
-    // 软链测试：目录软链跳过，文件软链允许
+    // Windows 用无需管理员权限的文件硬链接与目录联接。
     const linkedSkillFile = join(extTarget, "real-skill.md");
     await writeFile(linkedSkillFile, skillMd("linked-file-skill", "symlinked", "symlink body"));
     await writeFile(join(extTarget, "SKILL.md"), skillMd("skip-dir-symlink"));
     await mkdir(join(projAgents, "linked-holder"), { recursive: true });
-    await symlink(linkedSkillFile, join(projAgents, "linked-holder", "SKILL.md"));
-    await symlink(extTarget, join(projAgents, "dir-symlink"));
+    const linkFile = process.platform === "win32" ? link : symlink;
+    await linkFile(linkedSkillFile, join(projAgents, "linked-holder", "SKILL.md"));
+    await symlink(extTarget, join(projAgents, "dir-symlink"), "junction");
 
     // user-agents (rank 501) & custom (rank 301)
     await writeFile(join(userHome, "SKILL.md"), skillMd("user-skill"));
@@ -463,7 +478,11 @@ describe("nested-skill/provider", () => {
     expect(first.candidates.map((c) => c.name).sort()).toEqual(["cached-skill", "long-fm"]);
     expect(readHead).toHaveBeenCalledTimes(4);
     expect(readText).toHaveBeenCalledTimes(1);
-    expect(readText).toHaveBeenCalledWith("/fake-root/long/SKILL.md", undefined);
+    expect(readText).toHaveBeenCalledWith(
+      "/fake-root/long/SKILL.md",
+      undefined,
+      expect.any(AbortSignal),
+    );
 
     // 二次 list：mtimeMs 与 size 未变，cached/long/nonfm 命中缓存不再调 readHead（仅 vanish 未缓存再调 1 次）
     readHead.mockClear();

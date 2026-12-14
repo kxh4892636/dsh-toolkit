@@ -1,8 +1,7 @@
 import React, { useEffect, useRef, useState, type ReactElement } from "react";
-import * as UI from "@deepseek-ai/dsh-client-ui-primitives";
+import * as UI from "@deepseek-ai/dsh-client-ui-primitives/client";
 import * as C from "../contract.js";
 import * as api from "./api.js";
-import { ensureToolkitStyles } from "./styles.js";
 const { Button: Btn, Input, Switch, Tooltip } = UI;
 const Rst = UI.IconRefreshOutlineRegular;
 const Chev = UI.IconChevronDownOutlineRegular;
@@ -117,6 +116,12 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
     </div>
   );
 };
+const STATUS_LABEL: Record<C.ToolkitToolInfo["status"], string> = {
+  disabled: "已停用",
+  starting: "启动中",
+  active: "运行中",
+  failed: "启动失败",
+};
 const renderTool = (
   t: C.ToolkitToolInfo,
   busy: boolean,
@@ -151,6 +156,10 @@ const renderTool = (
         </span>
       </div>
       <p className="dshtk-row-hint">{t.description}</p>
+      <div role="status" className={t.status === "failed" ? "dshtk-notice" : "dshtk-row-hint"}>
+        {STATUS_LABEL[t.status]}
+        {t.error && ` · ${t.error}`}
+      </div>
       {show && open && (
         <div className="dshtk-settings-popover" role="group" aria-label="Nano Flow 上限">
           <NanoFlowSettingsForm onClose={onOpen} />
@@ -158,6 +167,28 @@ const renderTool = (
       )}
     </li>
   );
+};
+const useStartingTools = (st: PanelSt, set: (patch: Partial<PanelSt>) => void): void => {
+  useEffect(() => {
+    if (st.pending.size || !st.tools.some((tool) => tool.status === "starting")) return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async (): Promise<void> => {
+      try {
+        const tools = await api.fetchToolkitState(ctrl.signal);
+        if (!ctrl.signal.aborted) set({ tools, error: "" });
+      } catch (error) {
+        if (ctrl.signal.aborted) return;
+        set({ error: errOf(error) });
+        timer = setTimeout(refresh, 3_000);
+      }
+    };
+    timer = setTimeout(refresh, 1_000);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [st.pending, st.tools]);
 };
 interface ToolkitPanelProps {}
 export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
@@ -172,6 +203,7 @@ export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
   }));
   const ref = useRef({ seq: 0, applied: 0, ctrls: new Set<AbortController>() });
   const set = (p: Partial<PanelSt>): void => setSt((s) => ({ ...s, ...p }));
+  useStartingTools(st, set);
   const mark = (id: string, on: boolean): void =>
     setSt((s) => ({
       ...s,
@@ -206,7 +238,6 @@ export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
       .finally(() => (ref.current.ctrls.delete(ctrl), !ctrl.signal.aborted && mark(t.id, false)));
   };
   const toggleOpen = (): void => setSt((s) => ({ ...s, open: !s.open }));
-  ensureToolkitStyles();
   return (
     <div className="dshtk-panel">
       <div className="dshtk-section">

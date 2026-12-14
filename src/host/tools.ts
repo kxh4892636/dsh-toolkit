@@ -1,7 +1,8 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type * as DshSkill from "@deepseek-ai/dsh-skill";
+import type { AgentPresetRegistry } from "@deepseek-ai/dsh-agent-preset-registry";
 import { TOOL_IDS, type ToolkitToolInfo } from "../contract.js";
-import { createNanoFlowPreset, type PresetDefinitionLike } from "../nano-flow/preset.js";
+import { createNanoFlowPreset } from "../nano-flow/preset.js";
 import * as Nested from "../nested-skill/provider.js";
 import { describeError, isRecord } from "../shared/guards.js";
 import { hasMethod, serviceOf } from "./services.js";
@@ -10,15 +11,9 @@ export const DSH_OFFICE_PROVIDER = "dsh-office";
 const KEYS = ["list", "snapshot", "get"] as const;
 type Opts = DshSkill.SkillViewOptions;
 type Infos = readonly ToolkitToolInfo[];
-type Unreg = () => Promise<void>;
-type Svc = {
-  list(o?: Opts): Promise<DshSkill.SkillSummary[]>;
-  snapshot(o?: Opts): Promise<DshSkill.SkillCatalogSnapshot>;
-  get(n: string, o?: Opts): Promise<DshSkill.SkillDefinition | undefined>;
-};
+type Svc = Pick<Context["skills"], (typeof KEYS)[number]>;
 export const isDshOfficeSkill = (s: DshSkill.SkillSummary): boolean =>
-  s.provider === DSH_OFFICE_PROVIDER ||
-  (s.source === "bundled" && (s.name === "office" || s.name.startsWith("office-")));
+  s.provider === DSH_OFFICE_PROVIDER;
 // list 复用 maskedSnapshot 消除双重过滤；get 先查 snapshot 前置拦截零读盘。
 export const installSkillMask = (
   ctx: Context,
@@ -26,12 +21,8 @@ export const installSkillMask = (
 ): (() => void) => {
   const svc = serviceOf<Svc>(ctx, "skills");
   if (!svc || !KEYS.every((k) => hasMethod<Svc>(svc, k)))
-    return (
-      ctx.logger.warn("toolkit: skills service has no list/snapshot/get; skills cannot be masked"),
-      () => {}
-    );
-  const t = svc as unknown as Record<(typeof KEYS)[number], unknown>;
-  const saved = KEYS.map((k) => [k, t[k], Object.hasOwn(t, k)] as const);
+    throw new Error("skills service has no list/snapshot/get");
+  const saved = KEYS.map((k) => [k, Object.getOwnPropertyDescriptor(svc, k)] as const);
   const [snap0, get0] = [svc.snapshot.bind(svc), svc.get.bind(svc)];
   const snapshot = (o?: Opts) =>
     snap0(o).then((s) => ({ ...s, skills: s.skills.filter((x) => !blk(x)) }));
@@ -47,11 +38,15 @@ export const installSkillMask = (
     list: (o?: Opts) => snapshot(o).then((s) => s.skills),
     get,
   };
-  Object.assign(t, masked);
-  return () =>
-    saved.forEach(
-      ([k, p, own]) => t[k] === masked[k] && (own ? (t[k] = p) : Reflect.deleteProperty(t, k)),
-    );
+  Object.assign(svc, masked);
+  return () => {
+    for (const [key, descriptor] of saved) {
+      // Cordis 在读取方法时生成代理，比较底层属性以免覆盖后装的插件。
+      if (Object.getOwnPropertyDescriptor(svc, key)?.value !== masked[key]) continue;
+      if (descriptor) Object.defineProperty(svc, key, descriptor);
+      else Reflect.deleteProperty(svc, key);
+    }
+  };
 };
 export class UnknownToolError extends Error {
   override name = "UnknownToolError";
@@ -61,9 +56,11 @@ export class UnknownToolError extends Error {
     this.toolId = toolId;
   }
 }
-export type ToolkitTool = Omit<ToolkitToolInfo, "enabled"> & {
+type Health = Pick<ToolkitToolInfo, "status" | "error">;
+export type ToolkitTool = Pick<ToolkitToolInfo, "id" | "title" | "description"> & {
+  readonly health?: () => Promise<Health>;
   readonly defaultEnabled: boolean;
-  apply(ctx: Context): () => void;
+  apply(ctx: Context): () => void | Promise<void>;
 };
 type CtrlOpts = {
   ctx: Context;
@@ -73,60 +70,69 @@ type CtrlOpts = {
 };
 // 控制器级单串行队列串行化初始化、开关与卸载，直接读 store 快照不镜像开关状态。
 export const createToolkitController = ({ ctx, tools, store, logger }: CtrlOpts) => {
-  const applied = new Map<string, () => void>();
+  const applied = new Map<string, () => void | Promise<void>>();
+  const errors = new Map<string, string>();
   const run = createSerialQueue();
   let disposed = false;
   const onOf = (d: Record<string, boolean>, t: ToolkitTool) => d[t.id] ?? t.defaultEnabled;
-  const list = (): Infos => {
+  const list = async (diagnose = false): Promise<Infos> => {
     const d = store.snapshot().tools;
-    return tools.map(({ id, title, description, defaultEnabled }) => ({
-      id,
-      title,
-      description,
-      enabled: d[id] ?? defaultEnabled,
-    }));
+    return Promise.all(
+      tools.map(async (tool): Promise<ToolkitToolInfo> => {
+        const { id, title, description, defaultEnabled } = tool;
+        const enabled = d[id] ?? defaultEnabled;
+        const info = { id, title, description, enabled };
+        const error = errors.get(id);
+        if (error !== undefined) return { ...info, status: "failed", error };
+        if (!enabled) return { ...info, status: "disabled" };
+        if (!applied.has(id)) return { ...info, status: "starting" };
+        if (!tool.health) return { ...info, status: "active" };
+        return diagnose ? { ...info, ...(await tool.health()) } : { ...info, status: "starting" };
+      }),
+    );
   };
-  const sync = (t: ToolkitTool, on: boolean): void => {
+  const sync = async (t: ToolkitTool, on: boolean): Promise<void> => {
+    errors.delete(t.id);
     const stop = applied.get(t.id);
     if (on === Boolean(stop)) return;
     try {
       if (on) applied.set(t.id, t.apply(ctx));
       else {
         applied.delete(t.id);
-        stop!();
+        await stop!();
       }
     } catch (e) {
+      errors.set(t.id, describeError(e));
       logger.warn(
         `toolkit: tool "${t.id}" failed to ${on ? "apply" : "dispose"}: ${describeError(e)}`,
       );
     }
   };
-  const applyAll = (d: Record<string, boolean>, sub = tools): Infos => {
-    if (!disposed) for (const t of sub) sync(t, onOf(d, t));
-    return list();
-  };
   return {
-    list,
-    initialize: (): Promise<Infos> => run(async () => applyAll((await store.load()).tools)),
+    list: (): Promise<Infos> => list(true),
+    initialize: (): Promise<Infos> =>
+      run(async () => {
+        const d = (await store.load()).tools;
+        for (const t of tools) if (!disposed) await sync(t, onOf(d, t));
+        return list();
+      }),
     setEnabled: (id: string, on: boolean): Promise<Infos> =>
       run(async () => {
         const t = tools.find((x) => x.id === id);
         if (!t) throw new UnknownToolError(id);
-        return onOf(store.snapshot().tools, t) === on
-          ? list()
-          : applyAll((await store.setTool(id, on)).tools, [t]);
+        if (onOf(store.snapshot().tools, t) !== on) {
+          await store.setTool(id, on);
+          if (!disposed) await sync(t, on);
+        }
+        return list(true);
       }),
     dispose: (): Promise<void> => {
       disposed = true;
-      tools.forEach((t) => sync(t, false));
-      return run(async () => {
-        tools.forEach((t) => sync(t, false));
-      });
+      return Promise.all(tools.map((t) => sync(t, false))).then(() => undefined);
     },
   };
 };
 export type ToolkitController = ReturnType<typeof createToolkitController>;
-const quiet = (p?: Promise<unknown>): void => void p?.catch(() => {});
 export const createNestedSkillTool = (options: Nested.NestedSkillOptions): ToolkitTool => ({
   id: TOOL_IDS.nestedSkill,
   title: "嵌套 skill 发现",
@@ -141,10 +147,14 @@ export const createNestedSkillTool = (options: Nested.NestedSkillOptions): Toolk
       "fs/observed",
       (t, _o, a) =>
         isRecord(a) &&
-        (a["name"] === "edit" || a["name"] === "write") &&
+        (a["name"] === "edit" || a["name"] === "write" || a["name"] === "apply_patch") &&
         h?.observeHostMutation(t.displayPath),
     );
-    return () => (o(), p(), quiet(h?.dispose()));
+    return () => {
+      o();
+      p();
+      return h?.dispose();
+    };
   },
 });
 export const createOfficeSkillsTool = (): ToolkitTool => ({
@@ -152,32 +162,65 @@ export const createOfficeSkillsTool = (): ToolkitTool => ({
   title: "移除 dsh 自带 office 技能",
   defaultEnabled: false,
   description:
-    "开启后屏蔽宿主内置的 office / office-* 技能（provider dsh-office）：目录里不再列出，skill 也加载不到。",
+    "开启后屏蔽宿主内置的 office 技能（provider dsh-office）：目录里不再列出，skill 也加载不到。",
   apply: (ctx) => installSkillMask(ctx, isDshOfficeSkill),
 });
-type Disp = { dispose?: Unreg };
-type Reg = { register(d: PresetDefinitionLike): Promise<Unreg> };
-export const createNanoFlowTool = (options: { readonly entryUrl: string }): ToolkitTool => ({
-  id: TOOL_IDS.nanoFlow,
-  title: "Nano Flow 预设",
-  defaultEnabled: false,
-  description:
-    "在会话的预设选择器里增加 Nano Flow：固定提示词、nano_flow_create / nano_flow_bind / nano_flow_check / nano_flow_dream 工具与随包 skill。关闭即从预设列表移除。",
-  apply: (ctx) => {
-    const def = createNanoFlowPreset(options.entryUrl);
-    let disposed = false,
-      unreg: Unreg | undefined;
-    const onReg = (s: Unreg) => (disposed ? quiet(s()) : void (unreg = s));
-    const onErr = (e: unknown) =>
-      ctx.logger.warn(`toolkit: nano-flow preset registration failed: ${describeError(e)}`);
-    const inj = ctx.inject(["agentPresets"], (c: Context) => {
-      const reg = serviceOf<Reg>(c, "agentPresets");
-      if (hasMethod<Reg>(reg, "register")) void reg.register(def).then(onReg, onErr);
-    });
-    return () => (
-      (disposed = true),
-      quiet((inj as unknown as Disp)?.dispose?.()),
-      quiet(unreg?.())
-    );
-  },
-});
+export const createNanoFlowTool = (options: {
+  readonly entryUrl: string;
+  attach?(ctx: Context): void;
+}): ToolkitTool => {
+  const def = createNanoFlowPreset(options.entryUrl);
+  let registry: AgentPresetRegistry | undefined;
+  let failure: string | undefined;
+  return {
+    id: TOOL_IDS.nanoFlow,
+    title: "Nano Flow 预设",
+    defaultEnabled: false,
+    description: "启用 Nano Flow 预设、四个 PTC 工具、随包 skill、自动轮转与 Plan 轨迹日志。",
+    async health(): Promise<Health> {
+      if (failure) return { status: "failed", error: failure };
+      if (!registry) return { status: "starting" };
+      try {
+        // list() 可能等待宿主装配完成，只在 HTTP 查询时调用。
+        const preset = (await registry.list()).find((p) => p.id === def.id);
+        const error = preset ? preset.broken : "Nano Flow 预设未注册";
+        return error ? { status: "failed", error } : { status: "active" };
+      } catch (e) {
+        return { status: "failed", error: describeError(e) };
+      }
+    },
+    apply(ctx) {
+      let stopped = false;
+      failure = undefined;
+      const scope = ctx.inject(["agentPresets"], async (c: Context) => {
+        failure = undefined;
+        let active = true;
+        const reg = c.agentPresets;
+        try {
+          const registration = reg.register(def);
+          c.effect(
+            () => async () => {
+              active = false;
+              registry = undefined;
+              const unregister = await registration.catch(() => undefined);
+              await unregister?.();
+            },
+            "toolkit: nano-flow preset",
+          );
+          await registration;
+          if (stopped || !active) return;
+          options.attach?.(c);
+          registry = reg;
+        } catch (e) {
+          if (stopped || !active) return;
+          failure = describeError(e);
+          ctx.logger.warn(`toolkit: nano-flow preset registration failed: ${failure}`);
+        }
+      });
+      return async (): Promise<void> => {
+        stopped = true;
+        await scope.dispose();
+      };
+    },
+  };
+};

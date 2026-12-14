@@ -8,7 +8,7 @@
 | 工具 id         | 名称                      | 默认 | 作用                                                                                        |
 | --------------- | ------------------------- | ---- | ------------------------------------------------------------------------------------------- |
 | `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`(内建一层形态之外)                                  |
-| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office / office-* 技能(provider `dsh-office`)                                |
+| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office 技能(provider `dsh-office`)                                           |
 | `nano-flow`     | Nano Flow 预设            | 关   | 在预设选择器注册「Nano Flow」预设(固定提示词、工具、随包 skill、Note 面板、Plan 日志与轮转) |
 
 打开 `nano-flow` 开关后预设选择器里才会出现"Nano Flow",只有选中它的会话才挂载 Nano Flow 的提示词,工具与 skill.
@@ -27,7 +27,7 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
 
 ## 样式方案
 
-与宿主同一套做法:插件注入一张带 `data-plugin-css` 标记的全局样式表,**只写 `--dsw-*` token,不出现字面色值**;能复用原生组件的地方直接复用,不重画控件.
+与宿主同一套做法:插件通过 `meta().stylesheets` 提供 `toolkit.css`,**只写 `--dsw-*` token,不出现字面色值**;能复用原生组件的地方直接复用,不重画控件.
 
 | 位置             | 复用的原生样式 / 组件                                                                                                                                                             |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -50,25 +50,14 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
 ```
 
 注册名取 skill frontmatter 的 `name` 原样;rank 是同来源一层形态的 rank 加一
-(项目 `.agents` 201 / custom 301 / 用户 `.agents` 501),因此同来源同名师冲突时显式声明的
+(项目 `.agents` 201 / custom 301 / 用户 `.agents` 501),因此同来源同名冲突时显式声明的
 一层形态获胜,跨来源仍按宿主来源序.某个扫描根的 watcher 起不来时,本次目录以
 `complete: false` 返回,注册表保留上一份结果而不是缓存它.关闭该工具会卸载 provider,
 嵌套 skill 立刻从目录里消失.
 
 ## 工具二:移除 dsh 自带 office 技能
 
-桌面宿主在启动时用代码挂载 `@deepseek-ai/dsh-skill-office`,把 `office`,`office-docx`,
-`office-pptx`,`office-xlsx`,`office-render`,`office-recalculate`,`office-export-pdf`
-七个技能注册成 provider `dsh-office`(全局层,rank 600).这些技能不在 profile 配置里,
-`.dsh` 的 patch 关不掉,所以本工具改在**读取面**上做屏蔽:
-
-- 包装 `ctx.skills` 的 `list` / `snapshot` / `get`,命中判据的条目既不进技能目录,也加载不到;
-- 判据:`provider === "dsh-office"`,或 `bundled` 来源的 `office` / `office-*`(provider 被改名时兜底);
-- 用户自己的 `office-*`(`user-dsh` / `project-dsh` 来源)不受影响;
-- 不注销 provider,不删安装目录里的 `SKILL.md`,不改状态文件以外的任何东西;关闭开关即还原三个入口.
-
-宿主升级带来的 provider 改名会让"provider 判据"失效,此时 bundled + 名字判据仍然生效;
-若两个判据都不命中(例如上游换了来源标签),开关会静默无效--真机验收时看 skill 目录即可发现.
+DSH 的 `@deepseek-ai/dsh-skill-office` 以 `dsh-office` 提供内置 `office`。开启后过滤 `ctx.skills` 的 `list`、`snapshot` 和 `get` 中该 provider 的条目，关闭即恢复。其他 provider 的同名技能和 `document_*` 工具不受影响。
 
 ## 预设:Nano Flow
 
@@ -76,8 +65,9 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
 `ctx.agentPresets.register()` 把预设注册进 roster,关闭时注销.预设行挂载的也是本包的
 唯一入口 `dist/index.mjs`,靠 `config.nanoFlowOnly: true` 只走预设内的那一半.预设的 standing mount 在独立
 作用域里注册,所以**开关就是预设是否出现**:打开后预设选择器里才有"Nano Flow",选中它的
-会话才有提示词,工具与 skill.预设行直接挂 `@deepseek-ai/dsh-tool-executor-ptc`(旧的
-`dsh-agent-tool-presentation` 选型器已弃用),因此宿主必须挂 code runtime,否则预设激活失败.
+会话才有提示词,工具与 skill.预设通过 `@deepseek-ai/dsh-tool-registry-ptc` 设置根工具。模型通过 `run_code` 内的 `tools` SDK 调用四个 Nano Flow 工具。宿主需要提供 PTC 运行时。关闭开关会同时卸载轮转和 Plan 日志监听。
+
+Nano Flow 默认使用会话当前的本地工作目录。选择远程主机后，跳过本地 GUIDE 和笔记读取，并拒绝四个工具调用。管理员显式指定 `workspace` 时始终使用该本地目录。
 
 开关右侧的箭头按钮(`Nano Flow 设置`)只在开关打开时出现,点开是上限与轮转阈值的下拉面板.
 
@@ -86,7 +76,7 @@ profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂�
 | 类别       | 内容                                                                                                                                                                                                                                                  |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 固定提示词 | `prompts/system.md` 与 `.agents/domains/GUIDE.md` 的当前快照拼接, 作为系统提示词段 `order: 1` 注入                                                                                                                                                    |
-| 每轮提示词 | `prompts/user.md`, 作为运行时上下文在每轮第一次 pre-step 后追加; 不冒充用户消息, UI 以 context 卡片显示                                                                                                                                               |
+| 每轮提示词 | `prompts/user.md`, 按 `agents.turnBoundaryOf(session).lastTurn` 在每轮装配运行时上下文; 不冒充用户消息, UI 以 context 卡片显示                                                                                                                        |
 | 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan)、`nano_flow_check`(校验 + 自动修复 + 生成全部索引) 与 `nano_flow_dream`(按游标扫描新 turn 与推进游标)                                                         |
 | skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`dream`,`kaizen`,`hallmark`,`code-spec`,`kxh-flow`,`learning`,`ponytail`,`ponytail-audit`,`ponytail-review`,`show-me`,`pretty-doc`,`diagram-design`,`sharpen`,`reframe`,`in-your-own-words` |
 | Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由                                                                         |
@@ -192,8 +182,7 @@ metadata:
   插件自己不再维护上下文。
 - 轮转挂在**宿主半**：用户每发一条**排队**消息（queue）时，先按会话 id 找到存活会话与 agent，
   再用日志里最后一条 `agent-preset/selected` 判断它是否跑 Nano Flow（live header 的
-  `agentPreset` 在恢复会话时不可靠），然后读 `tokenMeter.contextPressure` 的
-  `projectedTokens ?? pressureTokens`。达到 `rotateAt × contextWindow` 时，用户那条消息先扣住，
+  `agentPreset` 在恢复会话时不可靠），优先读取 `contextPressure` 投影的 `projectedTokens`，缺少投影时取 `tokenMeter.contextPressure` 的 `pressureTokens`。达到 `rotateAt × contextWindow` 时，用户那条消息先扣住，
   串行跑四步：
   1. 注入一轮 `prompt`：「更新当前 Plan 的 `spec.md` 与 note（进度、证据、下一步）」，等这一轮结束；
   2. `compactNow(agent, signal)`：引擎内部自己 `sessions.flush`，写 `compaction/start|summary|end`
@@ -207,12 +196,12 @@ metadata:
   轮转不介入、原样放行（与「缺 tokenMeter 就放行」同风格）。
 - 失败策略：第 1、3 步抛错或超时只 warn，继续往下；第 2 步抛 `ManualCompactionError`
   （如 `busy` —— agent 不在 idle 或会话有开着的 turn）同样只 warn，然后照常放行用户消息。
-  任何失败都不许把用户消息弄丢。
+  等待空闲超过 10 分钟或关闭开关时，停止后续注入，按接收顺序转交原消息。已交给宿主执行的维护轮无法撤回。
 - 两道闸：只在上一轮已 `turn/end` 后才动手（手动压缩要求 idle）；一次轮转之后要产出过新的
   assistant 消息才允许再次轮转，避免压缩空转时每条消息都多跑两轮注入。轮转只能自动触发，
   没有手动命令。
 - 轮转不写在预设行里：预设行读不到 `ctx.agent`（cordis 对服务属性做 inject 守卫），而根插件
-  又不能声明 `agent` 依赖（根上下文里没有 agent），因此由宿主半通过 `ctx.inject(["sessionController"])` 挂载，异常统一走 `ctx.logger.warn`。
+  又不能声明 `agent` 依赖（根上下文里没有 agent），因此由宿主半通过 `ctx.inject(["sessionController", "sessions", "tokenMeter"])` 挂载，异常统一走 `ctx.logger.warn`。
 - `src/nano-flow/documents/` 是唯一校验与索引生成实现，`nano_flow_check` 在进程内直接调用
   `checkWorkspace` 并读取当前设置（`runtime.limits()`），不再拉起子进程脚本。
 
@@ -275,33 +264,25 @@ metadata:
 
 浏览器半通过连接服务的同源路由读写开关(`ctx.connection.fetch.register`,已鉴权):
 
-| 路由                           | 方法 | 请求                    | 响应                                               |
-| ------------------------------ | ---- | ----------------------- | -------------------------------------------------- |
-| `/api/toolkit/state`           | GET  | -                       | `{ tools: [{ id, title, description, enabled }] }` |
-| `/api/toolkit/state`           | POST | `{ id, enabled }`       | 同上(切换后的目录)                                 |
-| `/api/toolkit/nano-flow`       | GET  | -                       | `{ settings }`                                     |
-| `/api/toolkit/nano-flow`       | POST | `{ patch }`             | 同上(保存后的完整设置)                             |
-| `/api/toolkit/nano-flow/notes` | GET  | query `?sessionId=<id>` | `{ snapshot \| null }`                             |
+| 路由                           | 方法 | 请求                    | 响应                                                               |
+| ------------------------------ | ---- | ----------------------- | ------------------------------------------------------------------ |
+| `/api/toolkit/state`           | GET  | -                       | `{ tools: [{ id, title, description, enabled, status, error? }] }` |
+| `/api/toolkit/state`           | POST | `{ id, enabled }`       | 同上(切换后的目录)                                                 |
+| `/api/toolkit/nano-flow`       | GET  | -                       | `{ settings }`                                                     |
+| `/api/toolkit/nano-flow`       | POST | `{ patch }`             | 同上(保存后的完整设置)                                             |
+| `/api/toolkit/nano-flow/notes` | GET  | query `?sessionId=<id>` | `{ snapshot \| null }`                                             |
 
 错误体为 `{ error, message }`:`invalid-body`(400),`unknown-tool`(400),
 `invalid-settings`(400),`internal`(500).
 
-## 兼容性
+## 宿主要求和验证
 
-不钉宿主版本:DSH peers(`@deepseek-ai/dsh-fs`,`dsh-skill`,`dsh-home-paths`)只声明下限
-`>=0.2.1-rc.3`,任何更新的宿主(预发布或稳定)都满足;没有 `engines.dsh`,因此 0.2.x 的
-兼容性评估对每一版都通过.
+`0.6.0` 面向 DSH `0.3.0-rc.1`，声明 `engines.dsh` 为 `^0.3.0-rc.1`。客户端直接使用该版本的官方类型。
 
-前后端共享协议集中在 `src/contract.ts`;客户端半对宿主 `0.2.1-rc.5` 平台模块表
-`@deepseek-ai/dsh-client-ui-primitives` 的声明在 `src/client/primitives.d.ts`,slot 注册契约在
-`src/client/index.tsx`.宿主升级后若形状漂移,会在真机验收暴露.
-
-## 验证
-
-1. 重启宿主后,左侧边栏出现 `toolkit` 行;点击打开面板,三个工具各有一个开关.
-2. 关闭"嵌套 skill 发现"后新会话的 skill 目录里不再有嵌套 skill;重新打开后恢复.
-3. 开启"移除 dsh 自带 office 技能"后新会话的 skill 目录里不再有 `office*`;
-   `skill` 加载 `office-docx` 也拿不到内容;关闭开关后恢复.
+1. 在侧边栏打开 toolkit。`enabled` 表示保存的开关，`status` 表示 `disabled`、`starting`、`active` 或 `failed`。预设装配失败时查看 `error`。
+2. 在本地工作区启用嵌套技能，验证新会话可发现多层目录中的技能。指定远程执行主机时不扫描本地目录。
+3. 打开 Office 屏蔽，验证内置 `office` 不可见，关闭后恢复。
+4. 启用 Nano Flow，在新会话预设列表选择它，确认 `run_code` 提供四个工具。
 
 ## 卸载
 

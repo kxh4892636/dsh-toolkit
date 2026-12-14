@@ -1,23 +1,10 @@
+import type { PresetDefinition } from "@deepseek-ai/dsh-agent-preset-registry";
+
 import { NANO_FLOW_PRESET_ID } from "../contract.js";
 
 export { NANO_FLOW_PRESET_ID };
 
-interface PresetRow {
-  readonly id: string;
-  readonly name: string;
-  readonly config?: unknown;
-  readonly disabled?: boolean;
-  readonly group?: boolean;
-  readonly isolate?: Readonly<Record<string, boolean>>;
-}
-
-export interface PresetDefinitionLike {
-  readonly id: string;
-  readonly name: string;
-  readonly description: string;
-  readonly order: number;
-  readonly plugins: readonly PresetRow[];
-}
+type PresetRow = PresetDefinition["plugins"][number];
 
 const dsh = (id: string, extra?: Partial<PresetRow>, pkg = id): PresetRow => ({
   id,
@@ -27,14 +14,14 @@ const dsh = (id: string, extra?: Partial<PresetRow>, pkg = id): PresetRow => ({
 
 const group = (
   id: string,
-  isolate: Record<string, boolean>,
+  isolate: NonNullable<PresetRow["isolate"]>,
   config: readonly PresetRow[],
 ): PresetRow => ({ id, name: "cordis:group", group: true, isolate, config });
 
 export const nanoFlowEntryUrl = (moduleUrl: string): string =>
   new URL("./index.mjs", moduleUrl).href;
 
-export const createNanoFlowPreset = (entryUrl: string): PresetDefinitionLike => {
+export const createNanoFlowPreset = (entryUrl: string): PresetDefinition => {
   const isWin = process.platform === "win32";
   return {
     id: NANO_FLOW_PRESET_ID,
@@ -49,7 +36,7 @@ export const createNanoFlowPreset = (entryUrl: string): PresetDefinitionLike => 
       }),
       dsh("agent-instructions", { config: { maxBytes: 65536 } }),
       dsh("time-context"),
-      dsh("tool-executor-ptc"),
+      dsh("tool-registry-ptc"),
       dsh("tool-bash", { disabled: isWin }),
       dsh("tool-pwsh", { disabled: !isWin }),
       dsh("tool-fs", { config: { applyPatch: false } }),

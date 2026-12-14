@@ -1,3 +1,4 @@
+import { Context, getTraceable, symbols } from "@deepseek-ai/cordis";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { DEFAULT_NANO_FLOW_SETTINGS, NANO_FLOW_PRESET_ID } from "../contract.js";
@@ -17,6 +18,7 @@ const createHarness = (opts?: {
   nonFnPrompt?: boolean;
   omitMeter?: boolean;
   omitSubscribe?: boolean;
+  proxy?: boolean;
 }) => {
   const listeners = new Set<Listener>();
   const subscribe = (l: Listener): (() => void) => {
@@ -43,10 +45,11 @@ const createHarness = (opts?: {
     : { prompt: origPrompt };
 
   const pressureFn = vi.fn((_s: RotationSession): Record<string, number | undefined> => ({
-    projectedTokens: 600,
+    pressureTokens: 600,
     contextWindow: 1000,
   }));
   const meter = { contextPressure: pressureFn };
+  const getProjections = vi.fn((): { values: Record<string, unknown> } => ({ values: {} }));
 
   const compactNow = vi.fn(async (_agent: unknown, _sig: AbortSignal): Promise<unknown> => ({}));
   const composedPreset = vi.fn((_ctx: unknown): string | undefined => NANO_FLOW_PRESET_ID);
@@ -56,11 +59,18 @@ const createHarness = (opts?: {
   const agentsMap = new Map<string, unknown>();
   const sessionsMap = new Map<string, RotationSession>();
 
+  const sessionController = opts?.proxy
+    ? getTraceable(
+        new Context(),
+        Object.assign(ctrl, { ctx: new Context(), [symbols.tracker]: { property: "ctx" } }),
+      )
+    : ctrl;
   const serviceTable: Record<string, unknown> = {
-    ...(opts?.omitCtrl ? {} : { sessionController: ctrl }),
+    ...(opts?.omitCtrl ? {} : { sessionController }),
     ...(opts?.omitMeter ? {} : { tokenMeter: meter }),
     agents: { get: (id: string) => agentsMap.get(id) },
     agentPresets: { composedPreset, serviceFor },
+    sessionProjections: { getProjections },
   };
 
   const settings = () => ({
@@ -81,6 +91,7 @@ const createHarness = (opts?: {
     ctrl,
     origPrompt,
     pressureFn,
+    getProjections,
     compactNow,
     composedPreset,
     serviceFor,
@@ -125,6 +136,74 @@ describe("rotate.ts", () => {
     expect(h2.ctrl.prompt).toBe(external);
   });
 
+  it.each([true, false])("restores Cordis prompt ownership (own=%s)", (own: boolean): void => {
+    const prompt = vi.fn();
+    const raw = { [symbols.tracker]: {}, ...(own ? { prompt } : {}) };
+    if (!own) Object.setPrototypeOf(raw, { prompt });
+    const proxy = getTraceable(new Context(), raw);
+    expect(proxy.prompt).not.toBe(proxy.prompt);
+    const before = Object.getOwnPropertyDescriptor(raw, "prompt");
+    const stop = attachRotation({
+      services: { get: (k: string): unknown => (k === "sessionController" ? proxy : {}) },
+      logger: { warn: vi.fn() },
+      settings: () => DEFAULT_NANO_FLOW_SETTINGS,
+      sessionOf: () => undefined,
+      subscribe: () => vi.fn(),
+    });
+    expect(raw.prompt).not.toBe(prompt);
+    stop();
+    expect(Object.getOwnPropertyDescriptor(raw, "prompt")).toEqual(before);
+    expect(raw.prompt).toBe(prompt);
+  });
+
+  it.each(["pre", "idle", "compact", "post", "idle timeout", "prompt"])(
+    "releases accepted requests once on %s interruption",
+    async (stage: string): Promise<void> => {
+      vi.useFakeTimers();
+      const h = createHarness({ proxy: true });
+      const session = { id: "s", header: { agentPreset: NANO_FLOW_PRESET_ID } };
+      h.sessionsMap.set("s", session);
+      let resume!: () => void;
+      const gate = new Promise<void>((resolve): void => {
+        resume = resolve;
+      });
+      const whenIdle = vi.fn(() => gate);
+      h.agentsMap.set("s", stage.startsWith("idle") ? { whenIdle } : {});
+      if (stage === "compact") h.compactNow.mockReturnValueOnce(gate);
+      if (stage === "prompt")
+        h.origPrompt.mockReturnValueOnce(gate.then(() => ({ accepted: true })));
+      const requests = [1, 2].map((requestId) => ({ mode: "queue", sessionId: "s", requestId }));
+      for (const req of requests) {
+        const caller = getTraceable(new Context().extend({ invocation: req.requestId }), h.ctrl);
+        expect(await caller.prompt(req, new AbortController().signal)).toEqual({ accepted: true });
+      }
+      if (stage !== "pre" && stage !== "prompt") h.emit(session, { type: "turn/end" });
+      await flushMicrotasks();
+      if (stage.startsWith("idle")) expect(whenIdle).toHaveBeenCalledOnce();
+      const injected = stage === "post" ? 2 : 1;
+      expect(h.origPrompt).toHaveBeenCalledTimes(injected);
+      if (stage === "idle timeout") await vi.advanceTimersByTimeAsync(600000);
+      else {
+        h.detach();
+        h.detach();
+      }
+      await flushMicrotasks(16);
+      expect(h.listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(
+        h.origPrompt.mock.calls.slice(injected).map(([req, sig]) => [req, sig.aborted]),
+      ).toEqual(requests.map((req) => [req, false]));
+      expect(h.origPrompt.mock.contexts.slice(injected)).toMatchObject([
+        { ctx: { invocation: 1 } },
+        { ctx: { invocation: 2 } },
+      ]);
+      resume();
+      await vi.runAllTimersAsync();
+      expect(h.origPrompt).toHaveBeenCalledTimes(injected + 2);
+      expect(h.compactNow).toHaveBeenCalledTimes(stage === "compact" || stage === "post" ? 1 : 0);
+    },
+  );
+
   it("takes O(1) fast path without scanning events for ineligible prompts or below-threshold pressure", async () => {
     const h = createHarness({ rotateAt: 0.55 });
     const snapshotSpy = vi.fn((): readonly EventSnap[] => []);
@@ -152,14 +231,20 @@ describe("rotate.ts", () => {
     const ac = new AbortController();
 
     // 1. 非 queue 模式 / 缺 sessionId / 找不到 session / subagent / delegationDepth > 0
-    await h.ctrl.prompt({ mode: "steer", sessionId: "s-normal" }, ac.signal);
+    const caller = { ctx: { invocation: "steer" } };
+    await h.ctrl.prompt.call(caller, { mode: "steer", sessionId: "s-normal" }, ac.signal);
+    expect(h.origPrompt.mock.contexts[0]).toBe(caller);
     await h.ctrl.prompt({ mode: "queue", sessionId: 123 }, ac.signal);
     await h.ctrl.prompt({ mode: "queue", sessionId: "missing" }, ac.signal);
     await h.ctrl.prompt({ mode: "queue", sessionId: "s-sub" }, ac.signal);
     await h.ctrl.prompt({ mode: "queue", sessionId: "s-nested" }, ac.signal);
 
     // 2. 压力未超阈值、缺 token 数值或 contextWindow 为 0
-    h.pressureFn.mockReturnValueOnce({ projectedTokens: 549, contextWindow: 1000 });
+    h.getProjections.mockReturnValueOnce({
+      values: {
+        contextPressure: { projectedTokens: 549, pressureTokens: 900, contextWindow: 1000 },
+      },
+    });
     await h.ctrl.prompt({ mode: "queue", sessionId: "s-normal" }, ac.signal);
 
     h.pressureFn.mockReturnValueOnce({ contextWindow: 1000 });
@@ -168,10 +253,10 @@ describe("rotate.ts", () => {
     h.pressureFn.mockReturnValueOnce({ pressureTokens: 800, contextWindow: 0 });
     await h.ctrl.prompt({ mode: "queue", sessionId: "s-normal" }, ac.signal);
 
-    h.pressureFn.mockReturnValueOnce({ projectedTokens: 10, contextWindow: -1000 });
+    h.pressureFn.mockReturnValueOnce({ pressureTokens: 10, contextWindow: -1000 });
     await h.ctrl.prompt({ mode: "queue", sessionId: "s-normal" }, ac.signal);
 
-    // 全部走 O(1) 快路径，零事件扫描
+    expect(h.getProjections).toHaveBeenCalledWith(normalSession, ["contextPressure"]);
     expect(snapshotSpy).not.toHaveBeenCalled();
     expect(h.origPrompt).toHaveBeenCalledTimes(9);
   });
@@ -264,7 +349,11 @@ describe("rotate.ts", () => {
       id: "s-rot",
       snapshotEvents: () => events,
     };
-    const agent = { id: "agent-rot" };
+    let releaseIdle!: () => void;
+    const idle = new Promise<void>((resolve): void => {
+      releaseIdle = resolve;
+    });
+    const agent = { id: "agent-rot", whenIdle: (): Promise<void> => idle };
     h.sessionsMap.set("s-rot", session);
     h.agentsMap.set("s-rot", agent);
     // 测试 pressureTokens 回退与恰好等于阈值的边界（550 === 1000 * 0.55）
@@ -291,14 +380,12 @@ describe("rotate.ts", () => {
       content: [{ type: "text", text: "USER_ORIGINAL" }],
     };
 
-    // 触发轮转：同步返回 accepted: true
     const firstRes = await h.ctrl.prompt(origReq, callerAc.signal);
     expect(firstRes).toEqual({ accepted: true });
     // 即使调用方立即 abort，后台脱手轮转仍继续
     callerAc.abort(new Error("caller disconnected"));
 
     await flushMicrotasks();
-    // 步骤 1 已发出写盘轮（新 requestId）
     expect(h.origPrompt).toHaveBeenCalledTimes(1);
     const preReq = h.origPrompt.mock.calls[0]![0];
     expect(preReq["requestId"]).not.toBe("req-user-1");
@@ -320,14 +407,15 @@ describe("rotate.ts", () => {
     await flushMicrotasks();
     expect(h.compactNow).not.toHaveBeenCalled();
 
-    // 推送步骤 1 的 turn/end(turn=2) -> 进入步骤 2 compactNow -> 步骤 3 恢复轮
     events.push({ type: "turn/end", seq: 5, data: { turn: 2 } });
     h.emit({ id: "s-rot" }, { type: "turn/end", data: { turn: 2 } });
+    await flushMicrotasks();
+    expect(h.compactNow).not.toHaveBeenCalled();
+    releaseIdle();
     await flushMicrotasks();
     expect(h.compactNow).toHaveBeenCalledTimes(1);
     expect(h.origPrompt).toHaveBeenCalledTimes(2);
 
-    // 推送步骤 3 的 turn/end（无 numeric turn 也可收尾）-> 依次放行原消息与排队消息
     events.push({ type: "turn/end", seq: 6, data: {} });
     h.emit({ id: "s-rot" }, { type: "turn/end", data: {} });
     await flushMicrotasks();
@@ -403,12 +491,8 @@ describe("rotate.ts", () => {
 
     // 场景 B：compactNow 抛带 code 的错误 & 放行原消息也抛错 -> 均仅 warn 不冒泡
     const h2 = createHarness();
-    h2.sessionsMap.set("s-err2", {
-      id: "s-err2",
-      header: { agentPreset: NANO_FLOW_PRESET_ID },
-      snapshotEvents: () => [{ type: "turn/end", seq: 2, data: { turn: 1 } }],
-    });
-    h2.agentsMap.set("s-err2", { ctx: {} });
+    h2.sessionsMap.set(session.id, session);
+    h2.agentsMap.set(session.id, { ctx: {} });
     const codedErr = Object.assign(new Error("ctx too small"), { code: "E_COMPACT" });
     h2.compactNow.mockRejectedValueOnce(codedErr);
     h2.origPrompt
@@ -416,14 +500,11 @@ describe("rotate.ts", () => {
       .mockResolvedValueOnce({ accepted: true }) // post
       .mockRejectedValueOnce(new Error("release boom")); // release
 
-    await h2.ctrl.prompt(
-      { mode: "queue", sessionId: "s-err2", content: [{ type: "text", text: "MSG_B" }] },
-      new AbortController().signal,
-    );
+    await h2.ctrl.prompt(reqA, new AbortController().signal);
     await flushMicrotasks();
-    h2.emit({ id: "s-err2" }, { type: "turn/end", data: { turn: 2 } });
+    h2.emit(session, { type: "turn/end", data: { turn: 2 } });
     await flushMicrotasks();
-    h2.emit({ id: "s-err2" }, { type: "turn/end", data: { turn: 3 } });
+    h2.emit(session, { type: "turn/end", data: { turn: 3 } });
     await flushMicrotasks(12);
 
     expect(
@@ -433,21 +514,14 @@ describe("rotate.ts", () => {
 
     // 场景 C：compactNow 抛无 code 的普通错误（覆盖无 code 分支）
     const h3 = createHarness();
-    h3.sessionsMap.set("s-err3", {
-      id: "s-err3",
-      header: { agentPreset: NANO_FLOW_PRESET_ID },
-      snapshotEvents: () => [{ type: "turn/end", seq: 1, data: { turn: 1 } }],
-    });
-    h3.agentsMap.set("s-err3", { ctx: {} });
+    h3.sessionsMap.set(session.id, session);
+    h3.agentsMap.set(session.id, { ctx: {} });
     h3.compactNow.mockRejectedValueOnce("plain-failure");
-    await h3.ctrl.prompt(
-      { mode: "queue", sessionId: "s-err3", content: [{ type: "text", text: "MSG_C" }] },
-      new AbortController().signal,
-    );
+    await h3.ctrl.prompt(reqA, new AbortController().signal);
     await flushMicrotasks();
-    h3.emit({ id: "s-err3" }, { type: "turn/end", data: { turn: 2 } });
+    h3.emit(session, { type: "turn/end", data: { turn: 2 } });
     await flushMicrotasks();
-    h3.emit({ id: "s-err3" }, { type: "turn/end", data: { turn: 3 } });
+    h3.emit(session, { type: "turn/end", data: { turn: 3 } });
     await flushMicrotasks(12);
     expect(h3.warnings.some((w) => w.includes("rotation compaction failed: plain-failure"))).toBe(
       true,
@@ -471,14 +545,11 @@ describe("rotate.ts", () => {
     };
     await h.ctrl.prompt(req, new AbortController().signal);
 
-    // 推进 10 分钟令 pre-compact 超时
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-    // 再推进 10 分钟令 post-compact 超时
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
 
     expect(h.compactNow).not.toHaveBeenCalled();
     expect(h.warnings.filter((w) => w.includes("no turn/end within 600000 ms"))).toHaveLength(2);
-    // 原消息依然被放行
     expect(h.origPrompt).toHaveBeenCalledTimes(3);
     expect(h.origPrompt.mock.calls[2]![0]).toBe(req);
   });
