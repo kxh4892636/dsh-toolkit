@@ -17,7 +17,81 @@ afterEach(() => {
 });
 
 describe("rotate.ts queue serialization", () => {
-  it("arms during a running turn, waits for idle, then runs pre -> compact -> post before releasing held prompts", async () => {
+  it("steers into a running turn immediately, compacts on idle, posts continuation, and allows consecutive rotations", async () => {
+    const h = createHarness();
+    const events: EventSnap[] = [
+      { type: "turn/start", seq: 1, data: { turn: 1 } },
+      { type: "assistant/message", seq: 2 },
+    ];
+    const session = makeSession("s-mid", events);
+    h.sessionsMap.set("s-mid", session);
+    let releaseIdle!: () => void;
+    const agent = {
+      ctx: {},
+      status: "running" as "running" | "idle",
+      whenIdle: vi.fn(
+        () =>
+          new Promise<void>((resolve): void => {
+            if (agent.status === "idle") resolve();
+            else releaseIdle = resolve;
+          }),
+      ),
+    };
+    h.agentsMap.set("s-mid", agent);
+    h.compactNow.mockImplementation(async () => {
+      h.storePressure(session, { projectedTokens: 150, contextWindow: 1000 });
+      return {};
+    });
+
+    h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
+    await flushMicrotasks();
+    expect(agent.whenIdle).not.toHaveBeenCalled();
+    expect(h.origPrompt).toHaveBeenCalledTimes(1);
+    const preReq = h.origPrompt.mock.calls[0]![0];
+    expect(preReq["mode"]).toBe("steer");
+    expect(textOf(preReq)).toContain("即将执行轮转");
+
+    const held = { mode: "queue", sessionId: "s-mid", content: [{ type: "text", text: "AFTER" }] };
+    const heldPromise = h.ctrl.prompt(held, new AbortController().signal);
+    await flushMicrotasks();
+    expect(h.origPrompt).toHaveBeenCalledTimes(1);
+
+    events.push({ type: "turn/end", seq: 3, data: { turn: 1 } });
+    h.emit(session, { type: "turn/end", data: { turn: 1 } });
+    await flushMicrotasks();
+    expect(agent.whenIdle).toHaveBeenCalledTimes(1);
+    expect(h.compactNow).not.toHaveBeenCalled();
+
+    agent.status = "idle";
+    releaseIdle();
+    await flushMicrotasks();
+    expect(h.compactNow).toHaveBeenCalledTimes(1);
+    await expect(heldPromise).resolves.toEqual({ accepted: true });
+    expect(h.origPrompt).toHaveBeenCalledTimes(3);
+    const postReq = h.origPrompt.mock.calls[1]![0];
+    expect(postReq["mode"]).toBe("queue");
+    expect(textOf(postReq)).toContain("轮转已结束");
+    expect(textOf(postReq)).toContain("继续执行");
+    expect(h.origPrompt.mock.calls[2]![0]).toBe(held);
+
+    // 续跑 turn 2 尚未结束，压力再次越线即可直接触发第二次轮转。
+    agent.status = "running";
+    events.push({ type: "turn/start", seq: 4, data: { turn: 2 } });
+    h.emitPressure(session, { projectedTokens: 620, contextWindow: 1000 });
+    await flushMicrotasks();
+    expect(h.origPrompt).toHaveBeenCalledTimes(4);
+    expect(h.origPrompt.mock.calls[3]![0]["mode"]).toBe("steer");
+    events.push({ type: "turn/end", seq: 5, data: { turn: 2 } });
+    agent.status = "idle";
+    h.emit(session, { type: "turn/end", data: { turn: 2 } });
+    await flushMicrotasks();
+    expect(h.compactNow).toHaveBeenCalledTimes(2);
+    expect(h.origPrompt).toHaveBeenCalledTimes(5);
+    expect(textOf(h.origPrompt.mock.calls[4]![0])).toContain("（轮转后恢复）");
+    expect(h.warnings).toEqual([]);
+  });
+
+  it("waits for idle when agent status is not running, then runs pre -> compact -> post before releasing held prompts", async () => {
     const h = createHarness();
     const events: EventSnap[] = [
       { type: "turn/start", seq: 1, data: { turn: 1 } },
@@ -82,11 +156,7 @@ describe("rotate.ts queue serialization", () => {
     await flushMicrotasks();
     expect(h.compactNow).toHaveBeenCalledTimes(1);
     expect(whenIdle).toHaveBeenCalledTimes(2);
-    expect(h.origPrompt).toHaveBeenCalledTimes(2);
     expect(textOf(h.origPrompt.mock.calls[1]![0])).toContain("（轮转后恢复）");
-
-    events.push({ type: "turn/end", seq: 4, data: { turn: 3 } });
-    h.emit(session, { type: "turn/end", data: { turn: 3 } });
     await expect(promiseA).resolves.toEqual({ accepted: true });
     await expect(promiseB).resolves.toEqual({ accepted: true });
     expect(aState).toBe("accepted");
@@ -165,9 +235,6 @@ describe("rotate.ts queue serialization", () => {
     events.push({ type: "turn/end", seq: 2, data: { turn: 2 } });
     h.emit(session, { type: "turn/end", data: { turn: 2 } });
     await flushMicrotasks();
-    events.push({ type: "turn/end", seq: 3, data: { turn: 3 } });
-    h.emit(session, { type: "turn/end", data: { turn: 3 } });
-    await flushMicrotasks();
     expect(released).toEqual(["PRE", "POST", "MSG_0"]);
     const p3 = send("MSG_3");
     await flushMicrotasks();
@@ -201,9 +268,6 @@ describe("rotate.ts queue serialization", () => {
     expect(outcome).toBe("pending");
     events.push({ type: "turn/end", seq: 2, data: { turn: 2 } });
     h.emit(session, { type: "turn/end", data: { turn: 2 } });
-    await flushMicrotasks();
-    events.push({ type: "turn/end", seq: 3, data: { turn: 3 } });
-    h.emit(session, { type: "turn/end", data: { turn: 3 } });
     await expect(heldResult).rejects.toThrow("session/agent-busy: bad attachment");
     expect(outcome).toBe("rejected");
     expect(h.warnings.some((w) => w.includes("rotation release failed"))).toBe(true);
@@ -259,9 +323,6 @@ describe("rotate.ts queue serialization", () => {
     events.push({ type: "turn/end", seq: 1, data: { turn: 2 } });
     h.emit(session, { type: "turn/end", data: { turn: 2 } });
     await flushMicrotasks();
-    events.push({ type: "turn/end", seq: 2, data: { turn: 3 } });
-    h.emit(session, { type: "turn/end", data: { turn: 3 } });
-    await flushMicrotasks();
     expect(h.origPrompt).toHaveBeenCalledTimes(2);
     expect(h.origPrompt.mock.calls.map(([req]) => textOf(req))).toEqual([
       expect.stringContaining("（轮转前检查点）"),
@@ -314,14 +375,153 @@ describe("rotate.ts queue serialization", () => {
     const pB = callerB.prompt(reqB, new AbortController().signal);
     events.push({ type: "turn/end", seq: 2, data: { turn: 2 } });
     h.emit(session, { type: "turn/end", data: { turn: 2 } });
-    await flushMicrotasks();
-    events.push({ type: "turn/end", seq: 3, data: { turn: 3 } });
-    h.emit(session, { type: "turn/end", data: { turn: 3 } });
     await expect(pA).resolves.toEqual({ accepted: true });
     await expect(pB).resolves.toEqual({ accepted: true });
     expect(h.origPrompt.mock.contexts[2]).toMatchObject({ ctx: { invocation: "req-A" } });
     expect(h.origPrompt.mock.contexts[3]).toMatchObject({ ctx: { invocation: "req-B" } });
     expect(h.origPrompt.mock.calls[2]![0]).toBe(reqA);
     expect(h.origPrompt.mock.calls[3]![0]).toBe(reqB);
+  });
+
+  it("falls back to whenIdle + queue when running agent already has host inbox.nextTurn items", async () => {
+    const h = createHarness();
+    const events: EventSnap[] = [{ type: "turn/start", seq: 1, data: { turn: 1 } }];
+    const session = makeSession("s-prequeued", events);
+    h.sessionsMap.set("s-prequeued", session);
+    let releaseIdle!: () => void;
+    const whenIdle = vi.fn(
+      () =>
+        new Promise<void>((resolve): void => {
+          releaseIdle = resolve;
+        }),
+    );
+    h.agentsMap.set("s-prequeued", {
+      ctx: {},
+      status: "running",
+      inbox: { nextTurn: [{ id: "u1" }], nextStep: [] },
+      whenIdle,
+    });
+    h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
+    await flushMicrotasks();
+    expect(whenIdle).toHaveBeenCalledTimes(1);
+    expect(h.origPrompt).not.toHaveBeenCalled();
+    releaseIdle();
+    await flushMicrotasks();
+    expect(h.origPrompt).toHaveBeenCalledTimes(1);
+    expect(h.origPrompt.mock.calls[0]![0]["mode"]).toBe("queue");
+    h.detach();
+    await flushMicrotasks();
+  });
+
+  it("waits for the new steer turn when the previous turn ends before steer admission completes", async () => {
+    const h = createHarness();
+    const events: EventSnap[] = [{ type: "turn/start", seq: 1, data: { turn: 1 } }];
+    const session = makeSession("s-race", events);
+    h.sessionsMap.set("s-race", session);
+    let finishAdmit!: () => void;
+    h.origPrompt.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishAdmit = () => resolve({ accepted: true });
+        }),
+    );
+    h.agentsMap.set("s-race", {
+      ctx: {},
+      status: "running",
+      inbox: { nextTurn: [], nextStep: [] },
+      whenIdle: vi.fn(async (): Promise<void> => {}),
+    });
+    h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
+    await flushMicrotasks();
+    events.push({ type: "turn/end", seq: 2, data: { turn: 1, reason: { kind: "completed" } } });
+    h.emit(session, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+    finishAdmit();
+    await flushMicrotasks();
+    expect(h.compactNow).not.toHaveBeenCalled();
+
+    events.push({ type: "turn/end", seq: 3, data: { turn: 2, reason: { kind: "completed" } } });
+    h.emit(session, { type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } });
+    await flushMicrotasks();
+    expect(h.compactNow).toHaveBeenCalledTimes(1);
+    expect(h.origPrompt).toHaveBeenCalledTimes(2);
+    expect(h.warnings).toEqual([]);
+  });
+
+  it("re-triggers rotation instead of latching when continuation exceeds threshold during async release", async () => {
+    const h = createHarness();
+    const events: EventSnap[] = [{ type: "turn/start", seq: 1, data: { turn: 1 } }];
+    const session = makeSession("s-recheck-release", events);
+    h.sessionsMap.set("s-recheck-release", session);
+    const agent = {
+      ctx: {},
+      status: "running" as "running" | "idle",
+      inbox: { nextTurn: [], nextStep: [] },
+      whenIdle: vi.fn(async (): Promise<void> => {}),
+    };
+    h.agentsMap.set("s-recheck-release", agent);
+    h.compactNow.mockImplementationOnce(async () => {
+      h.storePressure(session, { projectedTokens: 150, contextWindow: 1000 });
+      return {};
+    });
+    let releaseHeld!: () => void;
+    h.origPrompt.mockImplementation(async (req) => {
+      if (textOf(req) === "SLOW_HELD") {
+        await new Promise<void>((resolve) => {
+          releaseHeld = resolve;
+        });
+      }
+      return { accepted: true };
+    });
+
+    h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
+    const pHeld = h.ctrl.prompt(
+      {
+        mode: "queue",
+        sessionId: "s-recheck-release",
+        content: [{ type: "text", text: "SLOW_HELD" }],
+      },
+      new AbortController().signal,
+    );
+    await flushMicrotasks();
+    events.push({ type: "turn/end", seq: 2, data: { turn: 1, reason: { kind: "completed" } } });
+    h.emit(session, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+    await flushMicrotasks();
+    expect(h.compactNow).toHaveBeenCalledTimes(1);
+    expect(h.origPrompt).toHaveBeenCalledTimes(3);
+
+    // 暂存请求仍在异步放行中，续跑 turn 2 已再次越线；放行结束后应立即补触发二次轮转而非误锁存。
+    agent.status = "running";
+    events.push({ type: "turn/start", seq: 3, data: { turn: 2 } });
+    h.emitPressure(session, { projectedTokens: 650, contextWindow: 1000 });
+    releaseHeld();
+    await expect(pHeld).resolves.toEqual({ accepted: true });
+    await flushMicrotasks();
+    expect(h.origPrompt).toHaveBeenCalledTimes(4);
+    expect(h.origPrompt.mock.calls[3]![0]["mode"]).toBe("steer");
+    h.detach();
+    await flushMicrotasks();
+  });
+
+  it("aborts steer rotation cleanly on detach without warning", async () => {
+    const h = createHarness();
+    const session = makeSession("s-steer-detach", [
+      { type: "turn/start", seq: 1, data: { turn: 1 } },
+    ]);
+    h.sessionsMap.set("s-steer-detach", session);
+    h.agentsMap.set("s-steer-detach", {
+      ctx: {},
+      status: "running",
+      inbox: { nextTurn: [], nextStep: [] },
+      whenIdle: vi.fn(async (): Promise<void> => {}),
+    });
+    h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
+    await flushMicrotasks();
+    expect(h.origPrompt).toHaveBeenCalledTimes(1);
+    expect(h.origPrompt.mock.calls[0]![0]["mode"]).toBe("steer");
+    h.detach();
+    await flushMicrotasks();
+    expect(h.subscriptions.size).toBe(0);
+    expect(h.compactNow).not.toHaveBeenCalled();
+    expect(h.warnings).toEqual([]);
   });
 });

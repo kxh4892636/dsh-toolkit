@@ -113,6 +113,7 @@ describe("rotate.ts pressure trigger", () => {
     expect(pre["mode"]).toBe("queue");
     expect(pre["sessionId"]).toBe("s-edge");
     expect(textOf(pre)).toContain("（轮转前检查点）");
+    expect(textOf(pre)).toContain("即将执行轮转");
     expect(h.origPrompt.mock.contexts[0]).toBe(h.ctrl);
     h.detach();
     await flushMicrotasks();
@@ -263,9 +264,8 @@ describe("rotate.ts pressure trigger", () => {
     await flushMicrotasks();
     expect(h.compactNow).toHaveBeenCalledTimes(1);
     expect(h.origPrompt).toHaveBeenCalledTimes(2);
-    events.push({ type: "turn/end", seq: 3, data: { turn: 3 } });
-    h.emit(session, { type: "turn/end", data: { turn: 3 } });
-    await flushMicrotasks();
+    expect(textOf(h.origPrompt.mock.calls[1]![0])).toContain("轮转已结束");
+    expect(textOf(h.origPrompt.mock.calls[1]![0])).toContain("继续执行");
 
     h.emitPressure(session, { projectedTokens: 700, contextWindow: 1000 });
     await flushMicrotasks();
@@ -289,9 +289,6 @@ describe("rotate.ts pressure trigger", () => {
     h.emitPressure(session, { projectedTokens: 100, contextWindow: 1000 });
     events.push({ type: "turn/end", seq: 2, data: { turn: 2 } });
     h.emit(session, { type: "turn/end", data: { turn: 2 } });
-    await flushMicrotasks();
-    events.push({ type: "turn/end", seq: 3, data: { turn: 3 } });
-    h.emit(session, { type: "turn/end", data: { turn: 3 } });
     await flushMicrotasks();
     expect(h.origPrompt).toHaveBeenCalledTimes(2);
     h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
@@ -317,9 +314,6 @@ describe("rotate.ts pressure trigger", () => {
     await flushMicrotasks();
     events.push({ type: "turn/end", seq: 2, data: { turn: 2 } });
     h.emit(a, { type: "turn/end", data: { turn: 2 } });
-    await flushMicrotasks();
-    events.push({ type: "turn/end", seq: 3, data: { turn: 3 } });
-    h.emit(a, { type: "turn/end", data: { turn: 3 } });
     await flushMicrotasks();
     expect(h.origPrompt).toHaveBeenCalledTimes(2);
     h.emitPressure(b);
@@ -358,14 +352,12 @@ describe("rotate.ts pressure trigger", () => {
       await flushMicrotasks();
       expect(h.origPrompt).toHaveBeenCalledTimes(1);
       const heldResult = h.ctrl.prompt(held, new AbortController().signal);
+      heldResult.catch(() => {});
       await flushMicrotasks();
       events.push({ type: "turn/end", seq: 2, data: { turn: 2 } });
       h.emit(session, { type: "turn/end", data: { turn: 2 } });
-      await flushMicrotasks();
-      expect(h.origPrompt).toHaveBeenCalledTimes(2);
-      events.push({ type: "turn/end", seq: 3, data: { turn: 3 } });
-      h.emit(session, { type: "turn/end", data: { turn: 3 } });
       await expect(heldResult).rejects.toThrow("release boom");
+      expect(h.origPrompt).toHaveBeenCalledTimes(3);
       expect(
         h.warnings.some((w) => w.includes(`rotation compaction failed${code ? " " + code : ""}: `)),
       ).toBe(true);
@@ -396,7 +388,7 @@ describe("rotate.ts pressure trigger", () => {
     expect(h.warnings[0]).toContain("rotation idle wait failed: agent idle timeout");
   });
 
-  it("times out pre/post turn waits after 10 minutes and still finishes cleanup", async () => {
+  it("times out pre-compact turn wait after 10 minutes without posting recovery and finishes cleanup", async () => {
     vi.useFakeTimers();
     const h = createHarness();
     const session = makeSession("s-timeout", [{ type: "turn/end", seq: 1, data: { turn: 1 } }]);
@@ -404,10 +396,101 @@ describe("rotate.ts pressure trigger", () => {
     h.agentsMap.set("s-timeout", readyAgent());
     h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
     await flushMicrotasks(16);
     expect(h.compactNow).not.toHaveBeenCalled();
-    expect(h.origPrompt).toHaveBeenCalledTimes(2);
-    expect(h.warnings.filter((w) => w.includes("no turn/end within 600000 ms"))).toHaveLength(2);
+    expect(h.origPrompt).toHaveBeenCalledTimes(1);
+    expect(h.warnings.filter((w) => w.includes("no turn/end within 600000 ms"))).toHaveLength(1);
+    expect(h.subscriptions.size).toBe(0);
   });
+
+  it("warns and aborts cleanly when pre or post prompt admission is rejected", async () => {
+    const h = createHarness();
+    const sPre = makeSession("s-pre-deny", []);
+    h.sessionsMap.set("s-pre-deny", sPre);
+    h.agentsMap.set("s-pre-deny", readyAgent());
+    h.origPrompt.mockResolvedValueOnce({ accepted: false });
+    h.emitPressure(sPre, { projectedTokens: 600, contextWindow: 1000 });
+    const heldPre = {
+      mode: "queue",
+      sessionId: "s-pre-deny",
+      content: [{ type: "text", text: "HP" }],
+    };
+    const pPre = h.ctrl.prompt(heldPre, new AbortController().signal);
+    await flushMicrotasks();
+    await expect(pPre).resolves.toEqual({ accepted: true });
+    expect(h.compactNow).not.toHaveBeenCalled();
+    expect(h.origPrompt).toHaveBeenCalledTimes(2);
+    expect(h.origPrompt.mock.calls[1]![0]).toBe(heldPre);
+    expect(h.subscriptions.size).toBe(0);
+    expect(
+      h.warnings.some((w) => w.includes("rotation pre-compact turn failed: turn was not accepted")),
+    ).toBe(true);
+
+    const events: EventSnap[] = [{ type: "turn/end", seq: 1, data: { turn: 1 } }];
+    const sPost = makeSession("s-post-deny", events);
+    h.sessionsMap.set("s-post-deny", sPost);
+    h.agentsMap.set("s-post-deny", readyAgent());
+    h.origPrompt
+      .mockResolvedValueOnce({ accepted: true })
+      .mockResolvedValueOnce({ accepted: false });
+    h.emitPressure(sPost, { projectedTokens: 600, contextWindow: 1000 });
+    const heldPost = {
+      mode: "queue",
+      sessionId: "s-post-deny",
+      content: [{ type: "text", text: "HQ" }],
+    };
+    const pPost = h.ctrl.prompt(heldPost, new AbortController().signal);
+    await flushMicrotasks();
+    events.push({ type: "turn/end", seq: 2, data: { turn: 2 } });
+    h.emit(sPost, { type: "turn/end", data: { turn: 2 } });
+    await flushMicrotasks();
+    await expect(pPost).resolves.toEqual({ accepted: true });
+    expect(h.compactNow).toHaveBeenCalledTimes(1);
+    expect(
+      h.warnings.some((w) =>
+        w.includes("rotation post-compact turn failed: turn was not accepted"),
+      ),
+    ).toBe(true);
+  });
+
+  it.each(["aborted", "error", "blocked"] as const)(
+    "aborts rotation and purges unconsumed pre-compact message when turn/end reason is %s",
+    async (kind) => {
+      const h = createHarness();
+      const events: EventSnap[] = [{ type: "turn/start", seq: 1, data: { turn: 1 } }];
+      const session = makeSession(`s-${kind}`, events);
+      h.sessionsMap.set(session.id, session);
+      const removed: string[] = [];
+      const nextStep: Array<Record<string, unknown>> = [
+        { id: "user-msg", source: { kind: "user", rpcId: "user-rpc" } },
+      ];
+      const inbox = {
+        nextStep,
+        nextTurn: [] as Array<Record<string, unknown>>,
+        remove: vi.fn((id: string): boolean => {
+          removed.push(id);
+          return true;
+        }),
+      };
+      h.agentsMap.set(session.id, {
+        ctx: {},
+        status: "running",
+        inbox,
+        whenIdle: vi.fn(async (): Promise<void> => {}),
+      });
+      h.origPrompt.mockImplementationOnce(async (req) => {
+        nextStep.push({ id: "pre-msg", source: { kind: "user", rpcId: req["requestId"] } });
+        return { accepted: true };
+      });
+      h.emitPressure(session, { projectedTokens: 600, contextWindow: 1000 });
+      await flushMicrotasks();
+      events.push({ type: "turn/end", seq: 2, data: { turn: 1, reason: { kind } } });
+      h.emit(session, { type: "turn/end", data: { turn: 1, reason: { kind } } });
+      await flushMicrotasks();
+      expect(h.compactNow).not.toHaveBeenCalled();
+      expect(h.origPrompt).toHaveBeenCalledTimes(1);
+      expect(removed).toEqual(["pre-msg"]);
+      expect(h.warnings.some((w) => w.includes(`turn ended with ${kind}`))).toBe(true);
+    },
+  );
 });

@@ -5,10 +5,12 @@ import { NANO_FLOW_PRESET_ID, type NanoFlowSettings } from "../contract.js";
 import { hasMethod, serviceOf } from "../host/services.js";
 import { describeError, isRecord } from "../shared/guards.js";
 
-const PRE_PROMPT = "（轮转前检查点）更新当前 Plan 的 `spec.md` 与 note，然后结束这一轮。";
+const PRE_PROMPT =
+  "（轮转前检查点）上下文已达轮转阈值，即将执行轮转。若有进行中任务请先暂停，立即把当前进度、关键上下文与下一步更新到当前 Plan 的 `spec.md` 与 note，然后结束本轮；轮转压缩完成后会自动恢复并继续执行。";
 const POST_PROMPT =
-  "（轮转后恢复）读取 `spec.md` 与 `notes_index.md`，然后执行 `nano_flow_check`。";
+  "（轮转后恢复）轮转已结束。读取 `spec.md` 与 `notes_index.md`，执行 `nano_flow_check`；若轮转前有未完成的进行中任务，请继续执行。";
 const TURN_WAIT_MS = 10 * 60 * 1000;
+const ABORTED_TURN_REASONS = new Set(["aborted", "error", "blocked"]);
 
 type Rec = Record<string, unknown>;
 type EventSnap = { readonly type: string; readonly seq?: number; readonly data?: unknown };
@@ -70,15 +72,31 @@ const createWaitForTurnEnd =
       unsub = subscribe((s, e) => {
         if (!isRecord(s) || s["id"] !== sid || !isRecord(e) || e["type"] !== "turn/end") return;
         const turn = isRecord(e["data"]) ? e["data"]["turn"] : undefined;
-        if (after === undefined || typeof turn !== "number" || turn > after) finish();
+        if (after !== undefined && typeof turn === "number" && turn <= after) return;
+        const reason =
+          isRecord(e["data"]) && isRecord(e["data"]["reason"])
+            ? e["data"]["reason"]["kind"]
+            : undefined;
+        if (typeof reason === "string" && ABORTED_TURN_REASONS.has(reason)) {
+          finish(new Error(`turn ended with ${reason}`));
+          return;
+        }
+        finish();
       });
       if (sig.aborted) onAbort();
       else sig.addEventListener("abort", onAbort, { once: true });
     });
 
-// 单遍扫描：同时求当前/事件覆盖后的 preset 与最大 turn。
-const scanEvents = (s: RotationSession) => {
+// 单遍扫描：同时求当前/事件覆盖后的 preset、最大 turn 与已结束最大 turn。
+const scanEvents = (
+  s: RotationSession,
+): {
+  preset: string | undefined;
+  lastTurn: number | undefined;
+  lastTurnEnd: number | undefined;
+} => {
   let lastTurn: number | undefined;
+  let lastTurnEnd: number | undefined;
   let preset = s.header?.agentPreset;
   for (const e of tryOr(() => s.snapshotEvents?.(s.inheritedEventCount)) ?? []) {
     if (
@@ -90,10 +108,13 @@ const scanEvents = (s: RotationSession) => {
       preset = e.data["agentPreset"];
     } else if (e.type === "turn/start" || e.type === "turn/end") {
       const t = isRecord(e.data) ? e.data["turn"] : undefined;
-      if (typeof t === "number") lastTurn = Math.max(lastTurn ?? -Infinity, t);
+      if (typeof t === "number") {
+        lastTurn = Math.max(lastTurn ?? -Infinity, t);
+        if (e.type === "turn/end") lastTurnEnd = Math.max(lastTurnEnd ?? -Infinity, t);
+      }
     }
   }
-  return { preset, lastTurn };
+  return { preset, lastTurn, lastTurnEnd };
 };
 
 const interruptible = async <T>(
@@ -130,9 +151,66 @@ type Delivery = {
   readonly reject: (reason: unknown) => void;
   readonly onAbort: () => void;
 };
+type PromptMode = "queue" | "steer";
 type Services = { get(k: string): unknown };
 type RotationTarget = { readonly agent: unknown; readonly comp: Compaction };
 type ResolvedTarget = RotationTarget | "missing-compaction" | undefined;
+
+const isRunning = (agent: unknown): boolean => isRecord(agent) && agent["status"] === "running";
+
+const hasQueuedTurns = (agent: unknown): boolean =>
+  isRecord(agent) &&
+  isRecord(agent["inbox"]) &&
+  Array.isArray(agent["inbox"]["nextTurn"]) &&
+  agent["inbox"]["nextTurn"].length > 0;
+
+const purgePendingRequest = (agent: unknown, requestId: string): void => {
+  if (!isRecord(agent) || !isRecord(agent["inbox"])) return;
+  const inbox = agent["inbox"];
+  if (
+    !hasMethod<{ remove(id: string): boolean; nextStep?: unknown; nextTurn?: unknown }>(
+      inbox,
+      "remove",
+    )
+  )
+    return;
+  for (const key of ["nextStep", "nextTurn"] as const) {
+    const list = inbox[key];
+    if (!Array.isArray(list)) continue;
+    for (const msg of list) {
+      if (
+        isRecord(msg) &&
+        typeof msg["id"] === "string" &&
+        isRecord(msg["source"]) &&
+        msg["source"]["rpcId"] === requestId
+      ) {
+        const id = msg["id"];
+        tryOr(() => inbox.remove(id));
+      }
+    }
+  }
+};
+
+const buildPromptReq = (sessionId: string, text: string, mode: PromptMode): Rec => ({
+  requestId: randomUUID(),
+  sessionId,
+  mode,
+  content: [{ type: "text", text }],
+});
+
+const releaseDelivery = async (item: Delivery, warn: (m: string) => void): Promise<void> => {
+  item.signal.removeEventListener("abort", item.onAbort);
+  if (item.signal.aborted) {
+    item.reject(item.signal.reason ?? new Error("prompt aborted"));
+    return;
+  }
+  try {
+    item.resolve(await item.orig(item.req, item.signal));
+  } catch (err) {
+    warn(`nano-flow: rotation release failed: ${describeError(err)}`);
+    item.reject(err);
+  }
+};
 
 type RotationDeps = {
   readonly signal: AbortSignal;
@@ -145,94 +223,120 @@ type RotationDeps = {
   readonly warn: (m: string) => void;
 };
 
+const waitIdle = async (agent: unknown, deps: RotationDeps): Promise<boolean> => {
+  if (!hasMethod<{ whenIdle(): Promise<void> }>(agent, "whenIdle")) return true;
+  try {
+    await interruptible(agent.whenIdle(), deps.signal, true);
+    return true;
+  } catch (err) {
+    if (!deps.signal.aborted) {
+      deps.warn(`nano-flow: rotation idle wait failed: ${describeError(err)}`);
+    }
+    return false;
+  }
+};
+
+const admitPrompt = async (req: Rec, stage: string, deps: RotationDeps): Promise<boolean> => {
+  if (deps.signal.aborted) return false;
+  try {
+    const res = await interruptible(deps.prompt(req, deps.signal), deps.signal);
+    if (res.accepted === false) throw new Error("turn was not accepted");
+    return true;
+  } catch (err) {
+    if (!deps.signal.aborted) {
+      deps.warn(`nano-flow: rotation ${stage} turn failed: ${describeError(err)}`);
+    }
+    return false;
+  }
+};
+
+const injectPreTurn = async (
+  s: RotationSession,
+  agent: unknown,
+  mode: PromptMode,
+  deps: RotationDeps,
+): Promise<boolean> => {
+  const { signal, wait, warn } = deps;
+  if (signal.aborted) return false;
+  const req = buildPromptReq(s.id, PRE_PROMPT, mode);
+  const requestId = req["requestId"] as string;
+  const { lastTurn, lastTurnEnd } = scanEvents(s);
+  const watch = (after: number | undefined): { gate: AbortController; settled: Promise<void> } => {
+    const gate = new AbortController();
+    const settled = wait(s.id, AbortSignal.any([signal, gate.signal]), TURN_WAIT_MS, after);
+    settled.catch(() => {});
+    return { gate, settled };
+  };
+  let active = watch(mode === "steer" ? lastTurnEnd : lastTurn);
+  if (!(await admitPrompt(req, "pre-compact", deps))) {
+    active.gate.abort();
+    return false;
+  }
+  // steer 落盘前若原 turn 已结束，steer 会开启新 turn，须改等新 turn 结束。
+  if (mode === "steer") {
+    const afterAdmitEnd = scanEvents(s).lastTurnEnd;
+    if (afterAdmitEnd !== lastTurnEnd) {
+      active.gate.abort();
+      active = watch(afterAdmitEnd);
+    }
+  }
+  try {
+    await active.settled;
+    return true;
+  } catch (err) {
+    active.gate.abort();
+    purgePendingRequest(agent, requestId);
+    if (!signal.aborted) {
+      warn(`nano-flow: rotation pre-compact turn failed: ${describeError(err)}`);
+    }
+    return false;
+  }
+};
+
 const runRotation = async (
   s: RotationSession,
   agent: unknown,
   comp: Compaction,
   deps: RotationDeps,
+  onRecheck: (session: RotationSession) => void,
 ): Promise<void> => {
-  const { pending, latched, warned, isHigh, wait, warn, signal, prompt: orig } = deps;
-  const idle = async (): Promise<boolean> => {
-    if (!hasMethod<{ whenIdle(): Promise<void> }>(agent, "whenIdle")) return true;
-    try {
-      await interruptible(agent.whenIdle(), signal, true);
-      return true;
-    } catch (err) {
-      if (!signal.aborted) warn(`nano-flow: rotation idle wait failed: ${describeError(err)}`);
-      return false;
-    }
-  };
-  const inject = async (text: string, stage: string): Promise<boolean> => {
-    if (signal.aborted) return false;
-    const gate = new AbortController();
-    const settled = wait(
-      s.id,
-      AbortSignal.any([signal, gate.signal]),
-      TURN_WAIT_MS,
-      scanEvents(s).lastTurn,
-    );
-    settled.catch(() => {});
-    try {
-      const req = {
-        requestId: randomUUID(),
-        sessionId: s.id,
-        mode: "queue",
-        content: [{ type: "text", text }],
-      };
-      const res = await interruptible(orig(req, signal), signal);
-      if (res.accepted === false) throw new Error("turn was not accepted");
-      await settled;
-      return true;
-    } catch (err) {
-      gate.abort();
-      if (!signal.aborted) warn(`nano-flow: rotation ${stage} turn failed: ${describeError(err)}`);
-      return false;
-    }
-  };
-  const release = async (item: Delivery): Promise<void> => {
-    item.signal.removeEventListener("abort", item.onAbort);
-    if (item.signal.aborted) {
-      item.reject(item.signal.reason ?? new Error("prompt aborted"));
-      return;
-    }
-    try {
-      item.resolve(await item.orig(item.req, item.signal));
-    } catch (err) {
-      warn(`nano-flow: rotation release failed: ${describeError(err)}`);
-      item.reject(err);
-    }
-  };
+  const { pending, latched, warned, isHigh, warn, signal } = deps;
+  let lowered = false;
   try {
-    if (!(await idle())) return;
-    if (await inject(PRE_PROMPT, "pre-compact")) {
+    const steerNow = isRunning(agent) && !hasQueuedTurns(agent);
+    if (!steerNow && !(await waitIdle(agent, deps))) return;
+    if (!(await injectPreTurn(s, agent, steerNow ? "steer" : "queue", deps))) return;
+    if (signal.aborted) return;
+    if (!(await waitIdle(agent, deps))) return;
+    if (signal.aborted) return;
+    try {
+      await interruptible(comp.compactNow(agent, signal), signal);
+      lowered = !isHigh(s);
+    } catch (err) {
       if (signal.aborted) return;
-      if (!(await idle())) return;
-      if (signal.aborted) return;
-      try {
-        await interruptible(comp.compactNow(agent, signal), signal);
-      } catch (err) {
-        if (signal.aborted) return;
-        const c =
-          isRecord(err) && typeof err["code"] === "string" && err["code"]
-            ? ` (${err["code"]})`
-            : "";
-        warn(`nano-flow: rotation compaction failed${c}: ${describeError(err)}`);
-      }
+      const c =
+        isRecord(err) && typeof err["code"] === "string" && err["code"] ? ` (${err["code"]})` : "";
+      warn(`nano-flow: rotation compaction failed${c}: ${describeError(err)}`);
     }
-    await inject(POST_PROMPT, "post-compact");
+    await admitPrompt(buildPromptReq(s.id, POST_PROMPT, "queue"), "post-compact", deps);
   } finally {
     const queue = pending.get(s.id);
-    while (queue && queue.length > 0) await release(queue.shift()!);
+    while (queue && queue.length > 0) await releaseDelivery(queue.shift()!, warn);
     pending.delete(s.id);
-    if (isHigh(s)) latched.add(s);
-    else {
+    if (!lowered && isHigh(s)) {
+      latched.add(s);
+    } else {
       latched.delete(s);
       warned.delete(s);
+      if (lowered && !signal.aborted && isHigh(s)) onRecheck(s);
     }
   }
 };
 
-const pressureCheck = (services: Services, projections?: PressureFeed) => {
+const pressureCheck = (
+  services: Services,
+  projections?: PressureFeed,
+): ((s: RotationSession, threshold: number) => boolean) | undefined => {
   const meter = serviceOf<{ contextPressure(s: RotationSession): Pressure }>(
     services,
     "tokenMeter",
@@ -316,7 +420,7 @@ const createPressureHandler = (
   lifetime: AbortSignal,
 ): ((session: RotationSession) => void) => {
   const { pending, latched, warned, isHigh, signal } = deps;
-  return (session: RotationSession): void => {
+  const handle = (session: RotationSession): void => {
     const h = session.header ?? {};
     if (
       lifetime.aborted ||
@@ -346,11 +450,12 @@ const createPressureHandler = (
     latched.add(session);
     warned.delete(session);
     pending.set(session.id, []);
-    void runRotation(session, target.agent, target.comp, deps);
+    void runRotation(session, target.agent, target.comp, deps, handle);
   };
+  return handle;
 };
 
-// 压力投影越线即登记自动轮转；运行中的 turn 交给 whenIdle 等自然结束，queue 请求只做轮转期串行化。
+// 压力投影越线即登记自动轮转；运行中以 steer 介入检查点，压缩后投递恢复续跑，queue 请求在轮转期串行化。
 export const attachRotation = (opts: {
   services: Services;
   logger: { warn(m: string): void };
