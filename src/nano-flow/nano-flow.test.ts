@@ -1,10 +1,20 @@
-import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type { Context } from "@deepseek-ai/cordis";
 import type { SkillCandidate, SkillProvider } from "@deepseek-ai/dsh-skill";
+import type { AssembleContext, PromptSection } from "@deepseek-ai/dsh-system-prompt";
+import type { ToolDefinition as HostTool, ToolRunContext } from "@deepseek-ai/dsh-tools";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { DEFAULT_NANO_FLOW_SETTINGS, NANO_FLOW_PRESET_ID } from "../contract.js";
@@ -332,27 +342,15 @@ describe("preset.ts", () => {
     expect(preset.name).toBe("Nano Flow");
     expect(preset.order).toBe(2);
 
-    const flatten = (
-      rows: readonly { readonly id: string; readonly name: string; readonly config?: unknown }[],
-    ) => {
-      const out: Array<{ readonly id: string; readonly name: string; readonly config?: unknown }> =
-        [];
-      for (const r of rows) {
-        out.push(r);
-        if (Array.isArray(r.config)) {
-          for (const child of r.config) out.push(child);
-        }
-      }
-      return out;
-    };
-
-    const all = flatten(preset.plugins);
+    const all = preset.plugins.flatMap((row) =>
+      Array.isArray(row.config) ? ([row, ...row.config] as typeof preset.plugins) : [row],
+    );
     const allNames = all.map((p) => p.name);
     const allIds = all.map((p) => p.id);
 
     // 确认无 compaction-bridge 二次挂载且不暴露 /compact
     expect(allNames.some((n) => n.includes("compaction-bridge"))).toBe(false);
-    expect(allIds.some((id) => id.includes("compaction-bridge"))).toBe(false);
+    expect(allIds.some((id) => id?.includes("compaction-bridge"))).toBe(false);
     expect(allNames.some((n) => n.includes("command-compact"))).toBe(false);
 
     // compaction 隔离组仅含 compaction-basic(auto: false)
@@ -379,8 +377,17 @@ describe("preset.ts", () => {
       config: { nanoFlowOnly: true },
     });
 
-    // PTC 执行器与 present / delegation 组
-    expect(allNames).toContain("@deepseek-ai/dsh-tool-executor-ptc");
+    // PTC 注册表与 present / delegation 组
+    expect(allNames).toContain("@deepseek-ai/dsh-tool-registry-ptc");
+    // goal 命令与模型工具，与 DSH 内置 ptc 预设一致
+    expect(preset.plugins.find((p) => p.id === "command-goal")).toEqual({
+      id: "command-goal",
+      name: "@deepseek-ai/dsh-command-goal",
+    });
+    expect(preset.plugins.find((p) => p.id === "tool-goal")).toEqual({
+      id: "tool-goal",
+      name: "@deepseek-ai/dsh-tool-goal",
+    });
     expect(preset.plugins.find((p) => p.id === "present")?.name).toBe(
       "@deepseek-ai/dsh-tool-present",
     );
@@ -408,129 +415,47 @@ describe("preset.ts", () => {
 });
 
 describe("plugin.ts", () => {
-  type PromptEntry = {
-    name: string;
-    order: number;
-    text: (c: { agent?: unknown }) => string;
-    interpolate: false;
-  };
-  type HostTool = {
-    name: string;
-    description: string;
-    parameters: Record<string, unknown>;
-    output: {
-      schema: { type: string };
-      render: (args: unknown, val: unknown) => Array<{ type: string; text: string }>;
-    };
-    execute: (args: unknown, exec: { signal: AbortSignal; agent?: unknown }) => Promise<string>;
-  };
-
-  const makeMockCtx = (opts: {
-    withTools?: boolean;
-    withPrompt?: boolean;
-    withContext?: boolean;
-    workingDirectory?: { ensure(agent: unknown, signal?: AbortSignal): Promise<string> };
-    facade?: ToolkitNanoFlowFacade;
-  }) => {
+  type PromptEntry = PromptSection & { text: (c: AssembleContext) => string };
+  const makeMockCtx = (cwd: string) => {
     const registeredTools: HostTool[] = [];
     const sections: PromptEntry[] = [];
     const contexts: PromptEntry[] = [];
     const skillFactories: Array<() => SkillProvider> = [];
-    const listeners = new Map<string, Array<(a: unknown, b: unknown) => unknown>>();
-    const effectCleanups: Array<() => void> = [];
-    const disposerCalls: string[] = [];
-    const warnings: string[] = [];
-
-    const toolsService = {
-      register: (def: unknown) => {
-        const tool = def as HostTool;
-        registeredTools.push(tool);
-        return () => disposerCalls.push("tool:" + tool.name);
-      },
+    const rebindSession = vi.fn(async () => {});
+    const facade: ToolkitNanoFlowFacade = {
+      settings: () => DEFAULT_NANO_FLOW_SETTINGS,
+      rebindSession,
     };
-    const systemPromptService = {
-      section: (entry: PromptEntry) => {
-        sections.push(entry);
-        return () => disposerCalls.push("section:" + entry.name);
+    const ensure = vi.fn(async () => cwd);
+    const turnBoundaryOf = vi.fn(() => ({ lastTurn: 0 }));
+    const ctx = {
+      get: (key: string) => (key === NANO_FLOW_SERVICE ? facade : undefined),
+      tools: { register: (tool: HostTool) => registeredTools.push(tool) },
+      systemPrompt: {
+        section: (entry: PromptEntry) => sections.push(entry),
+        context: (entry: PromptEntry) => contexts.push(entry),
       },
-      ...(opts.withContext !== false && {
-        context: (entry: PromptEntry) => {
-          contexts.push(entry);
-          return () => disposerCalls.push("context:" + entry.name);
-        },
-      }),
-    };
-
-    const servicesMap: Record<string, unknown> = {
-      ...(opts.withTools !== false && { tools: toolsService }),
-      ...(opts.withPrompt !== false && { systemPrompt: systemPromptService }),
-      ...(opts.workingDirectory && { workingDirectory: opts.workingDirectory }),
-      ...(opts.facade && { [NANO_FLOW_SERVICE]: opts.facade }),
-    };
-
-    const ctxObj = {
-      get: (key: string) => servicesMap[key],
-      logger: { warn: (m: string) => warnings.push(m) },
-      on: (event: string, handler: (a: unknown, b: unknown) => unknown) => {
-        const arr = listeners.get(event) ?? [];
-        arr.push(handler);
-        listeners.set(event, arr);
-        return () => disposerCalls.push("on:" + event);
-      },
-      skills: {
-        registerProvider: (factory: () => SkillProvider) => {
-          skillFactories.push(factory);
-          return () => disposerCalls.push("skill-provider");
-        },
-      },
-      effect: (fn: () => () => void) => {
-        effectCleanups.push(fn());
-      },
-      inject: (_deps: readonly string[], cb: (c: Context) => void) => {
-        cb(ctxObj as unknown as Context);
-      },
-    };
-
+      agents: { turnBoundaryOf },
+      workingDirectory: { get: () => cwd, ensure, host: () => undefined },
+      skills: { registerProvider: (factory: () => SkillProvider) => skillFactories.push(factory) },
+      inject: (_deps: readonly string[], cb: (c: Context) => void) => cb(ctx),
+    } as unknown as Context;
     return {
-      ctx: ctxObj as unknown as Context,
+      ctx,
       registeredTools,
       sections,
       contexts,
       skillFactories,
-      listeners,
-      effectCleanups,
-      disposerCalls,
-      warnings,
+      rebindSession,
+      ensure,
+      turnBoundaryOf,
     };
   };
 
-  it("skips mount when tools or systemPrompt service is unavailable", () => {
-    const noTools = makeMockCtx({ withTools: false });
-    applyNanoFlow(noTools.ctx, {});
-    expect(noTools.sections).toHaveLength(0);
-    expect(noTools.registeredTools).toHaveLength(0);
-
-    const noPrompt = makeMockCtx({ withPrompt: false });
-    applyNanoFlow(noPrompt.ctx, {});
-    expect(noPrompt.registeredTools).toHaveLength(0);
-  });
-
-  it("registers 4 tools, skill provider, prompt section with mtimeMs cache, turn counter, and disposes cleanly", async () => {
+  it("registers four tools, bundled skills and both prompt entries", () => {
     const ws = makeTempDir("nf-plugin-ws-");
-    const domainsDir = join(ws, NANO_FLOW_DOMAIN_ROOT);
-    mkdirSync(domainsDir, { recursive: true });
-    const guidePath = join(domainsDir, "GUIDE.md");
-
-    const rebindSpy = vi.fn(async () => {});
-    const facade: ToolkitNanoFlowFacade = {
-      settings: () => DEFAULT_NANO_FLOW_SETTINGS,
-      rebindSession: rebindSpy,
-    };
-
-    const mock = makeMockCtx({ facade });
-    applyNanoFlow(mock.ctx, { workspace: ws });
-
-    // 1. 注册了 4 个工具
+    const mock = makeMockCtx(ws);
+    applyNanoFlow(mock.ctx, {});
     expect(mock.registeredTools.map((t) => t.name)).toEqual([
       "nano_flow_create",
       "nano_flow_bind",
@@ -542,11 +467,17 @@ describe("plugin.ts", () => {
       expect(tool.output.render({}, "结果文本")).toEqual([{ type: "text", text: "结果文本" }]);
     }
 
-    // 2. 技能提供者工厂可用
     expect(mock.skillFactories).toHaveLength(1);
     expect(mock.skillFactories[0]!().name).toBe("nano-flow-assets");
+  });
 
-    // 3. systemPrompt section 按 mtimeMs 缓存与刷新 GUIDE.md
+  it("caches GUIDE by mtime and size in the configured workspace", () => {
+    const ws = makeTempDir("nf-guide-");
+    const domainsDir = join(ws, NANO_FLOW_DOMAIN_ROOT);
+    mkdirSync(domainsDir, { recursive: true });
+    const guidePath = join(domainsDir, "GUIDE.md");
+    const mock = makeMockCtx(makeTempDir("nf-other-"));
+    applyNanoFlow(mock.ctx, { workspace: ws });
     expect(mock.sections).toHaveLength(1);
     const sec = mock.sections[0]!;
     expect(sec.name).toBe(PROMPT_SECTION);
@@ -595,113 +526,71 @@ describe("plugin.ts", () => {
     writeFileSync(guidePath, "# GUIDE_V2\n内容二", "utf8");
     utimesSync(guidePath, t2, t2);
     expect(sec.text({})).toBe(fixedOnly + "\n\n# GUIDE_V2\n内容二");
+  });
 
-    // 4. nano-flow:input 上下文与 agent/pre-step 轮次计数
+  it("uses the current turn projection when assembling the input context", () => {
+    const mock = makeMockCtx(makeTempDir("nf-turn-"));
+    applyNanoFlow(mock.ctx, {});
     expect(mock.contexts).toHaveLength(1);
     const userCtx = mock.contexts[0]!;
     expect(userCtx.name).toBe(USER_CONTEXT_NAME);
     expect(userCtx.order).toBe(USER_CONTEXT_ORDER);
     expect(userCtx.interpolate).toBe(false);
 
-    const agent = { session: { id: "sess-1", header: { cwd: ws } } };
-    const baseUser = userCtx.text({ agent });
+    const session = { id: "sess-1" } as NonNullable<AssembleContext["session"]>;
+    const baseUser = userCtx.text({});
     expect(baseUser).toContain("处理用户输入时");
-    expect(baseUser).not.toContain("<!-- nano-flow turn");
-    expect(userCtx.text({ agent: "not-record" })).toBe(baseUser);
-
-    const preStep = mock.listeners.get("agent/pre-step")?.[0];
-    expect(preStep).toBeDefined();
-
-    // step=1 更新轮次并透传 next() 返回值
-    const nextRes = await preStep!({ step: 1, turn: 3, agent }, async () => "next-ok");
-    expect(nextRes).toBe("next-ok");
-    expect(userCtx.text({ agent })).toBe(baseUser + "\n\n<!-- nano-flow turn 3 -->");
-
-    // step=2 不覆盖轮次；非函数 next 返回 undefined
-    expect(await preStep!({ step: 2, turn: 99, agent }, undefined)).toBeUndefined();
-    expect(userCtx.text({ agent })).toBe(baseUser + "\n\n<!-- nano-flow turn 3 -->");
-
-    // 再次 step=1 推进到新轮次
-    await preStep!({ step: 1, turn: 4, agent }, async () => undefined);
-    expect(userCtx.text({ agent })).toBe(baseUser + "\n\n<!-- nano-flow turn 4 -->");
-
-    // 5. 卸载清理所有 disposers
-    expect(mock.effectCleanups).toHaveLength(1);
-    mock.effectCleanups[0]!();
-    expect(mock.disposerCalls).toEqual(
-      expect.arrayContaining([
-        "section:" + PROMPT_SECTION,
-        "context:" + USER_CONTEXT_NAME,
-        "tool:nano_flow_create",
-        "tool:nano_flow_bind",
-        "tool:nano_flow_check",
-        "tool:nano_flow_dream",
-        "skill-provider",
-        "on:agent/pre-step",
-      ]),
-    );
+    expect(userCtx.text({ session })).toBe(baseUser);
+    mock.turnBoundaryOf.mockReturnValue({ lastTurn: 3 });
+    expect(userCtx.text({ session })).toBe(baseUser + "\n\n<!-- nano-flow turn 3 -->");
+    expect(mock.turnBoundaryOf).toHaveBeenCalledWith(session);
+    mock.turnBoundaryOf.mockReturnValue({ lastTurn: 4 });
+    expect(userCtx.text({ session })).toBe(baseUser + "\n\n<!-- nano-flow turn 4 -->");
   });
 
-  it("resolves tool cwd via workingDirectory.ensure, warns on failure, and supports omitted sp.context", async () => {
-    const wsFromWd = makeTempDir("nf-plugin-wd-");
-    const wsFromHeader = makeTempDir("nf-plugin-hdr-");
-    mkdirSync(join(wsFromHeader, NANO_FLOW_DOMAIN_ROOT), { recursive: true });
-    writeFileSync(join(wsFromHeader, NANO_FLOW_DOMAIN_ROOT, "GUIDE.md"), "HEADER_GUIDE", "utf8");
-
-    const rebindSpy = vi.fn(async () => {});
-    const facade: ToolkitNanoFlowFacade = {
-      settings: () => DEFAULT_NANO_FLOW_SETTINGS,
-      rebindSession: rebindSpy,
-    };
-
-    const ensureSpy = vi.fn(async () => wsFromWd);
-    const mock = makeMockCtx({
-      withContext: false,
-      workingDirectory: { ensure: ensureSpy },
-      facade,
-    });
+  it("reads GUIDE and runs create, bind, check, dream in the selected session directory", async () => {
+    const ws = makeTempDir("nf-plugin-wd-");
+    const original = makeTempDir("nf-plugin-hdr-");
+    const domains = join(ws, NANO_FLOW_DOMAIN_ROOT);
+    mkdirSync(domains, { recursive: true });
+    writeFileSync(join(domains, "GUIDE.md"), "CURRENT_GUIDE");
+    const mock = makeMockCtx(ws);
     applyNanoFlow(mock.ctx, {});
-
-    // sp.context 缺失时不注册 user context
-    expect(mock.contexts).toHaveLength(0);
-
-    // GUIDE.md 在未传 cfg.workspace 时回落读取 agent.session.header.cwd
-    const agentWithHeader = { session: { id: "s-42", header: { cwd: wsFromHeader } } };
-    expect(mock.sections[0]!.text({ agent: agentWithHeader })).toContain("HEADER_GUIDE");
-
-    const createTool = mock.registeredTools.find((t) => t.name === "nano_flow_create")!;
-    const bindTool = mock.registeredTools.find((t) => t.name === "nano_flow_bind")!;
-    const ac = new AbortController();
-
-    // 1. workingDirectory.ensure 成功返回目录
-    const createOut = await createTool.execute(
-      { kind: "plan", domain: "demo", name: "2026-12-01-测试计划" },
-      { signal: ac.signal, agent: agentWithHeader },
+    const exec = {
+      signal: new AbortController().signal,
+      agent: { session: { id: "s-42", header: { cwd: original } } },
+    } as ToolRunContext;
+    expect(mock.sections[0]!.text({ session: exec.agent!.session })).toContain("CURRENT_GUIDE");
+    const run = (name: string, args: unknown): Promise<unknown> =>
+      mock.registeredTools.find((t) => t.name === "nano_flow_" + name)!.execute(args, exec);
+    const domain = "demo";
+    const plan = "2026-12-01-测试计划";
+    await expect(run("create", { kind: "plan", domain, name: plan })).resolves.toContain(
+      `已创建 Plan: demo/active/${plan}`,
     );
-    expect(ensureSpy).toHaveBeenCalledWith(agentWithHeader, ac.signal);
-    expect(createOut).toContain("已创建 Plan: demo/active/2026-12-01-测试计划");
-
-    // 2. bind 工具收到 wd 返回的目录与 sessionId
-    await bindTool.execute(
-      { plan: "2026-12-01-测试计划" },
-      { signal: ac.signal, agent: agentWithHeader },
-    );
-    expect(rebindSpy).toHaveBeenCalledWith(
+    expect(mock.ensure).toHaveBeenCalledWith(exec.agent, exec.signal);
+    await expect(run("bind", { plan })).resolves.toContain(`已绑定 Plan: demo/active/${plan}`);
+    expect(mock.rebindSession).toHaveBeenCalledWith(
       "s-42",
-      join(wsFromWd, NANO_FLOW_DOMAIN_ROOT, "demo", "plans", "active", "2026-12-01-测试计划"),
-      wsFromWd,
+      join(domains, domain, "plans", "active", plan),
+      ws,
     );
+    await expect(run("check", { domain })).resolves.toContain("领域文档校验通过");
+    await expect(
+      run("dream", { action: "scan", statePath: join(ws, "state.json") }),
+    ).resolves.toContain(ws);
+    expect(mock.ensure).toHaveBeenCalledTimes(4);
 
-    // 3. workingDirectory.ensure 抛错时打 warn 并回落到 session.header.cwd
-    ensureSpy.mockRejectedValueOnce(new Error("wd boom"));
-    const headerCreateOut = await createTool.execute(
-      { kind: "domain", domain: "hdr-domain" },
-      { signal: ac.signal, agent: agentWithHeader },
-    );
-    expect(mock.warnings.some((w) => w.includes("wd boom"))).toBe(true);
-    expect(headerCreateOut).toContain("已创建/检查 domain: hdr-domain");
-    expect(
-      statSync(join(wsFromHeader, NANO_FLOW_DOMAIN_ROOT, "hdr-domain", "CONTEXT.md")).isFile(),
-    ).toBe(true);
+    const host = vi
+      .spyOn(mock.ctx.workingDirectory, "host")
+      .mockReturnValue({ id: "remote", cwd: ws });
+    expect(mock.sections[0]!.text({ session: exec.agent!.session })).not.toContain("CURRENT_GUIDE");
+    for (const tool of mock.registeredTools)
+      await expect(tool.execute({}, exec)).rejects.toThrow("仅支持本地");
+    expect(mock.ensure).toHaveBeenCalledTimes(4);
+    host.mockRestore();
+    mock.ensure.mockRejectedValueOnce(new Error("wd boom"));
+    await expect(run("create", { domain })).rejects.toThrow("wd boom");
+    expect(existsSync(join(original, NANO_FLOW_DOMAIN_ROOT))).toBe(false);
   });
 });

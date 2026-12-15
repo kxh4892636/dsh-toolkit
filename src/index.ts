@@ -1,3 +1,6 @@
+import type {} from "@deepseek-ai/dsh-session-projection";
+import type { SessionId } from "@deepseek-ai/dsh-session";
+import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
 import { join } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
@@ -35,21 +38,18 @@ export const Config: Schema<Config> = z.object({
   domainRoot: z.string(),
   nanoFlowOnly: z.boolean(),
 });
-type Sess = svc.HostSessionStore;
-type Persist = svc.HostSessionPersistence;
-type Prov = { provide?: (k: string, v: unknown) => unknown };
 // 收集宿主存活会话 id（持久化 + 内存活跃）；无法列举或空列表返回 undefined 以免误清表。
 const aliveIds = async (ctx: Context, bf: string): Promise<ReadonlySet<string> | undefined> => {
-  const p = svc.serviceOf<Persist>(ctx, "sessionPersistence");
-  if (!svc.hasMethod<Persist>(p, "list")) return undefined;
+  const p: SessionPersistence | undefined = ctx.get("sessionPersistence");
+  if (!p) return undefined;
   let stage = "listing sessions";
   try {
-    const alive = new Set((await p.list()).map((s) => s.header.id));
-    const ss = svc.serviceOf<Sess>(ctx, "sessions");
+    const alive = new Set<string>((await p.list()).map((s) => s.header.id));
+    const ss = ctx.get("sessions");
     stage = "checking live sessions";
-    if (svc.hasMethod<Sess>(ss, "get"))
+    if (ss)
       for (const id of Object.keys(await ps.readBindings(bf)))
-        if (!alive.has(id) && ss.get(id)) alive.add(id);
+        if (!alive.has(id) && ss.get(id as SessionId)) alive.add(id);
     return alive.size > 0 ? alive : undefined;
   } catch (e) {
     ctx.logger.warn(`toolkit: ${stage} for binding cleanup failed: ${describeError(e)}`);
@@ -68,9 +68,10 @@ const attachHost = (
   const { logger } = ctx;
   const settings = () => nf.current();
   const notesOf = async (sid: string): Promise<routes.NotesResult | null> => {
-    const s = svc.serviceOf<Sess>(ctx, "sessions");
-    const ws =
-      cfg.workspace || (svc.hasMethod<Sess>(s, "get") ? s.get(sid)?.header?.cwd : undefined);
+    const session = ctx.get("sessions")?.get(sid as SessionId);
+    const wd = ctx.get("workingDirectory");
+    if (!cfg.workspace && session && wd?.host(session)) return null;
+    const ws = cfg.workspace || (session && (wd?.get(session) ?? session.header.cwd));
     const b = ws ? (await ps.readBindings(bf))[sid] : undefined;
     if (!ws || !b) return null;
     try {
@@ -95,27 +96,38 @@ const attachHost = (
         "toolkit: routes",
       );
   });
-  ctx.inject(["sessionController"], (c: Context) => {
-    const sessionOf = (id: string) =>
-      svc.serviceOf<Sess>(c, "sessions")?.get(id) as unknown as RotationSession | undefined;
-    c.effect(
-      () =>
-        attachRotation({
-          services: c,
-          logger,
-          presetId: NANO_FLOW_PRESET_ID,
-          settings,
-          subscribe: sub(c),
-          sessionOf,
-        }),
-      "toolkit: nano-flow rotation",
-    );
-  });
+};
+const attachSessionTools = (
+  ctx: Context,
+  bf: string,
+  settings: store.NanoFlowSettingsStore["current"],
+  onSettingsChange: store.NanoFlowSettingsStore["subscribe"],
+): void => {
+  const { logger } = ctx;
+  ctx.inject(
+    ["sessionController", "sessions", "tokenMeter", "sessionProjections"],
+    (c: Context) => {
+      const sessionOf = (id: string) =>
+        c.get("sessions")?.get(id as SessionId) as unknown as RotationSession | undefined;
+      c.effect(
+        () =>
+          attachRotation({
+            services: c,
+            logger,
+            presetId: NANO_FLOW_PRESET_ID,
+            settings,
+            subscribe: sub(c),
+            onSettingsChange,
+            sessionOf,
+          }),
+        "toolkit: nano-flow rotation",
+      );
+    },
+  );
   ctx.inject(["sessionPersistence"], (c: Context) => {
     const p = svc.serviceOf<PersistenceLike>(c, "sessionPersistence");
     const getSessionHeader = (sid: string): Record<string, unknown> | undefined => {
-      const s = svc.serviceOf<Sess>(c, "sessions");
-      const h = svc.hasMethod<Sess>(s, "get") ? s.get(sid)?.header : undefined;
+      const h = c.get("sessions")?.get(sid as SessionId)?.header;
       return isRecord(h) ? h : undefined;
     };
     const stop = attachPlanLog({
@@ -123,9 +135,21 @@ const attachHost = (
       subscribe: sub(c),
       logger,
       getSessionHeader,
+      getPreset: (id: string): string | undefined => {
+        try {
+          const session = c.get("sessions")?.get(id as SessionId);
+          if (!session) return undefined;
+          const value = c.get("sessionProjections")?.getProjections(session, ["agentPreset"])
+            .values.agentPreset;
+          return typeof value === "string" ? value : undefined;
+        } catch (e) {
+          logger.warn(`toolkit: reading preset projection failed: ${describeError(e)}`);
+          return undefined;
+        }
+      },
       ...(svc.hasMethod<PersistenceLike>(p, "open") ? { getPersistence: () => p } : {}),
     });
-    c.effect(() => () => void stop(), "toolkit: plan log");
+    c.effect(() => () => stop(), "toolkit: plan log");
   });
 };
 // 2 路分流：nanoFlowOnly 进预设半，否则挂载宿主根插件。
@@ -141,7 +165,10 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
   const tools = [
     tk.createNestedSkillTool(cfg),
     tk.createOfficeSkillsTool(),
-    tk.createNanoFlowTool({ entryUrl: nanoFlowEntryUrl(import.meta.url) }),
+    tk.createNanoFlowTool({
+      entryUrl: nanoFlowEntryUrl(import.meta.url),
+      attach: (c) => attachSessionTools(c, bf, () => nf.current(), nf.subscribe),
+    }),
   ];
   const ctrl = tk.createToolkitController({ ctx, logger, store: stateStore, tools });
   const bindQ = store.createSerialQueue();
@@ -152,8 +179,7 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
   };
   const provide = () => {
     try {
-      const d = (ctx as unknown as Prov).provide?.(svc.NANO_FLOW_SERVICE, facade);
-      return typeof d === "function" ? () => void (d as () => unknown)() : () => {};
+      return ctx.provide(svc.NANO_FLOW_SERVICE, facade);
     } catch (e) {
       return (
         logger.warn(`toolkit: providing ${svc.NANO_FLOW_SERVICE} failed: ${describeError(e)}`),
@@ -163,7 +189,7 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
   };
   ctx.effect(provide, "toolkit: nano-flow service");
   attachHost(ctx, cfg, bf, ctrl, nf);
-  ctx.effect(() => () => void ctrl.dispose(), "toolkit: controller");
+  ctx.effect(() => ctrl.dispose, "toolkit: controller");
   void nf
     .load()
     .then(() => ctrl.initialize())

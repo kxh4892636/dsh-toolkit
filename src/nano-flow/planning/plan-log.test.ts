@@ -39,12 +39,12 @@ vi.mock("node:fs/promises", async (orig: () => Promise<FsP>): Promise<FsP> => {
 type Handler = (s: unknown, e: unknown) => void;
 type Ev = { type?: string; seq?: number; time?: number; data?: unknown };
 type Rec = Record<string, unknown>;
-type Bus = { subscribe: (h: Handler) => () => void; emit: (s: unknown, e: unknown) => void };
 type Handle = Awaited<ReturnType<PersistenceLike["open"]>>;
 type Spy = ReturnType<typeof vi.fn>;
 type EnvOpts = {
   bind?: string;
   p?: PersistenceLike;
+  getPreset?: (sid: string) => string | undefined;
   hdr?: (sid: string) => Rec | undefined;
   warn?: (m: string) => void;
 };
@@ -65,15 +65,6 @@ const PLAN_PATH = ".agents/domains/d/plans/active/2026-12-01-轨迹";
 const wait = (ms: number): Promise<void> =>
   new Promise<void>((r: () => void): void => void setTimeout(r, ms));
 const bindObj = (cwd: string, planPath = PLAN_PATH): Rec => ({ planPath, cwd, boundAt: BOUND_AT });
-const createBus = (): Bus => {
-  const hs = new Set<Handler>();
-  return {
-    subscribe: (h: Handler): (() => void) => (hs.add(h), (): void => void hs.delete(h)),
-    emit: (s: unknown, e: unknown): void => {
-      for (const h of Array.from(hs)) h(s, e);
-    },
-  };
-};
 const createEnv = (o: EnvOpts = {}): Env => {
   const root = mkdtempSync(join(tmpdir(), "nf-planlog-"));
   tempDirs.push(root);
@@ -81,16 +72,17 @@ const createEnv = (o: EnvOpts = {}): Env => {
   const planDir = join(ws, PLAN_PATH);
   mkdirSync(planDir, { recursive: true });
   if (o.bind) writeFileSync(bindingsFile, JSON.stringify({ [o.bind]: bindObj(ws) }), "utf8");
-  const [bus, warnings]: [Bus, string[]] = [createBus(), []];
+  const [handlers, warnings]: [Set<Handler>, string[]] = [new Set(), []];
   const detach = attachPlanLog({
     bindingsFile,
-    subscribe: bus.subscribe,
+    subscribe: (h: Handler): (() => void) => (handlers.add(h), (): void => void handlers.delete(h)),
     ...(o.p && { getPersistence: (): PersistenceLike => o.p! }),
+    ...(o.getPreset && { getPreset: o.getPreset }),
     ...(o.hdr && { getSessionHeader: o.hdr }),
     logger: { warn: o.warn ?? ((m: string): void => void warnings.push(m)) },
   });
   const send = (s: unknown, evs: Ev | readonly Ev[]): void => {
-    for (const e of Array.isArray(evs) ? evs : [evs]) bus.emit(s, e);
+    for (const e of Array.isArray(evs) ? evs : [evs]) for (const h of handlers) h(s, e);
   };
   return { ws, planDir, bindingsFile, logFile: join(planDir, "log.jsonl"), warnings, detach, send };
 };
@@ -108,7 +100,9 @@ const ev = (type: string, seq: number, time: number | undefined, data: Rec): Ev 
 const startEv = (s: number, turn: number, t?: number): Ev => ev("turn/start", s, t, { turn });
 const userEv = (s: number, text: string, t?: number, kind?: string): Ev =>
   ev("user/message", s, t, {
-    ...(kind && { source: { kind } }),
+    ...(kind && {
+      source: { kind, ...(kind === "agent-message" && { senderSessionId: "worker" }) },
+    }),
     content: [{ type: "text", text }],
   });
 const endEv = (s: number, turn?: number, t?: number, reason?: unknown): Ev =>
@@ -131,12 +125,10 @@ const asstEv = (s: number, text: string, t: number, r?: [string, string], usage?
 };
 const callEv = (s: number, callId: string, args: string, t: number, name?: string): Ev =>
   ev("tool/call", s, t, { callId, ...(name && { name }), arguments: args });
-const resEv = (s: number, id: string, text: string, t: number, isError = false): Ev => {
-  const ref = isError ? { toolCallId: id } : { source: { callId: id } };
-  return ev("tool/result", s, t, {
-    message: { ...ref, content: [{ type: "text", text }], isError },
+const resEv = (s: number, id: string, text: string, t: number, isError = false): Ev =>
+  ev("tool/result", s, t, {
+    message: { toolCallId: id, content: [{ type: "text", text }], isError },
   });
-};
 const sessRow = (sid: string, cwd: string): string =>
   `{"v":2,"type":"session","id":"sess:${sid}","sessionId":"${sid}","ts":"${BOUND_AT}","agent":{"harness":"dsh"},"workspace":${JSON.stringify({ cwd, planPath: PLAN_PATH })}}`;
 const mockPersist = (
@@ -167,13 +159,23 @@ afterEach((): void => {
 });
 
 describe("planning/plan-log.ts", (): void => {
+  it("reads the projected preset once on reattach and falls back to binding cwd", async (): Promise<void> => {
+    const getPreset = vi.fn((): string => NANO_FLOW_PRESET_ID);
+    const { ws, logFile, detach, send } = createEnv({ bind: "s1", getPreset });
+    send({ id: "s1", header: { agentPreset: "default" } }, turnSeq(1, 1, "恢复", 100));
+    await detach();
+    expect(getPreset.mock.calls).toEqual([["s1"]]);
+    expect(readJsonl(logFile)).toMatchObject([
+      { agent: { preset: NANO_FLOW_PRESET_ID }, workspace: { cwd: ws } },
+      { id: "s1:t1" },
+    ]);
+  });
+
   it("writes full v2 session/turn without truncation, accumulates usage, and extracts reasoning/model/subCalls", async (): Promise<void> => {
     const { ws, logFile, warnings, detach, send } = createEnv({ bind: "s1" });
-    const sess = { id: "s1", header: { cwd: ws, createdAt: 1000 } };
+    const sess = { id: "s1", header: { cwd: ws, createdAt: 1000, agentPreset: "default" } };
     const [longUser, longArgs, longRes] = ["中".repeat(4500), "参".repeat(2500), "果".repeat(2600)];
-    const ptcArgs = JSON.stringify({
-      code: 'await tools.read({ file_path: "a" }); await tools["my-tool"]({}); await tools.read({ file_path: "b" });',
-    });
+    const ptcArgs = JSON.stringify({ code: "if (false) await tools.never({});" });
     const u1 = JSON.parse(
       '{"inputTokens":100,"outputTokens":50,"cacheReadTokens":20,"cacheWriteTokens":10,"reasoningTokens":30,"totalTokens":150,"costUsd":0.01,"ignored":"x"}',
     ) as Rec;
@@ -181,12 +183,15 @@ describe("planning/plan-log.ts", (): void => {
       '{"inputTokens":200,"outputTokens":70,"cacheReadTokens":40,"reasoningTokens":10,"totalTokens":270,"costUsd":0.02}',
     ) as Rec;
     send(sess, [
-      { type: "agent-preset/selected", data: { agentPreset: NANO_FLOW_PRESET_ID } },
       { type: "assistant/delta", seq: 99, data: { delta: "x" } },
+      { type: "agent-preset/selected", data: { agentPreset: NANO_FLOW_PRESET_ID } },
       startEv(10, 1, 1000),
       userEv(11, longUser, 1010),
       asstEv(12, "步骤一", 1100, ["reasoning", "先分析"], u1),
       callEv(13, "c1", ptcArgs, 1200, "run_code"),
+      ev("tool/ptc-dispatch-start", 13, 1201, { rootCallId: "c1", name: "read" }),
+      ev("tool/ptc-dispatch", 13, 1202, { rootCallId: "c1", name: "read" }),
+      ev("tool/ptc-dispatch", 13, 1203, { rootCallId: "c1", name: "my-tool" }),
       resEv(14, "c1", longRes, 1350),
       callEv(15, "c2", longArgs, 1400),
       resEv(16, "c2", "boom", 1450, true),
@@ -281,8 +286,7 @@ describe("planning/plan-log.ts", (): void => {
       "Elapsed since the preceding model-visible message: 2s",
       "请用 /ponytail、/code-spec 检查 repos/a/b 和 /etc/hosts",
     ].join("\n");
-    const ptc =
-      'await tools.skill({ name: "ptc-one" }); await tools[ "skill" ]({ name: \'ptc-two\' });';
+    const ptc = "await tools.skill({name: dynamic});";
     const img = {
       type: "image",
       attachment: { attachmentId: "att-1", mediaType: "image/png", name: "shot.png" },
@@ -296,7 +300,14 @@ describe("planning/plan-log.ts", (): void => {
       }),
       callEv(3, "s-call", JSON.stringify({ name: "domain-dsh" }), 102, "skill"),
       callEv(4, "p-call", JSON.stringify({ code: ptc }), 103, "run_code"),
-      endEv(5, 1, 110),
+      ...["ptc-one", "ptc-two"].map((name: string, i: number): Ev =>
+        ev("tool/ptc-dispatch", 5 + i, 104 + i, {
+          rootCallId: "p-call",
+          name: "skill",
+          arguments: { name },
+        }),
+      ),
+      endEv(7, 1, 110),
     ]);
     await detach();
 
@@ -341,7 +352,7 @@ describe("planning/plan-log.ts", (): void => {
       {
         source: "subagent",
         text: "Agent impl-worker sent a message:\nDone.",
-        subagent: { name: "impl-worker" },
+        subagent: { name: "impl-worker", sessionId: "worker" },
       },
       { source: "human", text: "Background subagent reviewer finished — 人类粘贴文本" },
       { source: "hook", text: "pre-hook check" },
@@ -512,7 +523,12 @@ describe("planning/plan-log.ts", (): void => {
         startEv(3, 2, BOUND_MS + 100),
         { type: "assistant/delta", seq: 4, time: BOUND_MS + 110, data: { delta: "x" } },
         userEv(5, "子会话自有轮", BOUND_MS + 120),
-        endEv(6, 2, BOUND_MS + 130),
+        ev("assistant/attempt", 6, BOUND_MS + 123, {
+          stream: [
+            { type: "chunk", chunk: { type: "usage", usage: { inputTokens: 7, outputTokens: 3 } } },
+          ],
+        }),
+        endEv(7, 2, BOUND_MS + 130),
         userEv(7, "孤立消息", BOUND_MS + 140),
       ],
       3,
@@ -526,6 +542,7 @@ describe("planning/plan-log.ts", (): void => {
 
     expect(readSpy).toHaveBeenCalledWith(3);
     const turns = readTurns(logFile);
+    expect(turns[0]!["usage"]).toEqual({ inputTokens: 7, outputTokens: 3, llmCalls: 1 });
     expect(turns.map((t: Rec): unknown => t["turn"])).toEqual([2, 3]);
     expect(turns.map((t: Rec): unknown => (t["input"] as Rec)["text"])).toEqual([
       "子会话自有轮",
@@ -546,9 +563,7 @@ describe("planning/plan-log.ts", (): void => {
     send(s1, [userEv(4, "写失败轮", BOUND_MS + 100), endEv(5, 2, BOUND_MS + 110)]);
     await wait(30);
     expect(openSpy).toHaveBeenCalledTimes(1);
-    expect(warnings.some((w: string): boolean => w.includes("simulated append failure"))).toBe(
-      true,
-    );
+    expect(warnings).toContainEqual(expect.stringContaining("simulated append failure"));
 
     send(s1, [
       userEv(6, "恢复轮三", BOUND_MS + 200),

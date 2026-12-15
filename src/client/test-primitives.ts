@@ -1,7 +1,7 @@
 import { createElement, type FC, type ReactElement, type ReactNode } from "react";
 
 /**
- * 测试替身：`@deepseek-ai/dsh-client-ui-primitives` 只存在于宿主的浏览器模块表里，
+ * 测试替身：`@deepseek-ai/dsh-client-ui-primitives/client` 只存在于宿主的浏览器模块表里，
  * 单测通过 vite 的 test.alias 指向本文件，让组件树可以在 happy-dom 下渲染。
  */
 interface ButtonProps {

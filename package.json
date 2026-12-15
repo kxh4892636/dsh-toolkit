@@ -1,6 +1,6 @@
 {
   "name": "@kxh4892636/dsh-toolkit",
-  "version": "1.0.6",
+  "version": "0.6.3",
   "description": "DSH plugin: a toolkit of independently switchable tools — nested skill discovery, office skill masking, plus the Nano Flow agent preset.",
   "license": "MIT",
   "repository": {
@@ -36,7 +36,25 @@
     "yaml": "^2.9.0"
   },
   "devDependencies": {
-    "@deepseek-ai/schemastery": "^3.18.5",
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-agent-preset-registry": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-layout": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-session": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-sidebar": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-fs": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-persistence": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-skill": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-working-directory": "0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.20.0",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^24.12.4",
     "@types/react": "^19.2.14",
@@ -51,13 +69,14 @@
     "vitest": "5.0.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.5",
-    "@deepseek-ai/dsh-fs": ">=0.2.1-rc.3",
-    "@deepseek-ai/dsh-home-paths": ">=0.2.1-rc.3",
-    "@deepseek-ai/dsh-skill": ">=0.2.1-rc.3",
-    "@deepseek-ai/schemastery": ">=3.18.5"
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-fs": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-home-paths": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-skill": "^0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.20.0"
   },
   "engines": {
+    "dsh": "^0.3.0-rc.1",
     "node": ">=22.12.0"
   },
   "packageManager": "pnpm@11.22.0",
@@ -68,6 +87,8 @@
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-session",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-conversation"

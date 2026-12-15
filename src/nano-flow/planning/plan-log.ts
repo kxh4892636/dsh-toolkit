@@ -13,7 +13,9 @@ const MAX_SESSIONS = 1024;
 const MAX_META = 2048;
 const RAW_FORMAT = "dsh-v4";
 const BUFFERED = new Set(
-  "turn/start,turn/end,user/message,assistant/message,tool/call,tool/result".split(","),
+  "turn/start,turn/end,user/message,assistant/message,assistant/attempt,tool/call,tool/result,tool/ptc-dispatch-start,tool/ptc-dispatch".split(
+    ",",
+  ),
 );
 const COMPACTION_EVENTS = new Set(["compaction/end", "compaction/summary"]);
 const SUBAGENT_KINDS = new Set(["subagent-settled", "agent-message"]);
@@ -32,17 +34,16 @@ const RE_SKILL_TAG = /<skill_content\s+name="([^"]+)">/gu;
 const RE_UNWRAP = /<\/?system-reminder>|<skill_content\s+name="[^"]+">|<\/skill_content>/gu;
 const RE_SLASH_SKILL = /(?:^|\s)\/([a-zA-Z][a-zA-Z0-9_-]*)(?=$|[\s,.;:!?，。；：！？、)）])/gu;
 const RE_SUBAGENT_HEAD = /^(?:Background subagent|Agent)\s+([^\s:：]+)/u;
-const RE_SUBCALL = /\btools(?:\.([A-Za-z_$][\w$]*)\s*\(|\[["']([^"']+)["']\])/gu;
-const RE_PTC_SKILL =
-  /\btools(?:\.skill|\[\s*["']skill["']\s*\])\s*\(\s*\{[^}]*?(?:\bname|["']name["'])\s*:\s*(["'])([^"']+)\1/gu;
 
 type Rec = Record<string, unknown>;
 type Ev = { type?: string; seq?: number; time?: number; data?: unknown };
-type RawUser = { readonly text: string; readonly sourceKind: string };
+type RawUser = { text: string; sourceKind: string; sender: string };
 type CallEntry = {
   readonly name: string;
   readonly args: string;
   readonly time: number | undefined;
+  readonly subCalls: Set<string>;
+  readonly skills: Set<string>;
 };
 type ResultEntry = {
   readonly text: string;
@@ -74,6 +75,7 @@ type Opts = {
   bindingsFile: string;
   subscribe: (l: (s: unknown, e: unknown) => void) => () => void;
   getPersistence?: () => PersistenceLike | undefined;
+  getPreset?: (sid: string) => string | undefined;
   getSessionHeader?: (sid: string) => Rec | undefined;
   logger: { warn(m: string): void };
 };
@@ -170,14 +172,18 @@ const parseUserInput = (
     kinds.push(m.sourceKind);
   }
   const [rawText, cleaned] = [rawParts.join("\n\n"), cleanParts.join("\n\n")];
-  const hasSub = kinds.some((k: string): boolean => SUBAGENT_KINDS.has(k));
+  const sub = msgs.find((m: RawUser): boolean => SUBAGENT_KINDS.has(m.sourceKind));
   const subMatch = RE_SUBAGENT_HEAD.exec(rawText.trimStart()) ?? RE_SUBAGENT_HEAD.exec(cleaned);
   let source: S.LogInputSource = S.LOG_INPUT_SOURCE.human;
-  let subagent: { readonly name?: string } | undefined;
+  let subagent: S.LogTurnRecord["input"]["subagent"];
   if (kinds.includes("schedule")) source = S.LOG_INPUT_SOURCE.schedule;
-  else if (hasSub || (!kinds.includes("user") && subMatch)) {
+  else if (sub || (!kinds.includes("user") && subMatch)) {
     source = S.LOG_INPUT_SOURCE.subagent;
-    if (subMatch?.[1]) subagent = { name: subMatch[1] };
+    if (subMatch?.[1] || sub?.sender)
+      subagent = {
+        ...(subMatch?.[1] && { name: subMatch[1] }),
+        ...(sub?.sender && { sessionId: sub.sender }),
+      };
   } else if (kinds.length > 0 && kinds.every((k: string): boolean => k !== "" && k !== "user"))
     source = kinds.includes("hook") ? S.LOG_INPUT_SOURCE.hook : S.LOG_INPUT_SOURCE.system;
   let text = cleaned;
@@ -205,12 +211,8 @@ const buildToolItems = (
   const [tools, toolSkills]: [S.LogToolItem[], string[]] = [[], []];
   for (const [callId, call] of calls.entries()) {
     const res = results.get(callId);
-    const subSet = new Set<string>();
-    if (call.name === "run_code") {
-      const code = str(parseJsonRec(call.args)?.["code"]) || call.args;
-      for (const m of code.matchAll(RE_SUBCALL)) if (m[1] ?? m[2]) subSet.add((m[1] ?? m[2])!);
-      for (const m of code.matchAll(RE_PTC_SKILL)) if (m[2]?.trim()) toolSkills.push(m[2].trim());
-    } else if (call.name === "skill") {
+    toolSkills.push(...call.skills);
+    if (call.name === "skill") {
       const s = str(parseJsonRec(call.args)?.["name"]).trim();
       if (s) toolSkills.push(s);
     }
@@ -222,10 +224,19 @@ const buildToolItems = (
       ok: res !== undefined && !res.isError,
       result: res?.text ?? "",
       ...(hasT && { durationMs: Math.max(0, res.time! - call.time!) }),
-      ...(subSet.size > 0 && { subCalls: [...subSet] }),
+      ...(call.subCalls.size > 0 && { subCalls: [...call.subCalls] }),
     });
   }
   return { tools, toolSkills };
+};
+
+const usageOf = (data: Rec): unknown => {
+  const stream = data["stream"];
+  if (data["usage"] || !Array.isArray(stream)) return data["usage"];
+  const last = stream.findLast(
+    (r: unknown): boolean => rec(r)["type"] === "chunk" && rec(rec(r)["chunk"])["type"] === "usage",
+  );
+  return rec(rec(last)["chunk"])["usage"];
 };
 
 const accumulateUsage = (acc: Partial<Record<UsageKey, number>>, raw: unknown): boolean => {
@@ -267,25 +278,35 @@ const buildTurnRecord = (sid: string, turn: number, evs: readonly Ev[]): S.LogTu
     if (e.type === "turn/start") startedAt = e.time;
     else if (e.type === "turn/end") [endedAt, endMeta] = [e.time, parseTurnEnd(d)];
     else if (e.type === "user/message") {
-      userMsgs.push({ text: textOf(d["content"]), sourceKind: str(rec(d["source"])["kind"]) });
+      const src = rec(d["source"]);
+      userMsgs.push({
+        text: textOf(d["content"]),
+        sourceKind: str(src["kind"]),
+        sender: str(src["senderSessionId"]),
+      });
       attachments.push(...attachmentsOf(d["content"]));
-    } else if (e.type === "assistant/message") {
+    } else if (e.type === "assistant/message" || e.type === "assistant/attempt") {
+      if (accumulateUsage(usageAcc, usageOf(d))) llmCalls += 1;
+      if (e.type === "assistant/attempt") continue;
       const m = rec(d["message"]);
       const [t, r] = [textOf(m["content"]), textOf(m["content"], true)];
       if (t) assistants.push(t);
       if (r) reasonings.push(r);
       const [provider, id] = [str(rec(m["source"])["provider"]), str(rec(m["source"])["model"])];
       if (provider || id) model = { ...(provider && { provider }), ...(id && { id }) };
-      if (accumulateUsage(usageAcc, d["usage"])) llmCalls += 1;
     } else if (e.type === "tool/call" && typeof d["callId"] === "string") {
       const [name, args] = [str(d["name"]) || "unknown", str(d["arguments"])];
-      calls.set(d["callId"], { name, args, time: e.time });
+      calls.set(d["callId"], { name, args, time: e.time, subCalls: new Set(), skills: new Set() });
+    } else if (e.type === "tool/ptc-dispatch-start" || e.type === "tool/ptc-dispatch") {
+      const call = calls.get(str(d["rootCallId"]));
+      const name = str(d["name"]);
+      if (!call || !name) continue;
+      call.subCalls.add(name);
+      const skill = name === "skill" && str(rec(d["arguments"])["name"]).trim();
+      if (skill) call.skills.add(skill);
     } else if (e.type === "tool/result") {
       const m = rec(d["message"]);
-      const [cid, text] = [
-        str(rec(m["source"])["callId"]) || str(m["toolCallId"]),
-        textOf(m["content"]),
-      ];
+      const [cid, text] = [str(m["toolCallId"]), textOf(m["content"])];
       if (cid) results.set(cid, { text, isError: m["isError"] === true, time: e.time });
     }
   }
@@ -424,18 +445,19 @@ const withFileLock = <T>(
   return run;
 };
 
-const updateMeta = (map: Map<string, Meta>, sid: string, h: Rec, patch?: Partial<Meta>): Meta => {
-  const p = map.get(sid);
-  const parentSession = str(h["parentSession"]) || p?.parentSession;
+const updateMeta = (ctx: LogCtx, sid: string, h: Rec, e?: Ev): Meta => {
+  const p = ctx.metaMap.get(sid);
+  const selected = e?.type === "agent-preset/selected" && str(rec(e.data)["agentPreset"]);
+  const label = e?.type === "subagent/descriptor" && str(rec(e.data)["label"]);
+  const parentSession = h["origin"] === "subagent" ? str(h["parentSession"]) : p?.parentSession;
   const depth = typeof h["delegationDepth"] === "number" ? h["delegationDepth"] : p?.depth;
-  const preset = patch?.preset ?? (str(h["agentPreset"]) || p?.preset);
-  const isSubagent =
-    h["origin"] === "subagent" || Boolean(parentSession) || (depth ?? 0) > 0 || p?.isSubagent;
+  const preset = selected || (p?.preset ?? ctx.opts.getPreset?.(sid) ?? str(h["agentPreset"]));
+  const isSubagent = h["origin"] === "subagent" || p?.isSubagent;
   const c = h["createdAt"];
   const createdAt = typeof c === "number" || typeof c === "string" ? c : p?.createdAt;
-  const agentName = patch?.agentName || p?.agentName;
+  const agentName = label || p?.agentName;
   const next: Meta = { parentSession, depth, agentName, preset, isSubagent, createdAt };
-  setBounded(map, sid, next, MAX_META);
+  setBounded(ctx.metaMap, sid, next, MAX_META);
   return next;
 };
 
@@ -445,10 +467,10 @@ const resolveBinding = async (sid: string, ctx: LogCtx): Promise<PlanBinding | u
   for (let cur: string | undefined = sid; cur && !visited.has(cur);) {
     visited.add(cur);
     if (bindings[cur]) return bindings[cur];
+    const h: Rec | undefined = ctx.opts.getSessionHeader?.(cur);
     cur =
       ctx.metaMap.get(cur)?.parentSession ||
-      str(rec(ctx.opts.getSessionHeader?.(cur))["parentSession"]) ||
-      undefined;
+      (h?.["origin"] === "subagent" ? str(h["parentSession"]) : undefined);
   }
   return undefined;
 };
@@ -476,7 +498,7 @@ const appendRecords = async (
   if (!lines.length) return true;
   if (!st.hdr) {
     const hostHdr = ctx.opts.getSessionHeader?.(st.sid);
-    const meta = hostHdr ? updateMeta(ctx.metaMap, st.sid, hostHdr) : ctx.metaMap.get(st.sid);
+    const meta = hostHdr ? updateMeta(ctx, st.sid, hostHdr) : ctx.metaMap.get(st.sid);
     lines.unshift(JSON.stringify(buildSessionRecord(st.sid, cwd, b, meta)));
   }
   const write = (): Promise<void> => appendFile(logFile, `${lines.join("\n")}\n`, "utf8");
@@ -535,9 +557,9 @@ const flushCompaction = async (st: State, e: Ev, ctx: LogCtx, after?: number): P
   await appendRecords(st, binding, build, ctx);
 };
 
-// 订阅 session/event：缓冲 6 类轮次事件并记录子代理谱系与 compaction，按 v2 schema 落盘。
+// 订阅 session/event：缓冲轮次事件并记录子代理谱系与 compaction，按 v2 schema 落盘。
 export const attachPlanLog = (options: Opts): (() => Promise<void>) => {
-  const [sessions, presets] = [new Map<string, State>(), new Map<string, boolean>()];
+  const sessions = new Map<string, State>();
   const ctx: LogCtx = { opts: options, metaMap: new Map(), fileLocks: new Map() };
   const ensureState = (sid: string, cwd: string): State => {
     const st = sessions.get(sid) ?? makeState(sid, cwd);
@@ -558,20 +580,9 @@ export const attachPlanLog = (options: Opts): (() => Promise<void>) => {
     const [sid, e] = [str(rawSession["id"]), rawEvent as Ev];
     if (!sid || !e.type) return;
     const h = rec(rawSession["header"]);
-    const meta = updateMeta(ctx.metaMap, sid, h);
-    if (e.type === "agent-preset/selected") {
-      const preset = str(rec(e.data)["agentPreset"]);
-      if (preset) updateMeta(ctx.metaMap, sid, h, { preset });
-      setBounded(presets, sid, preset === NANO_FLOW_PRESET_ID, MAX_META);
-      return;
-    }
-    if (e.type === "subagent/descriptor") {
-      const label = str(rec(e.data)["label"]);
-      return void (label && updateMeta(ctx.metaMap, sid, h, { agentName: label }));
-    }
-    if (!meta.isSubagent && presets.get(sid) === false) return;
+    const meta = updateMeta(ctx, sid, h, e);
+    if (!meta.isSubagent && meta.preset && meta.preset !== NANO_FLOW_PRESET_ID) return;
     const cwd = str(h["cwd"]);
-    if (!cwd && !meta.parentSession) return;
     if (COMPACTION_EVENTS.has(e.type)) {
       const st = ensureState(sid, cwd);
       const after = st.turn ?? st.lastTurn;
@@ -594,6 +605,6 @@ export const attachPlanLog = (options: Opts): (() => Promise<void>) => {
     unsub();
     for (const st of sessions.values()) await st.chain.catch(noop);
     for (const lock of ctx.fileLocks.values()) await lock.catch(noop);
-    for (const m of [sessions, presets, ctx.metaMap, ctx.fileLocks]) m.clear();
+    for (const m of [sessions, ctx.metaMap, ctx.fileLocks]) m.clear();
   };
 };

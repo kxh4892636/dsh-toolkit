@@ -100,6 +100,10 @@ const parseSettings = (raw: unknown, base: NF): NF => {
 };
 export const createNanoFlowSettingsStore = (io: TextFileIo, logger: { warn(m: string): void }) => {
   const s = createFileStore<NF>(io, C.DEFAULT_NANO_FLOW_SETTINGS);
+  const listeners = new Set<() => void>();
+  const notify = (): void => {
+    for (const listener of Array.from(listeners)) listener();
+  };
   return {
     current: s.get,
     load: (): Promise<NF> =>
@@ -116,10 +120,21 @@ export const createNanoFlowSettingsStore = (io: TextFileIo, logger: { warn(m: st
         }
       }),
     update: (p: unknown): Promise<NF> =>
-      s.save(
-        (c) => parseSettings(p, c),
-        (v) => ({ version: 1, ...v }),
-      ),
+      s
+        .save(
+          (c) => parseSettings(p, c),
+          (v) => ({ version: 1, ...v }),
+        )
+        .then((v) => {
+          notify();
+          return v;
+        }),
+    subscribe: (listener: () => void): (() => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
   };
 };
 export type NanoFlowSettingsStore = ReturnType<typeof createNanoFlowSettingsStore>;

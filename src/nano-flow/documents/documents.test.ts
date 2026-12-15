@@ -609,25 +609,36 @@ describe("rules.ts", () => {
 
     // 符号链接目录逃逸（且不得在外部创建深层子目录）
     const linkDir = join(root, "link-dir");
-    fs.symlinkSync(outside, linkDir, "dir");
+    fs.symlinkSync(outside, linkDir, process.platform === "win32" ? "junction" : "dir");
     expect(writer.write(join(linkDir, "x.txt"), "bad")).toBe("rejected");
     expect(errs.at(-1)).toContain("目标解析到工作区外");
     expect(writer.write(join(linkDir, "nested/deep/x.txt"), "bad")).toBe("rejected");
     expect(errs.at(-1)).toContain("目标解析到工作区外");
     expect(fs.existsSync(join(outside, "nested"))).toBe(false);
 
-    // 符号链接文件逃逸
-    const outsideFile = writeFile(outside, "target.txt", "orig");
-    const linkFile = join(root, "link-file.txt");
-    fs.symlinkSync(outsideFile, linkFile, "file");
-    expect(writer.write(linkFile, "bad")).toBe("rejected");
-    expect(errs.at(-1)).toContain("目标文件解析到工作区外");
-
     // 目标是已存在目录导致写入失败
     const dirTarget = join(root, "existing-dir");
     fs.mkdirSync(dirTarget);
     expect(writer.write(dirTarget, "fail")).toBe("rejected");
     expect(errs.at(-1)).toContain("写入失败");
+  });
+
+  it("拒绝指向工作区外部的文件软链接", ({ skip }) => {
+    const root = makeTempDir("dsh-writer-link-");
+    const outside = makeTempDir("dsh-writer-out-");
+    const errs: string[] = [];
+    const writer = createWorkspaceWriter(root, (_, msg) => errs.push(msg));
+    const file = writeFile(outside, "target.txt", "orig");
+    const link = join(root, "link.txt");
+    try {
+      fs.symlinkSync(file, link, "file");
+    } catch (e) {
+      if (process.platform === "win32" && (e as NodeJS.ErrnoException).code === "EPERM")
+        return skip("Windows 缺少文件软链接权限");
+      throw e;
+    }
+    expect(writer.write(link, "bad")).toBe("rejected");
+    expect(errs.at(-1)).toContain("目标文件解析到工作区外");
   });
 });
 

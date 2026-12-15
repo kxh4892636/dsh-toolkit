@@ -1,20 +1,16 @@
+import type {} from "@deepseek-ai/dsh-client-ui-conversation/client";
+import type {} from "@deepseek-ai/dsh-client-ui-layout/client";
+import type {} from "@deepseek-ai/dsh-client-ui-session/client";
+import type {} from "@deepseek-ai/dsh-client-ui-sidebar/client";
+import type { SlotRegistry } from "@deepseek-ai/dsh-client-ui-renderer/client";
 import React, { type ReactElement } from "react";
 import { PANEL_ID, PANEL_LABEL } from "../contract.js";
 import { NotesDock } from "./notes-dock.js";
 import { ToolkitPanel } from "./toolkit-panel.js";
-export type ClientSlotOptions = {
-  readonly name: string;
-  readonly id?: string;
-  readonly key?: string;
-  readonly order?: number;
-  readonly label?: string | (() => string);
-};
-export type ClientContext = {
-  readonly slots: {
-    inject(key: string, contribute: () => (() => void) | void): (() => void) | void;
-    register(options: ClientSlotOptions, component: (props: never) => unknown): () => void;
-  };
-};
+
+export interface ClientContext {
+  readonly slots: Pick<SlotRegistry, "inject" | "register">;
+}
 export interface PanelIconProps {
   readonly size?: number;
   readonly active?: boolean;
@@ -37,10 +33,16 @@ export const ToolkitPanelIcon: React.FC<PanelIconProps> = (props: PanelIconProps
     </svg>
   );
 };
-const SLOTS: [ClientSlotOptions, (props: never) => unknown][] = [
-  [{ name: "sidebar.panellist", id: PANEL_ID, order: 30, label: PANEL_LABEL }, ToolkitPanelIcon],
-  [{ name: "main", key: PANEL_ID }, ToolkitPanel],
-  [{ name: "conversation.input.dock", id: "nano-flow-notes", order: 5 }, NotesDock],
-];
-export const apply = (ctx: ClientContext): void =>
-  SLOTS.forEach(([o, c]) => ctx.slots.inject(o.name, () => ctx.slots.register(o, c)));
+
+export const apply = ({ slots }: ClientContext): void => {
+  slots.inject("sidebar.panellist", () =>
+    slots.register(
+      { name: "sidebar.panellist", id: PANEL_ID, order: 30, label: PANEL_LABEL },
+      ToolkitPanelIcon,
+    ),
+  );
+  slots.inject("main", () => slots.register({ name: "main", key: PANEL_ID }, ToolkitPanel));
+  slots.inject("conversation.input.dock", () =>
+    slots.register({ name: "conversation.input.dock", id: "nano-flow-notes", order: 5 }, NotesDock),
+  );
+};

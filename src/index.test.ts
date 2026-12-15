@@ -54,6 +54,10 @@ const createMockContext = (opts: HarnessOptions = {}) => {
   const ctxObj: Record<string, unknown> = {
     logger: { warn: (m: string) => warnings.push(m) },
     get: (k: string) => services[k],
+    agentPresets: {
+      register: async () => vi.fn(),
+      list: async () => [{ id: C.NANO_FLOW_PRESET_ID }],
+    },
     effect: (fn: () => (() => void) | void, label = "") => {
       const dispose = fn();
       effects.push({ label, dispose: typeof dispose === "function" ? dispose : () => {} });
@@ -155,9 +159,13 @@ describe("src/index", () => {
 
   it("nanoFlowOnly=true 仅分流到预设半，不挂载宿主服务与路由", () => {
     const h = createMockContext();
+    Object.assign(h.ctx, {
+      systemPrompt: { section: vi.fn(), context: vi.fn() },
+      tools: { register: vi.fn() },
+    });
     apply(h.ctx, { nanoFlowOnly: true });
 
-    expect(h.injectedDeps).toEqual([["tools", "systemPrompt"]]);
+    expect(h.injectedDeps).toEqual([["tools", "systemPrompt", "workingDirectory", "agents"]]);
     expect(h.provided.size).toBe(0);
     expect(h.routes.size).toBe(0);
   });
@@ -179,7 +187,7 @@ describe("src/index", () => {
     );
 
     const officeSkill = {
-      name: "office-docx",
+      name: "office",
       provider: "dsh-office",
       source: "bundled",
       description: "d",
@@ -196,7 +204,12 @@ describe("src/index", () => {
     }));
     const sessionController = { prompt: origPrompt };
     const tokenMeter = {
-      contextPressure: vi.fn(() => ({ projectedTokens: 10, contextWindow: 1000 })),
+      contextPressure: vi.fn(() => ({ pressureTokens: 10, contextWindow: 1000 })),
+    };
+    const projectionUnwatch = vi.fn();
+    const sessionProjections = {
+      getProjections: vi.fn(() => ({ values: {} })),
+      onChanged: vi.fn(() => projectionUnwatch),
     };
     const sessions = {
       get: vi.fn((id: string) => (id === "live-1" ? { id, header: { cwd: root } } : undefined)),
@@ -215,6 +228,7 @@ describe("src/index", () => {
         skills: skillsSvc,
         sessionController,
         tokenMeter,
+        sessionProjections,
         sessions,
         sessionPersistence,
       },
@@ -251,16 +265,24 @@ describe("src/index", () => {
     expect(postRes.status).toBe(200);
     expect(facade.settings().rotateAt).toBe(0.7);
 
+    expect(sessionController.prompt).toBe(origPrompt);
+    await h.callRoute(C.TOOLKIT_STATE_PATH, {
+      method: "POST",
+      body: JSON.stringify({ id: TOOL_IDS.nanoFlow, enabled: true }),
+    });
+    await vi.waitFor(() => expect(sessionController.prompt).not.toBe(origPrompt));
     // 轮转已包住 sessionController.prompt，触发一次调用验证 sessionOf 正常委托
     expect(sessionController.prompt).not.toBe(origPrompt);
     await sessionController.prompt({ mode: "queue", sessionId: "live-1" } as never);
     expect(sessions.get).toHaveBeenCalledWith("live-1");
-    expect(tokenMeter.contextPressure).toHaveBeenCalled();
+    expect(origPrompt).toHaveBeenCalledTimes(1);
+    expect(sessionProjections.onChanged).toHaveBeenCalledTimes(1);
 
     // 清理卸载：恢复 skills、恢复 prompt、释放路由与 service
     h.disposeAll();
     expect(provideDisposer).toHaveBeenCalledTimes(1);
     expect(sessionController.prompt).toBe(origPrompt);
+    expect(projectionUnwatch).toHaveBeenCalledTimes(1);
     expect(skillsSvc.get).toBe(origGet);
     for (const u of h.routeUnregs) expect(u).toHaveBeenCalledTimes(1);
   });
@@ -414,6 +436,14 @@ describe("src/index", () => {
     expect(resBad.status).toBe(200);
     expect(await resBad.json()).toEqual({ snapshot: null });
     expect(h.warnings.at(-1)).toContain("notes snapshot failed");
+
+    h.services["sessions"] = { get: () => ({ header: {} }) };
+    h.services["workingDirectory"] = { get: () => ws, host: () => undefined };
+    const current = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s-cwd");
+    expect((await current.json()).snapshot).toBeTruthy();
+    h.services["workingDirectory"] = { host: () => ({ id: "remote", cwd: ws }) };
+    const remote = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s-cwd");
+    expect(await remote.json()).toEqual({ snapshot: null });
 
     // 缺 sessions 服务 -> snapshot: null
     delete h.services["sessions"];

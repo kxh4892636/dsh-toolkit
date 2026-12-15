@@ -1,9 +1,7 @@
 import React, { useEffect, useState, type ReactElement, type ReactNode } from "react";
-import { Tooltip } from "@deepseek-ai/dsh-client-ui-primitives";
+import { Tooltip } from "@deepseek-ai/dsh-client-ui-primitives/client";
 import * as C from "../contract.js";
-import { isRecord } from "../shared/guards.js";
 import { fetchNotesSnapshot } from "./api.js";
-import { ensureToolkitStyles } from "./styles.js";
 type Status = C.PanelNoteStatus;
 type Snap = C.NotesSnapshot | null | undefined;
 const MS = C.NANO_FLOW_NOTES_REFRESH_MS;
@@ -15,9 +13,8 @@ const EMPTY = (
   </li>
 );
 export interface NotesDockProps {
-  readonly sessionId?: string;
-  readonly useProjection?: (key: string) => unknown;
-  readonly useSession?: <S>(selector: (snapshot: { readonly sessionId: string }) => S) => S;
+  readonly sessionId: string;
+  readonly useProjection: (key: "agentPreset") => unknown;
 }
 const tipOf = (n: C.PanelNote): string =>
   [n.description.trim(), n.reason && "原因：" + n.reason, n.nextStep && "下一步：" + n.nextStep]
@@ -82,19 +79,12 @@ class NotesErrorBoundary extends React.Component<{ children?: ReactNode }, { fai
     return this.state.failed ? null : this.props.children;
   }
 }
-interface ViewProps {
-  readonly sid: string;
-  readonly proj: (key: string) => unknown;
-}
-const NotesPanelView: React.FC<ViewProps> = (props: ViewProps): ReactElement | null => {
-  const { sid, proj } = props;
-  ensureToolkitStyles();
+const NotesPanelView: React.FC<NotesDockProps> = (props: NotesDockProps): ReactElement | null => {
+  const { sessionId: sid, useProjection } = props;
   const [collapsed, setCollapsed] = useState(false);
-  const preset = proj("agentPreset");
+  const preset = useProjection("agentPreset");
   const snap = useNotes(sid, preset);
   if (preset !== C.NANO_FLOW_PRESET_ID || !snap) return null;
-  const hasTip =
-    typeof Tooltip === "function" || (isRecord(Tooltip) && Tooltip["$$typeof"] !== undefined);
   const renderNote = (n: C.PanelNote): ReactElement => {
     const tip = { label: tipOf(n), side: "top" as const, delayMs: 200, portal: true };
     const row = (
@@ -105,7 +95,7 @@ const NotesPanelView: React.FC<ViewProps> = (props: ViewProps): ReactElement | n
     );
     return (
       <li key={n.name} className="dshtk-notes-item" data-status={n.status}>
-        {hasTip ? <Tooltip {...tip}>{row}</Tooltip> : <span title={tip.label}>{row}</span>}
+        <Tooltip {...tip}>{row}</Tooltip>
       </li>
     );
   };
@@ -131,22 +121,9 @@ const NotesPanelView: React.FC<ViewProps> = (props: ViewProps): ReactElement | n
     </section>
   );
 };
-interface DockSessProps {
-  readonly proj: (key: string) => unknown;
-  readonly sess: NonNullable<NotesDockProps["useSession"]>;
-}
-const SessionDock: React.FC<DockSessProps> = (props: DockSessProps): ReactElement | null => {
-  const { proj, sess } = props;
-  const sid = sess((s) => s.sessionId);
-  return sid ? <NotesPanelView key={sid} sid={sid} proj={proj} /> : null;
-};
-export const NotesDock: React.FC<NotesDockProps> = (props: NotesDockProps): ReactElement | null => {
-  const { sessionId: sid, useProjection: proj, useSession: sess } = props;
-  if (typeof proj !== "function") return null;
-  const el = sid ? (
-    <NotesPanelView key={sid} sid={sid} proj={proj} />
-  ) : typeof sess === "function" ? (
-    <SessionDock proj={proj} sess={sess} />
+export const NotesDock: React.FC<NotesDockProps> = (props: NotesDockProps): ReactElement | null =>
+  props.sessionId ? (
+    <NotesErrorBoundary key={props.sessionId}>
+      <NotesPanelView {...props} />
+    </NotesErrorBoundary>
   ) : null;
-  return el && <NotesErrorBoundary>{el}</NotesErrorBoundary>;
-};

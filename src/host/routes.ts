@@ -49,7 +49,8 @@ export const registerToolkitRoutes = (o: ToolkitRoutesOptions): (() => void) => 
   const noCache = { "cache-control": "no-cache" };
   const stops = [
     reg(C.TOOLKIT_STATE_PATH, ["GET", "POST"], async (req) => {
-      if (req.method === "GET") return json<C.ToolkitStateResponse>({ tools: o.controller.list() });
+      if (req.method === "GET")
+        return json<C.ToolkitStateResponse>({ tools: await o.controller.list() });
       const raw = await readJson(req);
       if (raw === undefined) return fail(400, "invalid-body", "request body is not JSON");
       const [id, on] = isRecord(raw) ? [raw["id"], raw["enabled"]] : [undefined, undefined];
