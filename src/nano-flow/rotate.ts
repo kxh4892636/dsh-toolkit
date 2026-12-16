@@ -8,7 +8,7 @@ import { describeError, isRecord } from "../shared/guards.js";
 const PRE_PROMPT =
   "（轮转前检查点）上下文已达轮转阈值，即将执行轮转。若有进行中任务请先暂停，立即把当前进度、关键上下文与下一步更新到当前 Plan 的 `spec.md` 与 note，然后结束本轮；轮转压缩完成后会自动恢复并继续执行。";
 const POST_PROMPT =
-  "（轮转后恢复）轮转已结束。读取 `spec.md` 与 `notes_index.md`，执行 `nano_flow_check`；若轮转前有未完成的进行中任务，请继续执行。";
+  "/kxh-flow\n（轮转后恢复）轮转已结束。读取 `spec.md` 与 `notes_index.md`，执行 `nano_flow_check`；若轮转前有未完成的进行中任务，请继续执行。";
 const TURN_WAIT_MS = 10 * 60 * 1000;
 const ABORTED_TURN_REASONS = new Set(["aborted", "error", "blocked"]);
 

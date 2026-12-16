@@ -27,8 +27,8 @@ export const textOf = (req: Record<string, unknown>): string =>
 
 export const promptLabel = (req: Record<string, unknown>): string => {
   const text = textOf(req);
-  if (text.startsWith("（轮转前")) return "PRE";
-  if (text.startsWith("（轮转后")) return "POST";
+  if (text.includes("（轮转前检查点）")) return "PRE";
+  if (text.includes("（轮转后恢复）")) return "POST";
   return text.slice(0, 6);
 };
 

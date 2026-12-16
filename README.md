@@ -198,7 +198,8 @@ metadata:
      `compaction/start|summary|end` 与一条 `compact-checkpoint` 替换消息；手动路径只保留最后一个
      surface 节点，其余全部摘要化；
   3. 再以 `mode: "queue"` 注入后置恢复提示词（告知轮转已结束，读取 `spec.md` 与 `notes_index.md`，
-     执行 `nano_flow_check`，并继续执行轮转前未完成的任务）；宿主准入（`accepted`）即完成本轮轮转收尾，
+     执行 `nano_flow_check`，并继续执行轮转前未完成的任务；开头独立一行附 `/kxh-flow` 手势，由宿主
+     在恢复轮注入 kxh-flow 技能正文）；宿主准入（`accepted`）即完成本轮轮转收尾，
      不阻塞续跑 turn 期间的再次压力越线与二次轮转；
   4. 按 FIFO 放行轮转期间暂存的同会话用户 queue 请求（排在后置恢复之后）。自动路径没有原始用户请求要补投。
      注入都换新 `requestId`、直接走原 `prompt`，不再进暂存闸门，也不改写用户原文。

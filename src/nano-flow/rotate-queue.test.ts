@@ -72,6 +72,8 @@ describe("rotate.ts queue serialization", () => {
     expect(postReq["mode"]).toBe("queue");
     expect(textOf(postReq)).toContain("轮转已结束");
     expect(textOf(postReq)).toContain("继续执行");
+    expect(textOf(postReq)).toMatch(/^\/kxh-flow\n/);
+    expect(textOf(postReq)).toMatch(/(^|\s)\/kxh-flow(?=\s|$)/);
     expect(h.origPrompt.mock.calls[2]![0]).toBe(held);
 
     // 续跑 turn 2 尚未结束，压力再次越线即可直接触发第二次轮转。
@@ -211,7 +213,7 @@ describe("rotate.ts queue serialization", () => {
     h.origPrompt.mockImplementation(async (req) => {
       const text = textOf(req);
       released.push(
-        text.startsWith("（轮转前") ? "PRE" : text.startsWith("（轮转后") ? "POST" : text,
+        text.includes("（轮转前检查点）") ? "PRE" : text.includes("（轮转后恢复）") ? "POST" : text,
       );
       if (text.startsWith("MSG_0")) {
         await new Promise<void>((resolve) => {
