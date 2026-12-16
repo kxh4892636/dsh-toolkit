@@ -4,7 +4,7 @@
 
 ## 1. 出图
 
-动笔写 SVG 前，按顺序读齐并套用 `diagram-design` 正式模板：
+严禁跳过 `diagram-design` 手写裸 SVG；动笔前按顺序读齐并套用正式模板：
 
 1. 读 `<diagram-design-root>/SKILL.md` 选定图型；涉及状态、门禁或风险流转时先读 `references/semantic-patterns.md`。
 2. 读所选图型的 `references/type-<type>.md` 与 `references/primitives-core.md`（加旁注时补读 `references/primitive-annotation.md`）。

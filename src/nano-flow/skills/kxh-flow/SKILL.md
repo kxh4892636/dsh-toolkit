@@ -6,20 +6,20 @@ disable-model-invocation: true
 
 # kxh-flow
 
-本技能目录路径来自 `<skill_resources>` 中的 `Base directory`（下文记作 `<skill-dir>`）。
+本技能目录路径来自 `<skill_resources>` 中的 `Base directory`（下文记作 `<skill-dir>`）。同一会话启用 `/kxh-flow` 后，后续同类开发轮次默认延续本流水线，无需每轮重敲。
 
 ## 必选触发（Non-negotiables）
 
-- **启动任何子代理** → 首行固定写 `先完整阅读 <skill-dir>/worker.md 并严格遵守。`，正文只给目标、文件路径指针、验收门槛与禁碰清单。
-- **改文件或提交前** → 先查 `git status` / `git diff`；原地保留并发人工手改，用户声明「我手动修改了 / 不要动」的文件严禁改写，提交时按需适配受影响的测试。
-- **写或改代码** → 先定数据结构与调用方契约，加载 `code-spec` + `ponytail`；增量需求严控最小 diff 不顺手重构历史；能用宿主原生、已有 helper、结构化配置（YAML/JSON）或改提示词解决的，不新写胶水代码。
-- **提交代码前** → 完整跑完 `ponytail-review`（多文件或高风险改动派独立审查子代理，连带 `code-spec` 核查）→ 自动修复全部有效发现 → 质量门禁与实测通过 → 本地 `commit`（不截断审查，默认不 `push`、不部署）。
-- **全新页面或新交互** → 先 `hallmark` 出低成本 HTML 交互示意对齐再写业务代码；涉及 Figma 设计稿 → `codin-design-to-code`。
-- **真物实证** → 不以「编译过 / 单测绿」冒充完成；前端、线上路由或 PPE 验收 → `browser-skill`；代理规则、抓包重放或远端机器操作 → `bifrost`；其余按域走真实数据、历史回放或量化前后对比。用户明示豁免或自测时直接放行，不加多余门禁。
-- **平台实查与执行** → 飞书读写 → `lark-cli`；字节内部研发平台 → `bytedcli`；电商治理、造数与研发工作流 → `ecomcli`；Fornax 平台与轨迹对齐检测 → `fornax-cli`。
-- **画图 / 写 Agent 文档 / Plan 保鲜** → 图表 → `diagram-design`；写或改 skill、提示词、`AGENTS.md` → `writing-for-agents`；active Plan note 超限或保鲜 → `compress-notes`。
-- **重复出现的手工流程** → 优先沉淀为脚本、workflow 或 skill（Build the Lever），不反复手工硬做。
-- **仅手调技能（禁止经 `skill` 工具调用）** → 需整仓审计、最小可视化讲解、美观飞书文档、笔记/Anki/面试或记忆维护时，仅提示用户手动输入 `/ponytail-audit`、`/show-me`、`/pretty-doc`、`/learning` 或 `/dream`。
+- **启动任何子代理** → 首行固定写 `先完整阅读 <skill-dir>/worker.md 并严格遵守。`，正文只给目标、文件路径指针、验收门槛与禁碰清单。长耗时部署或流水线等待，派只读 watcher 子代理盯盘替代主会话空转。
+- **改文件或提交前** → 先查 `git status` / `git diff`；原地保留并发人工手改，用户声明「手动修改了 / 不要动」的文件绝不覆盖，并主动检查受影响的测试断言。
+- **写或改代码** → 先定数据结构与调用方契约，加载 `code-spec` + `ponytail`；**存量仓增量改动最小 diff 绝对优先于 `code-spec` 存量规范**，不顺手重构历史；优先复用宿主原生能力、已有 helper 或结构化配置（YAML/JSON）。
+- **提交代码前** → 跑完完整 `ponytail-review`（多文件、高风险或涉及 DB/并发/状态机的热修均不得跳过，优先派独立审查子代理连带 `code-spec` 核查）→ 自动修复全部有效发现 → 门禁与实测通过 → 本地 `commit`。
+- **全新页面或新交互** → 先 `hallmark` 出交互原型（交付前做真实点击冒烟，支持输出自包含单 HTML）；涉及 Figma → `codin-design-to-code`。**原型只对齐功能与交互，真实页面样式必须对齐现有后台组件**。
+- **真物实证** → 对照需求或预期输出逐块核对业务语义，不只验编译通过或 HTTP 200；前端/线上/PPE → `browser-skill` 截屏核查表单与列表 `gap`、Tag 对比度与意外横向滚动；代理/抓包/远端 → `bifrost`；其余按域走真实数据或回放对比。用户明示豁免实测或自测时立即放行。
+- **平台实查与执行** → 飞书读写 → `lark-cli`；字节内部研发平台 → `bytedcli`；电商治理、造数与研发工作流 → `ecomcli`；Fornax 平台与轨迹对齐 → `fornax-cli`。
+- **画图 / Agent 文档 / Plan 保鲜** → 图表 → `diagram-design`；写或改 skill、提示词、`AGENTS.md` → `writing-for-agents`；active Plan note 超限或保鲜 → `compress-notes`。
+- **重复手工流程** → 优先沉淀为脚本、workflow 或 skill（Build the Lever）。
+- **仅手调技能（仅提示用户手动输入，不经 `skill` 工具调用）** → `/ponytail-audit`、`/show-me`、`/pretty-doc`、`/learning`、`/dream`。
 
 ## 任务分流（Playbooks）
 
@@ -34,13 +34,13 @@ disable-model-invocation: true
 
 ## 授权、子代理与 Git
 
-- **两段式授权**：范围或架构未定时先走只读调研；需求明确或拍板后，端到端自主跑完到验收与本地 `commit`，不逐小步请示。
-- **结构化提问**：需要用户裁决时用 `ask_user_question`（选项精简，推荐项放首位），不在正文甩长串问题。
-- **强制停顿点**：`git push`、部署/发布、删数据或远端分支、改写用户手改文件、超出范围的破坏性重写，一律等用户显式指令。
-- **主从写边界**：主会话独享共享契约、互不重叠的文件切片、Plan/note 维护、最终门禁与 `git commit`；实现/调研/测试子代理默认禁 `commit`、`push` 与改 `.agents/domains/`（brief 显式授权除外）。
-- **干净 Git**：本地未推送提交的修补优先 `amend` / `reset`（不改已推送历史）；临时产物与废弃 worktree 用完即删；容器根仓不新建多余开发分支。
+- **两段式授权**：范围未定时先只读调研；需求明确、拍板，或用户单句已包含 `push`/PPE 部署或闭环自迭代授权时，端到端自主跑完（自迭代保留回退能力）。
+- **编号列表提问**：需要用户裁决或人工配合时，直接用紧凑编号列表 + 推荐项（便于 `1 A / 2 B` 直答），不强制 `ask_user_question`。
+- **强制停顿点**：未获本轮明确指令的 `git push`、部署/发布、删数据或远端分支、改写用户手改文件、超范围破坏性重写，一律先停下等确认。
+- **主从写边界**：主会话独享共享契约、无重叠文件切片、Plan/note 维护、最终门禁与 `git commit`；子代理默认禁 `commit`、`push` 与改 `.agents/domains/`（brief 显式授权除外）。
+- **干净 Git**：未推送提交的修补优先 `amend`/`reset`；合入后主动清理本次 `.temp/` 临时产物与 `.worktrees/` 废弃工作树；容器根仓分支与 commit 标记遵循所在工作区 `AGENTS.md`。
 
 ## 回复收尾
 
-- 精准回应用户点名的符号、链路或问题；方案对照与链路摘要优先用表格。
+- 紧扣用户点名的符号、链路或问题直答；方案对照与链路摘要优先表格；索要可复制文本或 URL 时先给纯文本结果。
 - 编码交付收尾列出：改动文件、实测量化证据、审查修复项、跳过项与残余风险。

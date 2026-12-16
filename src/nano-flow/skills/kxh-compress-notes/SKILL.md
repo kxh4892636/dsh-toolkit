@@ -17,7 +17,7 @@ description: 压缩 Plan 的 note 数量时使用；当 nano_flow_check 报 acti
 
 ### 1. 盘点
 
-读 `spec.md`、`notes_index.md` 和全部 note，按**交付单元**分组；每组记下结论、验收证据、状态和引用关系。
+读 `spec.md`、`notes_index.md` 和全部 note，按**交付单元**分组；每组记下结论、验收证据、状态和引用关系。顺手清查 Plan 目录下散落的独有附件，引导归拢到 `<plan>/artifacts/`。
 
 完成条件：每条 note 都能归到一个交付单元，或标为「待删除候选」。
 
@@ -38,6 +38,8 @@ description: 压缩 Plan 的 note 数量时使用；当 nano_flow_check 报 acti
 合并与删除完成后，再统一重排；不要在压缩中途边删边改号，避免 `related_noted` 指向旧编号。
 
 按保留 note 的当前顺序从 `001` 连续重编，删掉空号与跨轮遗留的旧号；同步文件名、YAML `name`、`related_noted` 与 spec 的追踪表。
+
+大规模压缩或重排用单脚本原子执行（或子代理先写 `.temp/`，主代理验收后原子替换），正则替换必须锚定目标 Plan 目录与完整 `NNN-标题`，避免跨域误改或上下文轮转中断留半截现场。
 
 完成条件：编号从 `001` 到 `N` 连续，`name` 与文件名一致，`related_noted` 无悬空引用。
 

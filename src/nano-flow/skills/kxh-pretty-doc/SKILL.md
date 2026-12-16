@@ -10,13 +10,13 @@ disable-model-invocation: true
 
 ## 循环
 
-1. **定读者与结论**：一句话写清读者是谁、要做什么决定，以及全文结论。素材不足先问，不编数据。
+1. **定读者与结论**：一句话写清读者是谁、要做什么决定与全文结论，并按读者严格分层——面向业务读者只写业务内容不塞技术实现（技术概念做业务转译）；面向技术读者只讲清主链路不堆代码细节（具体看代码），前后端链路优先用表格。素材不足先问，不编数据。
 2. **搭骨架**：标题 + TLDR + 3-5 个一级节 + 下一步。长文或目标不清时，先把骨架给用户看一眼。
 3. **写正文**：在 `.temp/pretty-doc-<slug>/doc.xml` 写 DocxXML。配方见 [reference/docx-xml.md](reference/docx-xml.md)，文风照下一节。
-4. **配画板**：只为流程、结构、状态、时序画图。按 [reference/diagram.md](reference/diagram.md) 走：diagram-design 出 HTML → 导出 SVG。
+4. **配画板**：只为流程、结构、状态、时序画图。按 [reference/diagram.md](reference/diagram.md) 走完 `diagram-design` 模板与 `self_check.py` 再导出 SVG，**禁止跳过 `diagram-design` 手写裸 SVG**。
 5. **校验**：`lark-cli docs +script --command parse --content "@./doc.xml" --format json` 必须 `passed`；再过一遍自查清单。
-6. **创建**：`lark-cli docs +create --doc-format xml --content "@./doc.xml"`，记下 URL。覆盖已有文档前先征得同意。
-7. **回读**：`docs +fetch` 看结构；有画板就逐个 `whiteboard +export` 出预览图，检查文字、箭头、配色；不对就改 SVG 后 `block_replace`。
+6. **创建或增量更新**：新建走 `lark-cli docs +create --doc-format xml --content "@./doc.xml"` 并记下 URL。修改已有文档前必须先 `docs +fetch` 列出保留区（用户手改表格、原图、嵌入 Sheet、引用、旧画板）并征得同意，仅用 `block_replace` 精准替换目标块，禁止整章或整篇覆盖重写。
+7. **回读**：`docs +fetch` 看结构；有画板逐个 `whiteboard +export` 审预览图；修正画板走 `block_replace` 时不含图注，以图注前最近画板定位防错位或重复图注。
 8. **交付**：给链接、一句话说明写了什么、还有哪些没确认。
 
 ## 文风
@@ -60,6 +60,6 @@ disable-model-invocation: true
 ## 边界
 
 - 只写用户给的材料；缺数据就标「待补」，不猜。
-- 默认新建文档；覆盖已有文档、改别人的文档前先问。
+- 默认新建文档；改动已有文档前先列保留区并获确认，保护全部人工手改内容、原图、嵌入 Sheet 与旧画板。
 - lark-cli 未登录或不可用时停下，说清缺什么；不降级成 Markdown。
 - 画板是 SVG 画板；Mermaid 只在用户明确要时用。
