@@ -7,6 +7,7 @@
 口径与 NOTE.md 一致:
     - 每篇行数: 知识笔记整份 Markdown 的行数, 上限 233;
     - 每节条数: 笔记按 H2 计数;
+    - 单条段落字数: 列表项去掉 Markdown 标记后的字符数;
     - 参考值固定写在本文件，改动需同步 NOTE.md。
 
 分位数用线性插值，保留 1 位小数；超限阈值是单篇 233 行、每节 8 条。
@@ -20,8 +21,11 @@ import re
 import sys
 import unicodedata
 
-# NOTE.md 里的每节条数分布数值；这里是唯一实现，脚本与文档要保持一致。
-REFERENCE = {"section": {"mean": 3.5, "p50": 3.0, "p90": 6.0, "over8": 2.2}}
+# NOTE.md 里的每节条数、单条段落字数分布数值；这里是唯一实现，脚本与文档要保持一致。
+REFERENCE = {
+    "section": {"mean": 3.5, "p50": 3.0, "p90": 6.0, "over8": 2.2},
+    "paragraph": {"mean": 33.1, "p50": 30.0, "p90": 54.0},
+}
 
 # 超长阈值: 知识笔记单篇 233 行、每节 8 条。
 LIMITS = {"line": 233, "section": 8}
@@ -77,8 +81,16 @@ def body_lines(rows: list[str]) -> list[str]:
     return kept
 
 
+def paragraph_length(line: str) -> int:
+    """列表项去掉 Markdown 链接、强调与行内代码标记后的字数。"""
+    text = BULLET.sub("", line, count=1).strip()
+    text = re.sub(r"\*\*|`", "", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    return len(text)
+
+
 def read_note(file: str) -> dict:
-    """解析一份笔记: 条目总数、每节条数。"""
+    """解析一份笔记: 条目总数、每节条数、段落字数。"""
     with open(file, encoding="utf-8") as handle:
         rows = handle.read().split("\n")
     if rows and rows[-1] == "":
@@ -86,6 +98,7 @@ def read_note(file: str) -> dict:
 
     lines = body_lines(rows)
     bullets = 0
+    paragraphs: list[int] = []
     sections: list[int] = []
     current: int | None = None
     for line in lines:
@@ -96,6 +109,7 @@ def read_note(file: str) -> dict:
             continue
         if BULLET.match(line):
             bullets += 1
+            paragraphs.append(paragraph_length(line))
             if current is not None:
                 current += 1
     if current is not None:
@@ -105,6 +119,7 @@ def read_note(file: str) -> dict:
         "file": file,
         "lines": len(rows),
         "bullets": bullets,
+        "paragraph": paragraphs,
         "section": sections,
     }
 
@@ -129,8 +144,9 @@ def percent(count: int, total: int) -> float:
 
 
 def summarize(notes: list[dict]) -> dict:
-    """汇总单篇行数与每节条数分布。"""
+    """汇总单篇行数、每节条数与单条段落字数分布。"""
     sections = [value for note in notes for value in note["section"]]
+    paragraphs = [value for note in notes for value in note["paragraph"]]
     rnd = lambda value: round(value, 1)  # noqa: E731
     return {
         "files": len(notes),
@@ -146,6 +162,11 @@ def summarize(notes: list[dict]) -> dict:
             "p90": rnd(quantile(sections, 90)),
             "over8": rnd(percent(sum(1 for value in sections if value > LIMITS["section"]), len(sections))),
         },
+        "paragraph": {
+            "mean": rnd(mean(paragraphs)),
+            "p50": rnd(quantile(paragraphs, 50)),
+            "p90": rnd(quantile(paragraphs, 90)),
+        },
     }
 
 
@@ -158,6 +179,9 @@ def rows(summary: dict) -> list[list[str]]:
         ["", "P50", one(REFERENCE["section"]["p50"]), one(summary["section"]["p50"])],
         ["", "P90", one(REFERENCE["section"]["p90"]), one(summary["section"]["p90"])],
         ["", "超 8 条占比 %", one(REFERENCE["section"]["over8"]), one(summary["section"]["over8"])],
+        ["单条段落字数", "均值", one(REFERENCE["paragraph"]["mean"]), one(summary["paragraph"]["mean"])],
+        ["", "P50", one(REFERENCE["paragraph"]["p50"]), one(summary["paragraph"]["p50"])],
+        ["", "P90", one(REFERENCE["paragraph"]["p90"]), one(summary["paragraph"]["p90"])],
     ]
 
 
