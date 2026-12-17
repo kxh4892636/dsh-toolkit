@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """笔记形态检测：只输出「参考值 + 实测值」，不给修改建议。
 
+只测篇幅、条数与段落字数，不替代 NOTE.md 的内容验收。
+
 用法:
     python3 note-metrics.py <目录或文件>... [--detail] [--json] [--exclude <路径子串>]
 
