@@ -65,7 +65,7 @@ describe("runtime.ts", () => {
     expect(sysPrompt).toContain("# Nano Flow");
     expect(sysPrompt).toContain("按领域功能垂直划分子目录");
     expect(sysPrompt).toContain("不按 `reference/`、`scripts/` 做水平分层");
-    expect(readPromptAsset(realAssets, "user.md")).toContain("处理用户输入时");
+    expect(readPromptAsset(realAssets, "user.md")).toContain("分级限行思考");
   });
 
   it("resolveAssetsRoot walks up to locate prompts/ and skills/ or falls back", () => {
@@ -539,7 +539,7 @@ describe("plugin.ts", () => {
 
     const session = { id: "sess-1" } as NonNullable<AssembleContext["session"]>;
     const baseUser = userCtx.text({});
-    expect(baseUser).toContain("处理用户输入时");
+    expect(baseUser).toContain("分级限行思考");
     expect(userCtx.text({ session })).toBe(baseUser);
     mock.turnBoundaryOf.mockReturnValue({ lastTurn: 3 });
     expect(userCtx.text({ session })).toBe(baseUser + "\n\n<!-- nano-flow turn 3 -->");
