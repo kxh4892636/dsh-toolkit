@@ -1,6 +1,6 @@
 ---
 name: learning
-description: 整理 Markdown 知识笔记、制作 Anki 卡片，或做 Anki 一问一答学习与复习；按目标路由到对应正文。
+description: 整理 Markdown 知识笔记、制作 Anki 卡片；按目标路由到对应正文。
 disable-model-invocation: true
 ---
 
@@ -8,9 +8,8 @@ disable-model-invocation: true
 
 按目标取正文：
 
-| 目标                         | 读取                                 |
-| ---------------------------- | ------------------------------------ |
-| Markdown 知识笔记            | [NOTE.md](NOTE.md)                   |
-| Anki 牌组与卡片              | [ANKI.md](ANKI.md)                   |
-| 先出笔记再制卡               | 按 NOTE.md 出笔记，再按 ANKI.md 制卡 |
-| Anki 学习与复习（interview） | [INTERVIEW.md](INTERVIEW.md)         |
+| 目标              | 读取                                 |
+| ----------------- | ------------------------------------ |
+| Markdown 知识笔记 | [NOTE.md](NOTE.md)                   |
+| Anki 牌组与卡片   | [ANKI.md](ANKI.md)                   |
+| 先出笔记再制卡    | 按 NOTE.md 出笔记，再按 ANKI.md 制卡 |

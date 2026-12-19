@@ -1,7 +1,6 @@
 # Anki
 
 卡片以 [NOTE.md](NOTE.md) 产出的知识笔记为来源，`id` / `anki` 取自笔记 frontmatter，这里只读。
-创建后的卡片统一按 [INTERVIEW.md](INTERVIEW.md) 的一问一答流程学习和复习。
 
 ## 1. 制卡准备
 
