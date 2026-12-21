@@ -68,7 +68,8 @@ export const createNanoFlowPreset = (entryUrl: string): PresetDefinition => {
           "tool-subagent",
         ),
       ]),
-      dsh("tool-ask-user"),
+      // 禁用 DSH 自带 ask_user_question：需要用户裁决时用正文编号列表提问。
+      dsh("tool-ask-user", { disabled: true }),
       dsh("tool-web", { config: { fetch: true, searchTimeoutMs: 60000 } }),
       dsh("present", undefined, "tool-present"),
     ],

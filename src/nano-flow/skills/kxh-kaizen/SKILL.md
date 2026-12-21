@@ -31,7 +31,7 @@ disable-model-invocation: true
    - `.agents` 层级：项目 `<gitRoot>/.agents/skills/`（含 `nested-skill` 发现的嵌套 `.agents/**/SKILL.md`）与用户 `$DSH_AGENTS_HOME`（缺省 `~/.agents/skills/` 及嵌套 `.agents`）。
    - 随包技能：`repos/dsh-toolkit/src/nano-flow/skills/`（个人与第三方一并纳入引用清单）。
 3. 将现有 `AGENTS.md`、`prompts/{system,user}.md` 与目标个人 skill 正文合并为「已生效规则」基线，防跨层重复。
-4. 若目标个人 skill（默认 `kxh-flow`）已存在且用户尚未明示模式，用 `ask_user_question` 确认意图：
+4. 若目标个人 skill（默认 `kxh-flow`）已存在且用户尚未明示模式，直接用紧凑编号列表 + 推荐项（便于 `1 A / 2 B` 直答）：
    - 原地更新并精简常驻指令与受命中个人 skill（推荐，默认项）
    - 仅做去散文审校（按第 3 步先结构化强制再删死散文，不挖新日志）
    - 从零重写 `kxh-flow`（极少用，先问清原因）
@@ -65,7 +65,7 @@ disable-model-invocation: true
 
 ### 2. 直接向用户确认
 
-历史日志会漏掉尚未出现的新意图。用 `ask_user_question` 发起 1–2 轮精简确认（每题 4–6 个选项，推荐项放首位，提案勾选使用 `multi_select: true`）：
+历史日志会漏掉尚未出现的新意图。用正文紧凑编号列表（每题 4–6 个选项，推荐项放首位）发起 1–2 轮精简确认：
 
 - 原地更新 / 审校模式：展示提案对照（标明动作：结构化替换 / 删除死散文 / 修订或新增规则，以及目标落点），确认采纳、调整或否决项（涉及删旧规则、新增校验代码或改写常驻 `AGENTS.md` / `prompts/` 必问），并询问近期新增或变化的习惯。
 - 从零重写模式：先宽问关注维度，再针对所选维度追问具体规则。

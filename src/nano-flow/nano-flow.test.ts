@@ -391,6 +391,8 @@ describe("preset.ts", () => {
     expect(preset.plugins.find((p) => p.id === "present")?.name).toBe(
       "@deepseek-ai/dsh-tool-present",
     );
+    // 禁用 DSH 自带 ask_user_question
+    expect(preset.plugins.find((p) => p.id === "tool-ask-user")?.disabled).toBe(true);
     const delegation = preset.plugins.find((p) => p.id === "delegation");
     expect(delegation?.isolate).toEqual({ workflowEngine: true });
     expect(Array.isArray(delegation?.config)).toBe(true);
