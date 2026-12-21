@@ -1,7 +1,6 @@
 ---
 name: pretty-doc
 description: 把素材写成排版美观的飞书文档；按 TLDR → 分节 → 行动组织 DocxXML，用 callout、分栏、表格控节奏，画板由 diagram-design 产出 SVG 并转成画板安全格式，最后用 lark-cli 创建和回读。
-disable-model-invocation: true
 ---
 
 # Pretty Doc
