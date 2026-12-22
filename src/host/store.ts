@@ -86,14 +86,6 @@ const parseSettings = (raw: unknown, base: NF): NF => {
   for (const k of C.NANO_FLOW_SETTING_KEYS) {
     const v = raw[k];
     if (v === undefined) continue;
-    if (k === "schedulingMode") {
-      if (typeof v !== "boolean")
-        throw new InvalidNanoFlowSettingsError(
-          `schedulingMode 必须是布尔值，实际为 ${JSON.stringify(v) ?? typeof v}`,
-        );
-      out[k] = v;
-      continue;
-    }
     const rot = k === "rotateAt";
     if (
       typeof v !== "number" ||
@@ -146,3 +138,46 @@ export const createNanoFlowSettingsStore = (io: TextFileIo, logger: { warn(m: st
   };
 };
 export type NanoFlowSettingsStore = ReturnType<typeof createNanoFlowSettingsStore>;
+
+type SchedulingModes = ReadonlyMap<string, true>;
+
+export const createSessionSchedulingStore = (io: TextFileIo, logger: { warn(m: string): void }) => {
+  const s = createFileStore<SchedulingModes>(io, new Map(), (m) => new Map(m));
+  return {
+    enabled: (sessionId: string): boolean => s.get().get(sessionId) === true,
+    load: (): Promise<SchedulingModes> =>
+      s.exec(async (cur) => {
+        let stage = "读取调度模式失败";
+        try {
+          const text = await io.read();
+          if (!text?.trim()) return cur;
+          stage = "调度模式无效";
+          const raw: unknown = JSON.parse(text);
+          const sessions = isRecord(raw) ? raw["sessions"] : undefined;
+          if (!isRecord(raw) || raw["version"] !== 1 || !isRecord(sessions))
+            throw new Error("调度模式必须是 version 1 对象");
+          const next = new Map<string, true>();
+          for (const [id, on] of Object.entries(sessions)) {
+            if (id && on === true) next.set(id, true);
+          }
+          return next;
+        } catch (e) {
+          return (logger.warn(`nano-flow: ${stage}，使用默认值: ${describeError(e)}`), cur);
+        }
+      }),
+    set: (sessionId: string, schedulingMode: boolean): Promise<boolean> =>
+      s
+        .save(
+          (cur) => {
+            const next = new Map(cur);
+            if (schedulingMode) next.set(sessionId, true);
+            else next.delete(sessionId);
+            return next;
+          },
+          (v) => ({ version: 1, sessions: Object.fromEntries(v) }),
+        )
+        .then(() => schedulingMode),
+  };
+};
+
+export type SessionSchedulingStore = ReturnType<typeof createSessionSchedulingStore>;

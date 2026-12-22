@@ -12,6 +12,7 @@ import { registerToolkitRoutes, type NotesResult, type ToolkitRouteRegistry } fr
 import { hasMethod, NANO_FLOW_SERVICE, serviceOf } from "./services.js";
 import {
   createNanoFlowSettingsStore,
+  createSessionSchedulingStore,
   createSerialQueue,
   createToolkitStateStore,
   InvalidNanoFlowSettingsError,
@@ -239,7 +240,7 @@ describe("host/store", () => {
     const store = createNanoFlowSettingsStore(io, logger);
 
     expect(store.current()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
-    expect(store.current().schedulingMode).toBe(false);
+    expect("schedulingMode" in store.current()).toBe(false);
 
     // 缺文件或空白文件保持默认值且不告警
     expect(await store.load()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
@@ -256,12 +257,10 @@ describe("host/store", () => {
       version: 1,
       specMaxBytes: 4096,
       rotateAt: 1,
-      schedulingMode: true,
     });
     const loaded = await store.load();
     expect(loaded.specMaxBytes).toBe(4096);
     expect(loaded.rotateAt).toBe(1);
-    expect(loaded.schedulingMode).toBe(true);
     expect(loaded.noteMaxBytes).toBe(C.DEFAULT_NANO_FLOW_SETTINGS.noteMaxBytes);
 
     // 损坏 JSON 回落当前值并告警
@@ -275,11 +274,10 @@ describe("host/store", () => {
     expect(await store.load()).toEqual(loaded);
     expect(warnings.at(-1)).toContain("rotateAt 必须落在 (0, 1]");
 
-    // 旧文件缺少 schedulingMode 时回落 false；显式布尔值可按 version 1 载入
-    io.text = JSON.stringify({ version: 1, specMaxBytes: 4096 });
-    expect((await createNanoFlowSettingsStore(io, logger).load()).schedulingMode).toBe(false);
+    // 旧版全局 schedulingMode 被忽略，不会载入全局设置
     io.text = JSON.stringify({ version: 1, schedulingMode: true });
-    expect((await createNanoFlowSettingsStore(io, logger).load()).schedulingMode).toBe(true);
+    const legacy = await createNanoFlowSettingsStore(io, logger).load();
+    expect("schedulingMode" in legacy).toBe(false);
 
     // io.read 抛出错误时按“读取设置失败”告警并保持当前值
     const failReadIo: TextFileIo = {
@@ -302,10 +300,8 @@ describe("host/store", () => {
     }
 
     // update：全部 9 个正整数键校验（含 0 / 负 / 小数 / string / symbol）
-    expect(C.NANO_FLOW_SETTING_KEYS).toContain("schedulingMode");
-    const intKeys = C.NANO_FLOW_SETTING_KEYS.filter(
-      (k) => k !== "rotateAt" && k !== "schedulingMode",
-    );
+    expect(C.NANO_FLOW_SETTING_KEYS).not.toContain("schedulingMode");
+    const intKeys = C.NANO_FLOW_SETTING_KEYS.filter((k) => k !== "rotateAt");
     expect(intKeys).toHaveLength(9);
     for (const k of intKeys) {
       await expect(store.update({ [k]: 0 })).rejects.toThrow(InvalidNanoFlowSettingsError);
@@ -320,12 +316,6 @@ describe("host/store", () => {
     for (const bad of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
       await expect(store.update({ rotateAt: bad })).rejects.toThrow(InvalidNanoFlowSettingsError);
     }
-    for (const bad of ["true", 1, null, {}]) {
-      await expect(store.update({ schedulingMode: bad })).rejects.toThrow(
-        "schedulingMode 必须是布尔值",
-      );
-    }
-
     // update：全部 10 项合法写入并带 version: 1 落盘，undefined 键保留旧值
     const fullPatch: C.NanoFlowSettings = {
       specMaxBytes: 1000,
@@ -338,15 +328,10 @@ describe("host/store", () => {
       workflowMaxBytes: 6000,
       guideMaxBytes: 7000,
       rotateAt: 0.75,
-      schedulingMode: true,
     };
     const updated = await store.update({ ...fullPatch, ignoredExtra: 999 });
     expect(updated).toEqual(fullPatch);
     expect(JSON.parse(io.text!)).toEqual({ version: 1, ...fullPatch });
-
-    const toggled = await store.update({ schedulingMode: false });
-    expect(toggled.schedulingMode).toBe(false);
-    expect(toggled.specMaxBytes).toBe(1000);
 
     const notified: number[] = [];
     const stop = store.subscribe(() => notified.push(store.current().rotateAt));
@@ -362,6 +347,76 @@ describe("host/store", () => {
 
     const err = new InvalidNanoFlowSettingsError("bad");
     expect(err.name).toBe("InvalidNanoFlowSettingsError");
+  });
+
+  it("createSessionSchedulingStore 按会话隔离、串行持久化、过滤无效数据并保留写失败旧值", async () => {
+    const warnings: string[] = [];
+    const logger = { warn: (m: string) => warnings.push(m) };
+    const io = memoryIo();
+    const store = createSessionSchedulingStore(io, logger);
+
+    await store.load();
+    expect(store.enabled("a")).toBe(false);
+    expect(store.enabled("b")).toBe(false);
+
+    const [a, b] = await Promise.all([store.set("a", true), store.set("b", true)]);
+    expect([a, b]).toEqual([true, true]);
+    expect(store.enabled("a")).toBe(true);
+    expect(store.enabled("b")).toBe(true);
+    expect(store.enabled("new-session")).toBe(false);
+    expect(JSON.parse(io.text!)).toEqual({ version: 1, sessions: { a: true, b: true } });
+
+    const reloaded = createSessionSchedulingStore(memoryIo(io.text), logger);
+    await reloaded.load();
+    expect(reloaded.enabled("a")).toBe(true);
+    expect(reloaded.enabled("b")).toBe(true);
+    expect(reloaded.enabled("new-session")).toBe(false);
+
+    expect(await store.set("a", false)).toBe(false);
+    expect(store.enabled("a")).toBe(false);
+    expect(store.enabled("b")).toBe(true);
+    expect(JSON.parse(io.text!)).toEqual({ version: 1, sessions: { b: true } });
+
+    for (const raw of ["{bad", "[]", JSON.stringify({ version: 2, sessions: { a: true } })]) {
+      const warn: string[] = [];
+      const bad = createSessionSchedulingStore(memoryIo(raw), {
+        warn: (m: string) => warn.push(m),
+      });
+      await bad.load();
+      expect(bad.enabled("a")).toBe(false);
+      expect(warn.at(-1)).toContain("调度模式");
+    }
+    const filtered = createSessionSchedulingStore(
+      memoryIo(
+        JSON.stringify({
+          version: 1,
+          sessions: { good: true, off: false, str: "true", num: 1, "": true },
+        }),
+      ),
+      logger,
+    );
+    await filtered.load();
+    expect(filtered.enabled("good")).toBe(true);
+    for (const id of ["off", "str", "num", ""]) expect(filtered.enabled(id)).toBe(false);
+
+    let failWrite = true;
+    let text = io.text;
+    const failingIo: TextFileIo = {
+      read: async () => text,
+      write: async (next) => {
+        if (failWrite) throw new Error("disk full");
+        text = next;
+      },
+    };
+    const stable = createSessionSchedulingStore(failingIo, logger);
+    await stable.load();
+    await expect(stable.set("c", true)).rejects.toThrow("disk full");
+    expect(stable.enabled("c")).toBe(false);
+    expect(stable.enabled("b")).toBe(true);
+    expect(stable.enabled("a")).toBe(false);
+    failWrite = false;
+    expect(await stable.set("c", true)).toBe(true);
+    expect(stable.enabled("c")).toBe(true);
   });
 });
 
@@ -767,6 +822,8 @@ describe("host/routes", () => {
     overrides: {
       setEnabled?: (id: string, on: boolean) => Promise<readonly C.ToolkitToolInfo[]>;
       updateNanoFlow?: (patch: unknown) => Promise<C.NanoFlowSettings>;
+      getSchedulingMode?: (sid: string) => boolean;
+      updateSchedulingMode?: (sid: string, on: boolean) => Promise<boolean>;
       notesOf?: (sid: string) => Promise<NotesResult | null> | NotesResult | null;
     } = {},
   ) => {
@@ -800,6 +857,10 @@ describe("host/routes", () => {
       nanoFlow: {
         get: () => C.DEFAULT_NANO_FLOW_SETTINGS,
         update: overrides.updateNanoFlow ?? (async () => C.DEFAULT_NANO_FLOW_SETTINGS),
+      },
+      scheduling: {
+        get: overrides.getSchedulingMode ?? (() => false),
+        update: overrides.updateSchedulingMode ?? (async (_sid, on) => on),
       },
       notes: {
         of: overrides.notesOf ?? (() => null),
@@ -893,17 +954,12 @@ describe("host/routes", () => {
     expect(warnings.at(-1)).toContain("io failed");
 
     stop();
-    expect(unregs).toHaveLength(3);
+    expect(unregs).toHaveLength(4);
     for (const u of unregs) expect(u).toHaveBeenCalledTimes(1);
   });
 
   it("覆盖 nano-flow GET/POST 的 200 / 400 / invalid-settings / 500 路径", async () => {
     const updateNanoFlow = vi.fn(async (patch: unknown) => {
-      if (isRecord(patch) && patch["schedulingMode"] !== undefined) {
-        if (typeof patch["schedulingMode"] !== "boolean")
-          throw new InvalidNanoFlowSettingsError("schedulingMode 必须是布尔值");
-        return { ...C.DEFAULT_NANO_FLOW_SETTINGS, schedulingMode: patch["schedulingMode"] };
-      }
       if (isRecord(patch) && patch["rotateAt"] === 99)
         throw new InvalidNanoFlowSettingsError("rotateAt 必须落在 (0, 1]");
       if (isRecord(patch) && patch["boom"]) throw new Error("write fail");
@@ -923,24 +979,6 @@ describe("host/routes", () => {
     });
     expect(resOk.status).toBe(200);
     expect(((await resOk.json()) as C.NanoFlowSettingsResponse).settings.rotateAt).toBe(0.7);
-
-    const resScheduling = await call(C.TOOLKIT_NANO_FLOW_PATH, {
-      method: "POST",
-      body: JSON.stringify({ patch: { schedulingMode: true } }),
-    });
-    expect(resScheduling.status).toBe(200);
-    expect(
-      ((await resScheduling.json()) as C.NanoFlowSettingsResponse).settings.schedulingMode,
-    ).toBe(true);
-
-    const resInvalidScheduling = await call(C.TOOLKIT_NANO_FLOW_PATH, {
-      method: "POST",
-      body: JSON.stringify({ patch: { schedulingMode: "true" } }),
-    });
-    expect(resInvalidScheduling.status).toBe(400);
-    expect(((await resInvalidScheduling.json()) as C.ToolkitErrorBody).error).toBe(
-      "invalid-settings",
-    );
 
     // POST 非法 JSON / 缺 patch -> 400
     expect(
@@ -964,6 +1002,77 @@ describe("host/routes", () => {
     });
     expect(res500.status).toBe(500);
     expect(warnings.at(-1)).toContain("write fail");
+  });
+
+  it("覆盖会话调度模式 GET/POST：A/B 隔离、缺 ID 与非法值 400、写失败 500", async () => {
+    const modes = new Map<string, boolean>([["a", true]]);
+    const updateMode = vi.fn(async (sid: string, on: boolean) => {
+      if (sid === "boom") throw new Error("write scheduling failed");
+      if (on) modes.set(sid, true);
+      else modes.delete(sid);
+      return on;
+    });
+    const { call, warnings, stop } = setupRoutes({
+      getSchedulingMode: (sid) => modes.get(sid) === true,
+      updateSchedulingMode: updateMode,
+    });
+    const sidPath = (sid: string): string =>
+      C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH + "?sessionId=" + encodeURIComponent(sid);
+
+    const getA = await call(sidPath("a"));
+    expect(getA.status).toBe(200);
+    expect(getA.headers.get("cache-control")).toBe("no-store");
+    expect(await getA.json()).toEqual({ schedulingMode: true });
+    expect(await (await call(sidPath("b"))).json()).toEqual({ schedulingMode: false });
+
+    const setB = await call(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, {
+      method: "POST",
+      body: JSON.stringify({ sessionId: "b", schedulingMode: true }),
+    });
+    expect(setB.status).toBe(200);
+    expect(await setB.json()).toEqual({ schedulingMode: true });
+    expect(await (await call(sidPath("a"))).json()).toEqual({ schedulingMode: true });
+    expect(await (await call(sidPath("b"))).json()).toEqual({ schedulingMode: true });
+
+    const clearA = await call(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, {
+      method: "POST",
+      body: JSON.stringify({ sessionId: "a", schedulingMode: false }),
+    });
+    expect(clearA.status).toBe(200);
+    expect(await clearA.json()).toEqual({ schedulingMode: false });
+    expect(await (await call(sidPath("a"))).json()).toEqual({ schedulingMode: false });
+    expect(await (await call(sidPath("b"))).json()).toEqual({ schedulingMode: true });
+
+    const missingGet = await call(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH);
+    expect(missingGet.status).toBe(400);
+    expect(((await missingGet.json()) as C.ToolkitErrorBody).error).toBe("invalid-body");
+    for (const body of ["not-json", "", "null", "[]", "{}"]) {
+      const res = await call(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, { method: "POST", body });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as C.ToolkitErrorBody).error).toBe("invalid-body");
+    }
+    for (const payload of [
+      { sessionId: "", schedulingMode: true },
+      { sessionId: "a" },
+      { sessionId: "a", schedulingMode: "true" },
+      { schedulingMode: true },
+    ]) {
+      const res = await call(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(400);
+    }
+    expect(updateMode).toHaveBeenCalledTimes(2);
+
+    const failed = await call(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, {
+      method: "POST",
+      body: JSON.stringify({ sessionId: "boom", schedulingMode: true }),
+    });
+    expect(failed.status).toBe(500);
+    expect(((await failed.json()) as C.ToolkitErrorBody).error).toBe("internal");
+    expect(warnings.at(-1)).toContain("write scheduling failed");
+    stop();
   });
 
   it("覆盖 notes GET：缺 sessionId 400、无绑定 null、正常 ETag、If-None-Match 命中 304 与 500", async () => {

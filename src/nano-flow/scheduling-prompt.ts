@@ -27,7 +27,7 @@ export const applySchedulingPrompt = (
 
 export const attachSchedulingPrompt = (
   ctx: Pick<Context, "effect" | "on">,
-  enabled: () => boolean,
+  enabled: (sessionId: string) => boolean,
 ): void => {
   const orchestration = readPromptAsset(
     resolveAssetsRoot(import.meta.url),
@@ -35,9 +35,14 @@ export const attachSchedulingPrompt = (
   ).trim();
   ctx.effect(
     () =>
-      ctx.on("system-prompt/assemble", async (_assembly, _context, next) => {
+      ctx.on("system-prompt/assemble", async (_assembly, context, next) => {
         const assembly = await next();
-        applySchedulingPrompt(assembly, enabled(), orchestration);
+        const sessionId = context.session?.id;
+        applySchedulingPrompt(
+          assembly,
+          sessionId !== undefined && enabled(sessionId),
+          orchestration,
+        );
         return assembly;
       }),
     "toolkit: nano-flow scheduling prompt",

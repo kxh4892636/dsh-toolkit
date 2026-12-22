@@ -17,6 +17,10 @@ export interface ToolkitRoutesOptions {
     readonly get: () => C.NanoFlowSettings;
     readonly update: (patch: unknown) => Promise<C.NanoFlowSettings>;
   };
+  readonly scheduling: {
+    readonly get: (sessionId: string) => boolean;
+    readonly update: (sessionId: string, schedulingMode: boolean) => Promise<boolean>;
+  };
   readonly notes: {
     readonly of: (sessionId: string) => Promise<NotesResult | null> | NotesResult | null;
   };
@@ -38,7 +42,7 @@ const matchesEtag = (hdr: string | null, etag: string): boolean => {
   const target = norm(etag);
   return hdr.split(",").some((p) => p.trim() === "*" || norm(p) === target);
 };
-// 注册工具目录、Nano Flow 设置与 note 面板 5 条路由。
+// 注册工具目录、Nano Flow 设置、会话调度模式与 note 面板路由。
 export const registerToolkitRoutes = (o: ToolkitRoutesOptions): (() => void) => {
   const reg = (path: string, methods: string[], fetch: RouteSpec["fetch"]) =>
     o.connection.fetch.register({ path, methods, requestBody: "buffered", fetch });
@@ -83,6 +87,34 @@ export const registerToolkitRoutes = (o: ToolkitRoutesOptions): (() => void) => 
               `toolkit: updating nano-flow settings failed: ${describeError(e)}`,
               "the nano-flow settings could not be saved",
             );
+      }
+    }),
+    reg(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, ["GET", "POST"], async (req) => {
+      if (req.method === "GET") {
+        const sid = new URL(req.url).searchParams.get("sessionId");
+        if (!sid) return fail(400, "invalid-body", "missing sessionId query parameter");
+        return json<C.NanoFlowSchedulingResponse>({ schedulingMode: o.scheduling.get(sid) });
+      }
+      const raw = await readJson(req);
+      if (raw === undefined) return fail(400, "invalid-body", "request body is not JSON");
+      const [sid, mode] = isRecord(raw)
+        ? [raw["sessionId"], raw["schedulingMode"]]
+        : [undefined, undefined];
+      if (typeof sid !== "string" || !sid || typeof mode !== "boolean")
+        return fail(
+          400,
+          "invalid-body",
+          'expected {"sessionId": string, "schedulingMode": boolean}',
+        );
+      try {
+        return json<C.NanoFlowSchedulingResponse>({
+          schedulingMode: await o.scheduling.update(sid, mode),
+        });
+      } catch (e) {
+        return err500(
+          `toolkit: updating scheduling mode for "${sid}" failed: ${describeError(e)}`,
+          "the scheduling mode could not be saved",
+        );
       }
     }),
     reg(C.TOOLKIT_NANO_FLOW_NOTES_PATH, ["GET"], async (req) => {

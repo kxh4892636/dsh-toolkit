@@ -11,7 +11,7 @@ const INP = { className: "dshtk-input", type: "text", inputMode: "decimal" as co
 const TIP = { label: "Nano Flow 设置", side: "top" as const, portal: true };
 const UNIT: Record<string, string> = { KB: "大小/KB", 字: "字数" };
 const errOf = api.describeHostError;
-type NumericSettingKey = Exclude<keyof C.NanoFlowSettings, "schedulingMode">;
+type NumericSettingKey = keyof C.NanoFlowSettings;
 const FIELDS =
   "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例"
     .split("|")

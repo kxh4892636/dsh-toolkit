@@ -10,6 +10,8 @@ import type { ToolkitRouteRegistry } from "./host/routes.js";
 import { NANO_FLOW_SERVICE, type ToolkitNanoFlowFacade } from "./host/services.js";
 import { apply, Config, inject, name, TOOL_IDS } from "./index.js";
 import { readBindings } from "./nano-flow/planning/state.js";
+import { USER_CONTEXT_NAME } from "./nano-flow/plugin.js";
+import { ORCHESTRATION_CONTEXT_NAME } from "./nano-flow/scheduling-prompt.js";
 import { DEFAULT_EXCLUDED_DIRS } from "./nested-skill/provider.js";
 
 const tempDirs: string[] = [];
@@ -241,6 +243,7 @@ describe("src/index", () => {
     apply(h.ctx, {
       stateFile,
       nanoFlowFile,
+      schedulingFile: join(root, "nano-flow-scheduling.json"),
       bindingsFile,
       watch: false,
       includeUserRoots: false,
@@ -289,6 +292,83 @@ describe("src/index", () => {
     for (const u of h.routeUnregs) expect(u).toHaveBeenCalledTimes(1);
   });
 
+  it("旧全局 schedulingMode 不污染会话，调度路由按会话写入并接入宿主装配钩子", async () => {
+    const root = await makeTempDir("dsh-tk-scheduling-");
+    const nanoFlowFile = join(root, "nano-flow.json");
+    const schedulingFile = join(root, "nano-flow-scheduling.json");
+    await writeFile(
+      nanoFlowFile,
+      JSON.stringify({ version: 1, rotateAt: 0.6, schedulingMode: true }),
+      "utf8",
+    );
+    const h = createMockContext();
+    apply(h.ctx, {
+      stateFile: join(root, "state.json"),
+      nanoFlowFile,
+      schedulingFile,
+      bindingsFile: join(root, "bindings.json"),
+      watch: false,
+      includeUserRoots: false,
+    });
+    const facade = h.provided.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade;
+    await vi.waitFor(() => expect(facade.settings().rotateAt).toBe(0.6));
+    expect("schedulingMode" in facade.settings()).toBe(false);
+
+    type Assembly = { contexts: { name: string; text: string; interpolate: boolean }[] };
+    const listener = h.eventListeners.get("system-prompt/assemble")?.[0] as (
+      assembly: Assembly,
+      context: { session?: { id: string } },
+      next: () => Promise<Assembly>,
+    ) => Promise<Assembly>;
+    const assembleFor = async (sessionId?: string): Promise<string[]> => {
+      const initial: Assembly = {
+        contexts: [{ name: USER_CONTEXT_NAME, text: "input", interpolate: false }],
+      };
+      const result = await listener(
+        initial,
+        sessionId === undefined ? {} : { session: { id: sessionId } },
+        async () => initial,
+      );
+      return result.contexts.map((entry) => entry.name);
+    };
+
+    for (const sid of ["a", "b", "new", undefined]) {
+      expect(await assembleFor(sid)).toEqual([USER_CONTEXT_NAME]);
+    }
+    const setMode = (sid: string, schedulingMode: boolean) =>
+      h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, {
+        method: "POST",
+        body: JSON.stringify({ sessionId: sid, schedulingMode }),
+      });
+    const onA = await setMode("a", true);
+    expect(onA.status).toBe(200);
+    expect(await onA.json()).toEqual({ schedulingMode: true });
+    expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME]);
+    expect(await assembleFor("new")).toEqual([USER_CONTEXT_NAME]);
+    expect(await assembleFor()).toEqual([USER_CONTEXT_NAME]);
+
+    expect((await setMode("b", true)).status).toBe(200);
+    expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect((await setMode("a", false)).status).toBe(200);
+    expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME]);
+    expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    const getB = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH + "?sessionId=b");
+    expect(await getB.json()).toEqual({ schedulingMode: true });
+    const getA = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH + "?sessionId=a");
+    expect(await getA.json()).toEqual({ schedulingMode: false });
+    const getNew = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH + "?sessionId=new");
+    expect(await getNew.json()).toEqual({ schedulingMode: false });
+    expect(JSON.parse(await readFile(schedulingFile, "utf8"))).toEqual({
+      version: 1,
+      sessions: { b: true },
+    });
+    const missing = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH);
+    expect(missing.status).toBe(400);
+    h.disposeAll();
+  });
+
   it("rebindSession 单事务清理死会话并保留持久化与内存活跃会话，异常时安全保底", async () => {
     const root = await makeTempDir("dsh-tk-rebind-");
     const bindingsFile = join(root, "bindings.json");
@@ -316,6 +396,7 @@ describe("src/index", () => {
     apply(h.ctx, {
       stateFile: join(root, "state.json"),
       nanoFlowFile: join(root, "nf.json"),
+      schedulingFile: join(root, "scheduling.json"),
       bindingsFile,
       watch: false,
     });
@@ -398,6 +479,7 @@ describe("src/index", () => {
     apply(h.ctx, {
       stateFile: join(ws, "state.json"),
       nanoFlowFile: join(ws, "nf.json"),
+      schedulingFile: join(ws, "scheduling.json"),
       bindingsFile,
       watch: false,
     });
@@ -490,6 +572,7 @@ describe("src/index", () => {
     apply(h2.ctx, {
       stateFile: join(ws, "s.json"),
       nanoFlowFile: join(ws, "n.json"),
+      schedulingFile: join(ws, "s2.json"),
       bindingsFile,
       workspace: ws,
       watch: false,
@@ -505,6 +588,7 @@ describe("src/index", () => {
     apply(h3.ctx, {
       stateFile: join(ws, "s3.json"),
       nanoFlowFile: join(ws, "n3.json"),
+      schedulingFile: join(ws, "s3-scheduling.json"),
       bindingsFile,
       workspace: ws,
       watch: false,

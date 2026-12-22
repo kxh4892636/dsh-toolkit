@@ -12,6 +12,7 @@ export type ToolkitStateRequest = { readonly id: string; readonly enabled: boole
 export type ToolkitErrorBody = { readonly error: string; readonly message: string };
 export const TOOLKIT_STATE_PATH = "/api/toolkit/state";
 export const TOOLKIT_NANO_FLOW_PATH = "/api/toolkit/nano-flow";
+export const TOOLKIT_NANO_FLOW_SCHEDULING_PATH = "/api/toolkit/nano-flow/scheduling";
 export const TOOLKIT_NANO_FLOW_NOTES_PATH = "/api/toolkit/nano-flow/notes";
 export const NANO_FLOW_PRESET_ID = "nano-flow";
 export const NANO_FLOW_NOTES_REFRESH_MS = 5_000;
@@ -33,7 +34,6 @@ export const DEFAULT_NANO_FLOW_SETTINGS = {
   workflowMaxBytes: 34 * 1024,
   guideMaxBytes: 21 * 1024,
   rotateAt: 0.55,
-  schedulingMode: false,
 };
 export type NanoFlowSettings = Readonly<typeof DEFAULT_NANO_FLOW_SETTINGS>;
 export const NANO_FLOW_SETTING_KEYS = Object.keys(
@@ -41,6 +41,11 @@ export const NANO_FLOW_SETTING_KEYS = Object.keys(
 ) as (keyof NanoFlowSettings)[];
 export type NanoFlowSettingsResponse = { readonly settings: NanoFlowSettings };
 export type NanoFlowSettingsRequest = { readonly patch: Partial<NanoFlowSettings> };
+export type NanoFlowSchedulingResponse = { readonly schedulingMode: boolean };
+export type NanoFlowSchedulingRequest = {
+  readonly sessionId: string;
+  readonly schedulingMode: boolean;
+};
 export const PANEL_STATUSES = ["pending", "in_progress", "blocked"] as const;
 export type PanelNoteStatus = (typeof PANEL_STATUSES)[number];
 export type PanelNote = {

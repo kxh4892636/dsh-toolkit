@@ -6,10 +6,12 @@ import * as C from "../contract.js";
 import {
   describeHostError,
   fetchNanoFlowSettings,
+  fetchSchedulingMode,
   fetchNotesSnapshot,
   fetchToolkitState,
   setToolEnabled,
   updateNanoFlowSettings,
+  updateSchedulingMode,
 } from "./api.js";
 import {
   apply as applyClient,
@@ -163,6 +165,26 @@ describe("client/api", () => {
       body: JSON.stringify({ patch: { rotateAt: 0.6 } }),
       headers: { "content-type": "application/json" },
     });
+
+    // 会话调度模式：按 sessionId 编码读取/写入，响应必须是布尔值
+    fetchMock.mockResolvedValueOnce(jsonRes({ schedulingMode: true }));
+    expect(await fetchSchedulingMode("s/1")).toBe(true);
+    expect(fetchMock).toHaveBeenLastCalledWith("api/toolkit/nano-flow/scheduling?sessionId=s%2F1", {
+      method: "GET",
+    });
+    const modeSignal = new AbortController().signal;
+    fetchMock.mockResolvedValueOnce(jsonRes({ schedulingMode: false }));
+    expect(await updateSchedulingMode("s/1", true, modeSignal)).toBe(false);
+    expect(fetchMock).toHaveBeenLastCalledWith("api/toolkit/nano-flow/scheduling?sessionId=s%2F1", {
+      method: "POST",
+      body: JSON.stringify({ sessionId: "s/1", schedulingMode: true }),
+      headers: { "content-type": "application/json" },
+      signal: modeSignal,
+    });
+    for (const payload of [{ schedulingMode: "true" }, {}, null]) {
+      fetchMock.mockResolvedValueOnce(jsonRes(payload));
+      await expect(fetchSchedulingMode("s1")).rejects.toThrow("unexpected scheduling mode payload");
+    }
 
     // fetchNotesSnapshot: 正常带 ETag、snapshot: null 无 ETag、304、非法 payload
     const snap: C.NotesSnapshot = { planName: "p1", planPath: "a/p1", notes: [] };

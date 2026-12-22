@@ -22,7 +22,13 @@ import { describeError, isRecord } from "./shared/guards.js";
 export { TOOL_IDS };
 export const name = "toolkit";
 export const inject = ["skills"];
-type K = "stateFile" | "nanoFlowFile" | "bindingsFile" | "workspace" | "domainRoot";
+type K =
+  | "stateFile"
+  | "nanoFlowFile"
+  | "schedulingFile"
+  | "bindingsFile"
+  | "workspace"
+  | "domainRoot";
 export type Config = NestedSkillOptions & Partial<Record<K, string>> & { nanoFlowOnly?: boolean };
 export const Config: Schema<Config> = z.object({
   watch: z.boolean().default(true),
@@ -35,6 +41,7 @@ export const Config: Schema<Config> = z.object({
   extraRoots: z.array(z.string()).default([]),
   stateFile: z.string(),
   nanoFlowFile: z.string(),
+  schedulingFile: z.string(),
   bindingsFile: z.string(),
   workspace: z.string(),
   domainRoot: z.string(),
@@ -66,6 +73,7 @@ const attachHost = (
   bf: string,
   ctrl: tk.ToolkitController,
   nf: store.NanoFlowSettingsStore,
+  scheduling: store.SessionSchedulingStore,
 ): void => {
   const { logger } = ctx;
   const settings = () => nf.current();
@@ -93,6 +101,7 @@ const attachHost = (
             connection: conn,
             logger,
             nanoFlow,
+            scheduling: { get: scheduling.enabled, update: scheduling.set },
             notes: { of: notesOf },
           }),
         "toolkit: routes",
@@ -163,7 +172,11 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
     store.nodeTextFileIo(v || join(home, "toolkit", f));
   const bf = cfg.bindingsFile || ps.defaultBindingsFile(home);
   const nf = store.createNanoFlowSettingsStore(io(cfg.nanoFlowFile, "nano-flow.json"), logger);
-  attachSchedulingPrompt(ctx, () => nf.current().schedulingMode);
+  const scheduling = store.createSessionSchedulingStore(
+    io(cfg.schedulingFile, "nano-flow-scheduling.json"),
+    logger,
+  );
+  attachSchedulingPrompt(ctx, (sessionId) => scheduling.enabled(sessionId));
   const stateStore = store.createToolkitStateStore(io(cfg.stateFile, "state.json"));
   const tools = [
     tk.createNestedSkillTool(cfg),
@@ -191,10 +204,9 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
     }
   };
   ctx.effect(provide, "toolkit: nano-flow service");
-  attachHost(ctx, cfg, bf, ctrl, nf);
+  attachHost(ctx, cfg, bf, ctrl, nf, scheduling);
   ctx.effect(() => ctrl.dispose, "toolkit: controller");
-  void nf
-    .load()
+  void Promise.all([nf.load(), scheduling.load()])
     .then(() => ctrl.initialize())
     .catch((e: unknown) => logger.warn(`toolkit: start failed: ${describeError(e)}`));
 };
