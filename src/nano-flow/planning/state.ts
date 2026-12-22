@@ -9,7 +9,7 @@ import { parse as parseYaml } from "yaml";
 import { PANEL_STATUSES, type NotesSnapshot, type PanelNote } from "../../contract.js";
 import { nodeTextFileIo } from "../../host/store.js";
 import { isRecord } from "../../shared/guards.js";
-import { relativePath } from "../documents/rules.js";
+import { parseFrontmatter, relativePath } from "../documents/rules.js";
 import { setBounded } from "../runtime.js";
 
 export const BINDINGS_FILE = "nano-flow-plan-bindings.json";
@@ -137,13 +137,18 @@ const parseNoteHead = (fileName: string, head: string | null): PanelNote | null 
   };
 };
 
-// 全异步读未完成 note 快照与弱 ETag；单文件按 (mtimeMs, size) 缓存，仅变更时读前 4KB。
+// 每次读取完整 spec，note 按 (mtimeMs, size) 缓存，仅变更时读前 4KB。
 export const readNotesSnapshot = async (
   planDir: string,
   ws: string,
 ): Promise<{ readonly snapshot: NotesSnapshot; readonly etag: string } | null> => {
-  const rawNames = await readdir(planDir).catch(() => null);
+  const [rawNames, specText] = await Promise.all([
+    readdir(planDir).catch(() => null),
+    readFile(join(planDir, "spec.md"), "utf8").catch(() => ""),
+  ]);
   if (!rawNames) return null;
+  const spec = parseFrontmatter(specText);
+  const planTitle = spec.kind === "ok" ? trimStr(spec.data["name"]) : undefined;
   const items = (
     await Promise.all(
       rawNames
@@ -174,8 +179,10 @@ export const readNotesSnapshot = async (
     )
   ).filter((x) => x !== null);
   const planPath = relativePath(ws, planDir);
+  const planName = planPath.split("/").at(-1) ?? planPath;
   const fp = items.map((f) => `${f.name}:${f.mtimeMs}:${f.size}`).join("|");
-  const etag = `W/"${createHash("sha1").update(`${planPath}\n${fp}`).digest("base64url")}"`;
+  const key = JSON.stringify([planPath, planTitle, fp]);
+  const etag = `W/"${createHash("sha1").update(key).digest("base64url")}"`;
   const notes = items.map((f) => f.note).filter((n): n is PanelNote => n !== null);
-  return { snapshot: { planName: planPath.split("/").at(-1) ?? planPath, planPath, notes }, etag };
+  return { snapshot: { planName, ...(planTitle && { planTitle }), planPath, notes }, etag };
 };

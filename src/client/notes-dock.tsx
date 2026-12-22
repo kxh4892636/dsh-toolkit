@@ -85,6 +85,7 @@ const NotesPanelView: React.FC<NotesDockProps> = (props: NotesDockProps): ReactE
   const preset = useProjection("agentPreset");
   const snap = useNotes(sid, preset);
   if (preset !== C.NANO_FLOW_PRESET_ID || !snap) return null;
+  const planTitle = snap.planTitle?.trim() || snap.planName;
   const renderNote = (n: C.PanelNote): ReactElement => {
     const tip = { label: tipOf(n), side: "top" as const, delayMs: 200, portal: true };
     const row = (
@@ -100,7 +101,7 @@ const NotesPanelView: React.FC<NotesDockProps> = (props: NotesDockProps): ReactE
     );
   };
   return (
-    <section className="dshtk-notes" data-testid="nano-flow-notes-panel" aria-label="Note">
+    <section className="dshtk-notes" data-testid="nano-flow-notes-panel" aria-label={planTitle}>
       <div className="dshtk-notes-body">
         <button
           type="button"
@@ -108,7 +109,9 @@ const NotesPanelView: React.FC<NotesDockProps> = (props: NotesDockProps): ReactE
           aria-expanded={!collapsed}
           onClick={() => setCollapsed((v) => !v)}
         >
-          <span className="dshtk-notes-title">Note</span>
+          <span className="dshtk-notes-title" title={planTitle}>
+            {planTitle}
+          </span>
           <span className="dshtk-notes-progress">{countLabel(snap.notes) || "全部完成"}</span>
           <span className="dshtk-notes-toggle">{collapsed ? "展开" : "收起"}</span>
         </button>

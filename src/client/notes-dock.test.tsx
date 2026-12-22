@@ -42,6 +42,7 @@ describe("client/notes-dock", () => {
 
     // 渲染多状态 note + Tooltip
     const snap: C.NotesSnapshot = {
+      planTitle: "面板展示计划标题",
       planName: "2026-12-10-计划",
       planPath: "p",
       notes: [
@@ -72,7 +73,7 @@ describe("client/notes-dock", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe("api/toolkit/nano-flow/notes?sessionId=session-1");
     expect(screen.getByText("1 进行中 · 1 阻塞 · 1 待处理")).toBeTruthy();
     expect(screen.getByText("001-进行中任务")).toBeTruthy();
-    const titles = [...panel.querySelectorAll("[title]")].map((el) => el.getAttribute("title"));
+    const titles = [...panel.querySelectorAll("li [title]")].map((el) => el.getAttribute("title"));
     expect(titles).toEqual([
       "描述一\n下一步：跑单测",
       "描述二\n原因：等待接口\n下一步：联调",
@@ -80,22 +81,28 @@ describe("client/notes-dock", () => {
     ]);
 
     // 展开与收起
-    const toggleBtn = screen.getByRole("button", { name: /Note/ });
+    const toggleBtn = screen.getByRole("button", { name: /^面板展示计划标题/ });
+    expect(toggleBtn.textContent).not.toContain("Note");
+    expect(screen.getByText("面板展示计划标题").getAttribute("title")).toBe(snap.planTitle);
+    expect(toggleBtn.textContent).not.toContain(snap.planName);
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("收起")).toBeTruthy();
     fireEvent.click(toggleBtn);
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.textContent).toContain(snap.planTitle);
     expect(screen.getByText("展开")).toBeTruthy();
     expect(screen.queryByText("001-进行中任务")).toBeNull();
     fireEvent.click(toggleBtn);
     expect(screen.getByText("001-进行中任务")).toBeTruthy();
 
-    // 空 notes 列表展示“全部完成”
+    // 切到旧快照时回退到目录名，空 notes 列表展示“全部完成”
     fetchMock.mockResolvedValueOnce(
-      jsonRes({ snapshot: { planName: "p", planPath: "p", notes: [] } }),
+      jsonRes({ snapshot: { planName: "2026-12-11-旧计划", planPath: "p", notes: [] } }),
     );
     r4.rerender(<NotesDock sessionId="s-empty" useProjection={() => C.NANO_FLOW_PRESET_ID} />);
     expect(await screen.findByTestId("nano-flow-notes-empty")).toBeTruthy();
+    expect(screen.getByText("2026-12-11-旧计划")).toBeTruthy();
+    expect(screen.queryByText("面板展示计划标题")).toBeNull();
     expect(screen.queryByText("001-进行中任务")).toBeNull();
     r4.unmount();
 
@@ -121,6 +128,7 @@ describe("client/notes-dock", () => {
 
     // 1. snapshot=null 时按 1s 重试 3 次，第 4 次起退避到 5s；随后返回数据、304、同指纹、网络失败
     const snap: C.NotesSnapshot = {
+      planTitle: "原标题",
       planName: "p",
       planPath: "p",
       notes: [{ name: "001-a", status: "pending", description: "d" }],
@@ -152,6 +160,8 @@ describe("client/notes-dock", () => {
       await Promise.resolve();
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    expect(screen.queryByTestId("nano-flow-notes-panel")).toBeNull();
 
     // 3 次 1s 重试
     for (const expectedCalls of [2, 3, 4]) {
@@ -212,6 +222,20 @@ describe("client/notes-dock", () => {
       await Promise.resolve();
     });
     expect(fetchMock).toHaveBeenCalledTimes(9);
+
+    // 同一会话的 Note 不变，改标题和换绑仍应刷新标头
+    const header = screen.getByRole("button", { name: /^原标题/ });
+    for (const snapshot of [
+      { ...snap, planTitle: "修改后标题" },
+      { ...snap, planName: "q", planPath: "q", planTitle: "换绑后标题" },
+    ]) {
+      fetchMock.mockResolvedValueOnce(jsonRes({ snapshot }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(header.textContent).toContain(snapshot.planTitle);
+    }
+    expect(header.textContent).not.toContain("修改后标题");
     unmount();
 
     // 2. 挂载时即处于 hidden 状态，不发起初始请求，直到切回可见

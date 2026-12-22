@@ -529,6 +529,16 @@ describe("src/index", () => {
     });
     expect(res304.status).toBe(304);
 
+    const otherPlan = join(ws, "plans", "2026-12-11-另一个计划");
+    await mkdir(otherPlan, { recursive: true });
+    await writeFile(join(otherPlan, "spec.md"), "---\nname: 换绑后的标题\n---\n");
+    await facade.rebindSession("s-cwd", otherPlan, ws);
+    const rebound = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=s-cwd", {
+      headers: { "if-none-match": etag! },
+    });
+    expect(rebound.status).toBe(200);
+    expect((await rebound.json()).snapshot).toMatchObject({ planTitle: "换绑后的标题", notes: [] });
+
     // 未绑定或无 cwd -> snapshot: null
     const resUnbound = await h.callRoute(C.TOOLKIT_NANO_FLOW_NOTES_PATH + "?sessionId=no-such");
     expect(await resUnbound.json()).toEqual({ snapshot: null });

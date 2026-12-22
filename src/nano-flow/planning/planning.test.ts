@@ -229,6 +229,41 @@ describe("planning/state.ts", (): void => {
     }
   });
 
+  it("readNotesSnapshot tracks the spec title independently of notes and ignores invalid titles", async (): Promise<void> => {
+    const ws = makeTempDir("nf-state-title-");
+    const planDir = join(ws, "2026-12-01-目录名");
+    mkdirSync(planDir);
+    writeFileSync(join(planDir, "001-任务.md"), "---\nstatus: pending\n---\n");
+    const spec = join(planDir, "spec.md");
+    const initial = await readNotesSnapshot(planDir, ws);
+    expect(initial!.snapshot).not.toHaveProperty("planTitle");
+    expect(initial!.snapshot.notes).toHaveLength(1);
+
+    const longSpec = [
+      "---",
+      "name: ' 标题一 '",
+      "description: 长元数据测试",
+      "status: in_progress",
+      "metadata:",
+      `  detail: ${"x".repeat(4200)}`,
+      "---",
+      "# 正文",
+    ].join("\r\n");
+    writeFileSync(spec, longSpec);
+    const first = await readNotesSnapshot(planDir, ws);
+    expect(first!.snapshot).toEqual({ ...initial!.snapshot, planTitle: "标题一" });
+    expect(first!.etag).not.toBe(initial!.etag);
+    writeFileSync(spec, longSpec.replace("标题一", "标题二"));
+    const second = await readNotesSnapshot(planDir, ws);
+    expect(second!.snapshot.planTitle).toBe("标题二");
+    expect(second!.etag).not.toBe(first!.etag);
+
+    for (const name of ["[invalid", "123", "'  '"]) {
+      writeFileSync(spec, `---\nname: ${name}\n---\n`);
+      expect(await readNotesSnapshot(planDir, ws)).toEqual(initial);
+    }
+  });
+
   it("readNotesSnapshot caches 4KB head by mtime/size and updates ETag on change", async (): Promise<void> => {
     const ws = makeTempDir("nf-state-cache-");
     const planDir = join(ws, ".agents", "domains", "d", "plans", "active", "2026-12-01-缓存");

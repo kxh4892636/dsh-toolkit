@@ -59,6 +59,7 @@ export type PanelNote = {
 };
 export type NotesSnapshot = {
   readonly planName: string;
+  readonly planTitle?: string;
   readonly planPath: string;
   readonly notes: readonly PanelNote[];
 };
