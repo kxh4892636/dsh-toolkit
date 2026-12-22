@@ -354,7 +354,7 @@ describe("preset.ts", () => {
     expect(allIds.some((id) => id?.includes("compaction-bridge"))).toBe(false);
     expect(allNames.some((n) => n.includes("command-compact"))).toBe(false);
 
-    // compaction 隔离组仅含 compaction-basic(auto: false, thresholdRatio: 0.4)
+    // compaction 隔离组仅含 compaction-basic(auto: false, thresholdRatio: 0.4, retainRatio: 0.13)
     const compGroup = preset.plugins.find((p) => p.id === "compaction");
     expect(compGroup).toEqual({
       id: "compaction",
@@ -365,7 +365,7 @@ describe("preset.ts", () => {
         {
           id: "compaction-basic",
           name: "@deepseek-ai/dsh-compaction-basic",
-          config: { auto: false, thresholdRatio: 0.4 },
+          config: { auto: false, thresholdRatio: 0.4, retainRatio: 0.13 },
         },
       ],
     });
