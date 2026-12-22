@@ -6,6 +6,7 @@ import type { SlotRegistry } from "@deepseek-ai/dsh-client-ui-renderer/client";
 import React, { type ReactElement } from "react";
 import { PANEL_ID, PANEL_LABEL } from "../contract.js";
 import { NotesDock } from "./notes-dock.js";
+import { SchedulingToggle } from "./scheduling-toggle.js";
 import { ToolkitPanel } from "./toolkit-panel.js";
 
 export interface ClientContext {
@@ -44,5 +45,11 @@ export const apply = ({ slots }: ClientContext): void => {
   slots.inject("main", () => slots.register({ name: "main", key: PANEL_ID }, ToolkitPanel));
   slots.inject("conversation.input.dock", () =>
     slots.register({ name: "conversation.input.dock", id: "nano-flow-notes", order: 5 }, NotesDock),
+  );
+  slots.inject("conversation.input.right", () =>
+    slots.register(
+      { name: "conversation.input.right", id: "nano-flow-scheduling", order: 10 },
+      SchedulingToggle,
+    ),
   );
 };

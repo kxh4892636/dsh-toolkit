@@ -2,10 +2,13 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Context } from "@deepseek-ai/cordis";
+import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { AssembleContext } from "@deepseek-ai/dsh-system-prompt";
 import type { ToolDefinition as HostTool, ToolRunContext } from "@deepseek-ai/dsh-tools";
 import type { WorkingDirectoryService } from "@deepseek-ai/dsh-working-directory";
 
+import { hasMethod, serviceOf } from "../host/services.js";
+import { describeError } from "../shared/guards.js";
 import { createCheckTool } from "./documents/check.js";
 import { createDreamTool } from "./dream/tool.js";
 import { createBindTool, createCreateTool } from "./planning/tools.js";
@@ -26,6 +29,12 @@ export const USER_CONTEXT_NAME = "nano-flow:input";
 export const USER_CONTEXT_ORDER = 1;
 
 type PluginConfig = NanoFlowConfig & { readonly workspace?: string };
+type SubagentCompaction = {
+  compactIfNeeded(agent: Agent, trigger: "pressure", signal: AbortSignal): Promise<unknown>;
+};
+type PresetServices = {
+  serviceFor(agent: { readonly ctx: Context }, name: "compaction"): unknown;
+};
 
 const MAX_GUIDE_CACHE = 1024;
 
@@ -100,6 +109,25 @@ const mountNanoFlow = (ctx: Context, cfg: PluginConfig): void => {
     ctx.tools.register(toHostTool(create(runtime), ctx.workingDirectory, cfg.workspace));
   }
   ctx.skills.registerProvider(() => createAssetSkillProvider(skillsDirAsset(assets)));
+  ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
+    if (signal.aborted) return next();
+    const header = agent.session.header;
+    if (header.origin !== "subagent" && (header.delegationDepth ?? 0) <= 0) return next();
+    try {
+      const presets = serviceOf<PresetServices>(ctx, "agentPresets");
+      const compaction = hasMethod<PresetServices>(presets, "serviceFor")
+        ? presets.serviceFor(agent, "compaction")
+        : undefined;
+      if (hasMethod<SubagentCompaction>(compaction, "compactIfNeeded")) {
+        await compaction.compactIfNeeded(agent, "pressure", signal);
+      }
+    } catch (error) {
+      ctx.logger.warn(
+        `nano-flow: subagent step compaction failed: ${describeError(error)}; continuing the turn`,
+      );
+    }
+    return next();
+  });
 };
 
 export const applyNanoFlow = (ctx: Context, cfg: PluginConfig): void => {

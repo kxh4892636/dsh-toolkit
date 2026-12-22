@@ -11,7 +11,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import type { Context } from "@deepseek-ai/cordis";
+import { Context } from "@deepseek-ai/cordis";
+import type { Agent, PreStepDecision } from "@deepseek-ai/dsh-agent";
 import type { SkillCandidate, SkillProvider } from "@deepseek-ai/dsh-skill";
 import type { AssembleContext, PromptSection } from "@deepseek-ai/dsh-system-prompt";
 import type { ToolDefinition as HostTool, ToolRunContext } from "@deepseek-ai/dsh-tools";
@@ -353,7 +354,7 @@ describe("preset.ts", () => {
     expect(allIds.some((id) => id?.includes("compaction-bridge"))).toBe(false);
     expect(allNames.some((n) => n.includes("command-compact"))).toBe(false);
 
-    // compaction 隔离组仅含 compaction-basic(auto: false)
+    // compaction 隔离组仅含 compaction-basic(auto: false, thresholdRatio: 0.4)
     const compGroup = preset.plugins.find((p) => p.id === "compaction");
     expect(compGroup).toEqual({
       id: "compaction",
@@ -364,7 +365,7 @@ describe("preset.ts", () => {
         {
           id: "compaction-basic",
           name: "@deepseek-ai/dsh-compaction-basic",
-          config: { auto: false },
+          config: { auto: false, thresholdRatio: 0.4 },
         },
       ],
     });
@@ -440,6 +441,8 @@ describe("plugin.ts", () => {
       agents: { turnBoundaryOf },
       workingDirectory: { get: () => cwd, ensure, host: () => undefined },
       skills: { registerProvider: (factory: () => SkillProvider) => skillFactories.push(factory) },
+      logger: { warn: vi.fn() },
+      on: vi.fn(() => vi.fn()),
       inject: (_deps: readonly string[], cb: (c: Context) => void) => cb(ctx),
     } as unknown as Context;
     return {
@@ -453,6 +456,61 @@ describe("plugin.ts", () => {
       turnBoundaryOf,
     };
   };
+
+  const makePreStepHost = (options: { readonly provideAgentPresets?: boolean } = {}) => {
+    const ctx = new Context();
+    const registeredTools: HostTool[] = [];
+    const serviceFor = vi.fn((_agent: unknown, _name: string): unknown => undefined);
+    const warn = vi.spyOn(ctx.logger, "warn").mockImplementation(() => {});
+    ctx.provide("tools", {
+      register: (tool: HostTool) => {
+        registeredTools.push(tool);
+        return () => {};
+      },
+    });
+    ctx.provide("systemPrompt", { section: () => () => {}, context: () => () => {} });
+    ctx.provide("workingDirectory", {
+      get: () => "/tmp/nf-pre-step",
+      ensure: async () => "/tmp/nf-pre-step",
+      host: () => undefined,
+    });
+    ctx.provide("agents", { turnBoundaryOf: () => ({ lastTurn: 0 }) });
+    ctx.provide("skills", { registerProvider: () => () => {} });
+    if (options.provideAgentPresets !== false) ctx.provide("agentPresets", { serviceFor });
+    return { ctx, registeredTools, serviceFor, warn };
+  };
+
+  const mountPreStepPlugin = async (ctx: Context, registeredTools: HostTool[]) => {
+    const before = registeredTools.length;
+    const host = ctx.plugin((c: Context) => {
+      applyNanoFlow(c, {});
+    });
+    await host;
+    await vi.waitFor(() => expect(registeredTools.length).toBe(before + 4));
+    return host;
+  };
+
+  const makeAgent = (header: { origin?: string; delegationDepth?: number }): Agent =>
+    ({ ctx: {} as Context, session: { header } }) as unknown as Agent;
+
+  const emitPreStep = (
+    ctx: Context,
+    agent: Agent,
+    signal: AbortSignal,
+    next: () => Promise<PreStepDecision>,
+  ): Promise<PreStepDecision> =>
+    ctx.waterfall(
+      "agent/pre-step",
+      {
+        agent,
+        messages: [],
+        turn: 1,
+        step: 1,
+        signal,
+        modelSelection: { provider: "test", model: "test" },
+      },
+      next,
+    );
 
   it("registers four tools, bundled skills and both prompt entries", () => {
     const ws = makeTempDir("nf-plugin-ws-");
@@ -594,5 +652,260 @@ describe("plugin.ts", () => {
     mock.ensure.mockRejectedValueOnce(new Error("wd boom"));
     await expect(run("create", { domain })).rejects.toThrow("wd boom");
     expect(existsSync(join(original, NANO_FLOW_DOMAIN_ROOT))).toBe(false);
+  });
+
+  it("skips main sessions without resolving or invoking compaction and preserves next", async () => {
+    const { ctx, registeredTools, serviceFor } = makePreStepHost();
+    const host = await mountPreStepPlugin(ctx, registeredTools);
+    try {
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => decision);
+      for (const header of [{}, { origin: "side" }, { delegationDepth: 0 }]) {
+        await expect(
+          emitPreStep(ctx, makeAgent(header), new AbortController().signal, next),
+        ).resolves.toBe(decision);
+      }
+      expect(next).toHaveBeenCalledTimes(3);
+      expect(next).toHaveBeenCalledWith();
+      expect(serviceFor).not.toHaveBeenCalled();
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it.each([
+    ["origin=subagent", { origin: "subagent" }],
+    ["delegationDepth=1", { delegationDepth: 1 }],
+    ["origin and depth", { origin: "subagent", delegationDepth: 2 }],
+  ] as const)("runs pressure compaction for %s before next", async (_label, header) => {
+    const { ctx, registeredTools, serviceFor } = makePreStepHost();
+    const host = await mountPreStepPlugin(ctx, registeredTools);
+    try {
+      const agent = makeAgent(header);
+      const order: string[] = [];
+      const compactIfNeeded = vi.fn(
+        async (_agent: Agent, _trigger: string, _signal: AbortSignal): Promise<null> => {
+          order.push("compact");
+          return null;
+        },
+      );
+      serviceFor.mockReturnValueOnce({ compactIfNeeded });
+      const ac = new AbortController();
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => {
+        order.push("next");
+        return decision;
+      });
+      await expect(emitPreStep(ctx, agent, ac.signal, next)).resolves.toBe(decision);
+      expect(order).toEqual(["compact", "next"]);
+      expect(serviceFor).toHaveBeenCalledWith(agent, "compaction");
+      expect(compactIfNeeded).toHaveBeenCalledTimes(1);
+      expect(compactIfNeeded.mock.calls[0]?.[0]).toBe(agent);
+      expect(compactIfNeeded.mock.calls[0]?.[1]).toBe("pressure");
+      expect(compactIfNeeded.mock.calls[0]?.[2]).toBe(ac.signal);
+      expect(next).toHaveBeenCalledWith();
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it("resolves the compaction service per event from the event agent generation", async () => {
+    const { ctx, registeredTools, serviceFor } = makePreStepHost();
+    const host = await mountPreStepPlugin(ctx, registeredTools);
+    try {
+      const firstAgent = makeAgent({ origin: "subagent" });
+      const secondAgent = makeAgent({ origin: "subagent", delegationDepth: 1 });
+      const firstCompaction = vi.fn(async () => null);
+      const secondCompaction = vi.fn(async () => null);
+      const replacementCompaction = vi.fn(async () => null);
+      serviceFor
+        .mockReturnValueOnce({ compactIfNeeded: firstCompaction })
+        .mockReturnValueOnce({ compactIfNeeded: secondCompaction })
+        .mockReturnValueOnce({ compactIfNeeded: replacementCompaction });
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => decision);
+      const signal = new AbortController().signal;
+      await emitPreStep(ctx, firstAgent, signal, next);
+      await emitPreStep(ctx, secondAgent, signal, next);
+      await emitPreStep(ctx, firstAgent, signal, next);
+      expect(serviceFor.mock.calls).toEqual([
+        [firstAgent, "compaction"],
+        [secondAgent, "compaction"],
+        [firstAgent, "compaction"],
+      ]);
+      expect(firstCompaction).toHaveBeenCalledTimes(1);
+      expect(secondCompaction).toHaveBeenCalledTimes(1);
+      expect(replacementCompaction).toHaveBeenCalledTimes(1);
+      expect(next).toHaveBeenCalledTimes(3);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it("passes aborted signals and missing compaction services through to next", async () => {
+    const abortedHost = makePreStepHost();
+    const abortedPlugin = await mountPreStepPlugin(abortedHost.ctx, abortedHost.registeredTools);
+    try {
+      const ac = new AbortController();
+      ac.abort(new Error("already aborted"));
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => decision);
+      await expect(
+        emitPreStep(abortedHost.ctx, makeAgent({ origin: "subagent" }), ac.signal, next),
+      ).resolves.toBe(decision);
+      expect(abortedHost.serviceFor).not.toHaveBeenCalled();
+      expect(next).toHaveBeenCalledTimes(1);
+    } finally {
+      await abortedPlugin.dispose();
+    }
+
+    const missingHost = makePreStepHost({ provideAgentPresets: false });
+    const missingPlugin = await mountPreStepPlugin(missingHost.ctx, missingHost.registeredTools);
+    try {
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => decision);
+      await expect(
+        emitPreStep(
+          missingHost.ctx,
+          makeAgent({ origin: "subagent" }),
+          new AbortController().signal,
+          next,
+        ),
+      ).resolves.toBe(decision);
+      expect(next).toHaveBeenCalledTimes(1);
+      const failingNext = vi.fn(async (): Promise<PreStepDecision> => {
+        throw new Error("next boom");
+      });
+      await expect(
+        emitPreStep(
+          missingHost.ctx,
+          makeAgent({ origin: "subagent" }),
+          new AbortController().signal,
+          failingNext,
+        ),
+      ).rejects.toThrow("next boom");
+      expect(failingNext).toHaveBeenCalledTimes(1);
+      expect(missingHost.warn).not.toHaveBeenCalled();
+    } finally {
+      await missingPlugin.dispose();
+    }
+
+    const undefinedHost = makePreStepHost();
+    const undefinedPlugin = await mountPreStepPlugin(
+      undefinedHost.ctx,
+      undefinedHost.registeredTools,
+    );
+    try {
+      undefinedHost.serviceFor
+        .mockReturnValueOnce(undefined)
+        .mockReturnValueOnce({ compactIfNeeded: "not-a-function" });
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => decision);
+      const signal = new AbortController().signal;
+      for (let i = 0; i < 2; i += 1) {
+        await expect(
+          emitPreStep(undefinedHost.ctx, makeAgent({ origin: "subagent" }), signal, next),
+        ).resolves.toBe(decision);
+      }
+      expect(undefinedHost.serviceFor).toHaveBeenCalledTimes(2);
+      expect(next).toHaveBeenCalledTimes(2);
+      expect(undefinedHost.warn).not.toHaveBeenCalled();
+    } finally {
+      await undefinedPlugin.dispose();
+    }
+  });
+
+  it("awaits compactIfNeeded before next for both null and non-null results", async () => {
+    const { ctx, registeredTools, serviceFor } = makePreStepHost();
+    const host = await mountPreStepPlugin(ctx, registeredTools);
+    try {
+      const compactIfNeeded = vi.fn(async (): Promise<unknown> => null);
+      serviceFor.mockReturnValue({ compactIfNeeded });
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => decision);
+      const agent = makeAgent({ origin: "subagent" });
+      const signal = new AbortController().signal;
+      let release!: (value: null) => void;
+      compactIfNeeded.mockImplementationOnce(
+        () =>
+          new Promise<null>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const pending = emitPreStep(ctx, agent, signal, next);
+      expect(compactIfNeeded).toHaveBeenCalledTimes(1);
+      expect(next).not.toHaveBeenCalled();
+      release(null);
+      await expect(pending).resolves.toBe(decision);
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(compactIfNeeded).toHaveBeenLastCalledWith(agent, "pressure", signal);
+
+      compactIfNeeded.mockResolvedValueOnce({ shadowedSeqs: [] });
+      await expect(emitPreStep(ctx, agent, signal, next)).resolves.toBe(decision);
+      expect(next).toHaveBeenCalledTimes(2);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it("warns and still calls next when service resolution or compaction fails", async () => {
+    const { ctx, registeredTools, serviceFor, warn } = makePreStepHost();
+    const host = await mountPreStepPlugin(ctx, registeredTools);
+    try {
+      const agent = makeAgent({ origin: "subagent" });
+      const ac = new AbortController();
+      const decision: PreStepDecision = { kind: "enter", messages: [] };
+      const next = vi.fn(async () => decision);
+      serviceFor.mockImplementationOnce(() => {
+        throw new Error("generation lookup failed");
+      });
+      await expect(emitPreStep(ctx, agent, ac.signal, next)).resolves.toBe(decision);
+      expect(warn.mock.calls.at(-1)?.[0]).toContain("generation lookup failed");
+      expect(warn.mock.calls.at(-1)?.[0]).toContain("continuing the turn");
+
+      serviceFor.mockReturnValueOnce({
+        compactIfNeeded: vi.fn().mockRejectedValueOnce(new Error("compact boom")),
+      });
+      await expect(emitPreStep(ctx, agent, ac.signal, next)).resolves.toBe(decision);
+      expect(warn.mock.calls.at(-1)?.[0]).toContain("compact boom");
+
+      serviceFor.mockReturnValueOnce({
+        compactIfNeeded: vi.fn(async () => {
+          ac.abort(new Error("turn aborted"));
+          throw new Error("compaction aborted");
+        }),
+      });
+      await expect(emitPreStep(ctx, agent, ac.signal, next)).resolves.toBe(decision);
+      expect(warn.mock.calls.at(-1)?.[0]).toContain("compaction aborted");
+      expect(next).toHaveBeenCalledTimes(3);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it("owns the pre-step listener by plugin effect lifecycle without leaks or duplicates", async () => {
+    const { ctx, registeredTools, serviceFor } = makePreStepHost();
+    const compactIfNeeded = vi.fn(async () => null);
+    serviceFor.mockReturnValue({ compactIfNeeded });
+    const agent = makeAgent({ origin: "subagent" });
+    const decision: PreStepDecision = { kind: "enter", messages: [] };
+    const next = vi.fn(async () => decision);
+    const signal = new AbortController().signal;
+
+    const first = await mountPreStepPlugin(ctx, registeredTools);
+    await emitPreStep(ctx, agent, signal, next);
+    expect(compactIfNeeded).toHaveBeenCalledTimes(1);
+    await first.dispose();
+    await emitPreStep(ctx, agent, signal, next);
+    expect(compactIfNeeded).toHaveBeenCalledTimes(1);
+    expect(next).toHaveBeenCalledTimes(2);
+
+    const second = await mountPreStepPlugin(ctx, registeredTools);
+    await emitPreStep(ctx, agent, signal, next);
+    expect(compactIfNeeded).toHaveBeenCalledTimes(2);
+    await second.dispose();
+    await emitPreStep(ctx, agent, signal, next);
+    expect(compactIfNeeded).toHaveBeenCalledTimes(2);
+    expect(next).toHaveBeenCalledTimes(4);
   });
 });

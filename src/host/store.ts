@@ -82,10 +82,18 @@ export const createToolkitStateStore = (io: TextFileIo) => {
 export type ToolkitStateStore = ReturnType<typeof createToolkitStateStore>;
 const parseSettings = (raw: unknown, base: NF): NF => {
   if (!isRecord(raw)) throw new InvalidNanoFlowSettingsError("设置必须是对象");
-  const out: Record<string, number> = { ...base };
+  const out: Record<string, unknown> = { ...base };
   for (const k of C.NANO_FLOW_SETTING_KEYS) {
     const v = raw[k];
     if (v === undefined) continue;
+    if (k === "schedulingMode") {
+      if (typeof v !== "boolean")
+        throw new InvalidNanoFlowSettingsError(
+          `schedulingMode 必须是布尔值，实际为 ${JSON.stringify(v) ?? typeof v}`,
+        );
+      out[k] = v;
+      continue;
+    }
     const rot = k === "rotateAt";
     if (
       typeof v !== "number" ||

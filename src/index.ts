@@ -1,4 +1,5 @@
 import type {} from "@deepseek-ai/dsh-session-projection";
+import type {} from "@deepseek-ai/dsh-system-prompt";
 import type { SessionId } from "@deepseek-ai/dsh-session";
 import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import * as ps from "./nano-flow/planning/state.js";
 import { applyNanoFlow } from "./nano-flow/plugin.js";
 import { nanoFlowEntryUrl } from "./nano-flow/preset.js";
 import { attachRotation, type RotationSession } from "./nano-flow/rotate.js";
+import { attachSchedulingPrompt } from "./nano-flow/scheduling-prompt.js";
 import { DEFAULT_EXCLUDED_DIRS, type NestedSkillOptions } from "./nested-skill/provider.js";
 import { describeError, isRecord } from "./shared/guards.js";
 export { TOOL_IDS };
@@ -161,6 +163,7 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
     store.nodeTextFileIo(v || join(home, "toolkit", f));
   const bf = cfg.bindingsFile || ps.defaultBindingsFile(home);
   const nf = store.createNanoFlowSettingsStore(io(cfg.nanoFlowFile, "nano-flow.json"), logger);
+  attachSchedulingPrompt(ctx, () => nf.current().schedulingMode);
   const stateStore = store.createToolkitStateStore(io(cfg.stateFile, "state.json"));
   const tools = [
     tk.createNestedSkillTool(cfg),

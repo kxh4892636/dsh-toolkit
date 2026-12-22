@@ -45,7 +45,7 @@ type Rec = Record<string, unknown>;
 type Fail = (r: string, m: string) => void;
 export type Issue = { path: string; rule: string; message: string };
 type Issues = readonly Issue[];
-export type CheckLimits = Omit<NanoFlowSettings, "rotateAt">;
+export type CheckLimits = Omit<NanoFlowSettings, "rotateAt" | "schedulingMode">;
 type ReportBase = { ok: boolean; errors: Issues; warnings: Issues; fixed: Issues };
 export type CheckReport = ReportBase & { updated: readonly string[] };
 export type ParsedDoc =
@@ -60,7 +60,11 @@ type PF = readonly PlannedFix[];
 type FixPlan = Omit<OkDoc, "kind"> & { content: string; renamedFrom: string; fixes: PF };
 type RenOut = { content: string; changed: boolean };
 
-const { rotateAt: _omit, ...baseLimits } = DEFAULT_NANO_FLOW_SETTINGS;
+const {
+  rotateAt: _omit,
+  schedulingMode: _omitScheduling,
+  ...baseLimits
+} = DEFAULT_NANO_FLOW_SETTINGS;
 export const DEFAULT_CHECK_LIMITS: CheckLimits = baseLimits;
 export const normalizeLimits = (raw: unknown): CheckLimits => {
   const out: Record<string, number> = { ...DEFAULT_CHECK_LIMITS };

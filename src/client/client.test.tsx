@@ -18,6 +18,7 @@ import {
   type ClientContext,
 } from "./index.js";
 import { NotesDock } from "./notes-dock.js";
+import { SchedulingToggle } from "./scheduling-toggle.js";
 import { NanoFlowSettingsForm, ToolkitPanel } from "./toolkit-panel.js";
 
 const jsonRes = (body: unknown, status = 200, headers?: Record<string, string>): Response =>
@@ -67,7 +68,7 @@ afterEach(() => {
 });
 
 describe("client/index", () => {
-  it("导出 inject=['slots']、注册全部 3 个插槽并正确渲染 ToolkitPanelIcon", () => {
+  it("导出 inject=['slots']、注册全部 4 个插槽并正确渲染 ToolkitPanelIcon", () => {
     expect(clientInject).toEqual(["slots"]);
 
     const injected: Array<{ key: string; options: unknown; component: unknown }> = [];
@@ -85,7 +86,7 @@ describe("client/index", () => {
     };
     applyClient(ctx);
 
-    expect(injected).toHaveLength(3);
+    expect(injected).toHaveLength(4);
     expect(injected[0]).toEqual({
       key: "sidebar.panellist",
       options: { name: "sidebar.panellist", id: C.PANEL_ID, order: 30, label: C.PANEL_LABEL },
@@ -100,6 +101,11 @@ describe("client/index", () => {
       key: "conversation.input.dock",
       options: { name: "conversation.input.dock", id: "nano-flow-notes", order: 5 },
       component: NotesDock,
+    });
+    expect(injected[3]).toEqual({
+      key: "conversation.input.right",
+      options: { name: "conversation.input.right", id: "nano-flow-scheduling", order: 10 },
+      component: SchedulingToggle,
     });
 
     const { container, rerender } = render(<ToolkitPanelIcon />);

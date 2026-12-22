@@ -239,6 +239,7 @@ describe("host/store", () => {
     const store = createNanoFlowSettingsStore(io, logger);
 
     expect(store.current()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
+    expect(store.current().schedulingMode).toBe(false);
 
     // 缺文件或空白文件保持默认值且不告警
     expect(await store.load()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
@@ -251,10 +252,16 @@ describe("host/store", () => {
     expect(await store.load()).toEqual(C.DEFAULT_NANO_FLOW_SETTINGS);
 
     // 合法 version 1 合并生效
-    io.text = JSON.stringify({ version: 1, specMaxBytes: 4096, rotateAt: 1 });
+    io.text = JSON.stringify({
+      version: 1,
+      specMaxBytes: 4096,
+      rotateAt: 1,
+      schedulingMode: true,
+    });
     const loaded = await store.load();
     expect(loaded.specMaxBytes).toBe(4096);
     expect(loaded.rotateAt).toBe(1);
+    expect(loaded.schedulingMode).toBe(true);
     expect(loaded.noteMaxBytes).toBe(C.DEFAULT_NANO_FLOW_SETTINGS.noteMaxBytes);
 
     // 损坏 JSON 回落当前值并告警
@@ -267,6 +274,12 @@ describe("host/store", () => {
     io.text = JSON.stringify({ version: 1, rotateAt: 1.5 });
     expect(await store.load()).toEqual(loaded);
     expect(warnings.at(-1)).toContain("rotateAt 必须落在 (0, 1]");
+
+    // 旧文件缺少 schedulingMode 时回落 false；显式布尔值可按 version 1 载入
+    io.text = JSON.stringify({ version: 1, specMaxBytes: 4096 });
+    expect((await createNanoFlowSettingsStore(io, logger).load()).schedulingMode).toBe(false);
+    io.text = JSON.stringify({ version: 1, schedulingMode: true });
+    expect((await createNanoFlowSettingsStore(io, logger).load()).schedulingMode).toBe(true);
 
     // io.read 抛出错误时按“读取设置失败”告警并保持当前值
     const failReadIo: TextFileIo = {
@@ -289,7 +302,10 @@ describe("host/store", () => {
     }
 
     // update：全部 9 个正整数键校验（含 0 / 负 / 小数 / string / symbol）
-    const intKeys = C.NANO_FLOW_SETTING_KEYS.filter((k) => k !== "rotateAt");
+    expect(C.NANO_FLOW_SETTING_KEYS).toContain("schedulingMode");
+    const intKeys = C.NANO_FLOW_SETTING_KEYS.filter(
+      (k) => k !== "rotateAt" && k !== "schedulingMode",
+    );
     expect(intKeys).toHaveLength(9);
     for (const k of intKeys) {
       await expect(store.update({ [k]: 0 })).rejects.toThrow(InvalidNanoFlowSettingsError);
@@ -304,6 +320,11 @@ describe("host/store", () => {
     for (const bad of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
       await expect(store.update({ rotateAt: bad })).rejects.toThrow(InvalidNanoFlowSettingsError);
     }
+    for (const bad of ["true", 1, null, {}]) {
+      await expect(store.update({ schedulingMode: bad })).rejects.toThrow(
+        "schedulingMode 必须是布尔值",
+      );
+    }
 
     // update：全部 10 项合法写入并带 version: 1 落盘，undefined 键保留旧值
     const fullPatch: C.NanoFlowSettings = {
@@ -317,10 +338,15 @@ describe("host/store", () => {
       workflowMaxBytes: 6000,
       guideMaxBytes: 7000,
       rotateAt: 0.75,
+      schedulingMode: true,
     };
     const updated = await store.update({ ...fullPatch, ignoredExtra: 999 });
     expect(updated).toEqual(fullPatch);
     expect(JSON.parse(io.text!)).toEqual({ version: 1, ...fullPatch });
+
+    const toggled = await store.update({ schedulingMode: false });
+    expect(toggled.schedulingMode).toBe(false);
+    expect(toggled.specMaxBytes).toBe(1000);
 
     const notified: number[] = [];
     const stop = store.subscribe(() => notified.push(store.current().rotateAt));
@@ -873,6 +899,11 @@ describe("host/routes", () => {
 
   it("覆盖 nano-flow GET/POST 的 200 / 400 / invalid-settings / 500 路径", async () => {
     const updateNanoFlow = vi.fn(async (patch: unknown) => {
+      if (isRecord(patch) && patch["schedulingMode"] !== undefined) {
+        if (typeof patch["schedulingMode"] !== "boolean")
+          throw new InvalidNanoFlowSettingsError("schedulingMode 必须是布尔值");
+        return { ...C.DEFAULT_NANO_FLOW_SETTINGS, schedulingMode: patch["schedulingMode"] };
+      }
       if (isRecord(patch) && patch["rotateAt"] === 99)
         throw new InvalidNanoFlowSettingsError("rotateAt 必须落在 (0, 1]");
       if (isRecord(patch) && patch["boom"]) throw new Error("write fail");
@@ -892,6 +923,24 @@ describe("host/routes", () => {
     });
     expect(resOk.status).toBe(200);
     expect(((await resOk.json()) as C.NanoFlowSettingsResponse).settings.rotateAt).toBe(0.7);
+
+    const resScheduling = await call(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { schedulingMode: true } }),
+    });
+    expect(resScheduling.status).toBe(200);
+    expect(
+      ((await resScheduling.json()) as C.NanoFlowSettingsResponse).settings.schedulingMode,
+    ).toBe(true);
+
+    const resInvalidScheduling = await call(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { schedulingMode: "true" } }),
+    });
+    expect(resInvalidScheduling.status).toBe(400);
+    expect(((await resInvalidScheduling.json()) as C.ToolkitErrorBody).error).toBe(
+      "invalid-settings",
+    );
 
     // POST 非法 JSON / 缺 patch -> 400
     expect(

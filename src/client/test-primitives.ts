@@ -112,3 +112,30 @@ export const Switch: FC<SwitchProps> = (props: SwitchProps): ReactElement => {
     createElement("span", null),
   );
 };
+
+interface CheckboxProps {
+  readonly checked: boolean;
+  readonly onChange: (checked: boolean) => void;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly title?: string;
+  readonly className?: string;
+}
+
+/** 替身复选框：与宿主 `Checkbox` 一样输出原生 checkbox 与可见 label。 */
+export const Checkbox: FC<CheckboxProps> = (props: CheckboxProps): ReactElement => {
+  const { checked, onChange, label, disabled, title, className } = props;
+  return createElement(
+    "label",
+    { className, title },
+    createElement("input", {
+      type: "checkbox",
+      checked,
+      disabled,
+      onChange: (event: { target: { checked: boolean } }): void => {
+        onChange(event.target.checked);
+      },
+    }),
+    createElement("span", null, label),
+  );
+};

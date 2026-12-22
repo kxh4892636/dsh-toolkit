@@ -33,6 +33,7 @@ export const DEFAULT_NANO_FLOW_SETTINGS = {
   workflowMaxBytes: 34 * 1024,
   guideMaxBytes: 21 * 1024,
   rotateAt: 0.55,
+  schedulingMode: false,
 };
 export type NanoFlowSettings = Readonly<typeof DEFAULT_NANO_FLOW_SETTINGS>;
 export const NANO_FLOW_SETTING_KEYS = Object.keys(

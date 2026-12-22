@@ -30,8 +30,10 @@ export interface ToolRuntime {
 export const resolveWorkspace = (cwd?: string): string => resolve(cwd ?? process.cwd());
 export const resolveDomainsDir = (cwd?: string, domainRoot = NANO_FLOW_DOMAIN_ROOT): string =>
   join(resolveWorkspace(cwd), domainRoot);
-export const readPromptAsset = (assetsRoot: string, file: "system.md" | "user.md"): string =>
-  readFileSync(join(assetsRoot, "prompts", file), "utf8");
+export const readPromptAsset = (
+  assetsRoot: string,
+  file: "system.md" | "user.md" | "orchestration.md",
+): string => readFileSync(join(assetsRoot, "prompts", file), "utf8");
 export const skillsDirAsset = (assetsRoot: string): string => join(assetsRoot, "skills");
 
 // 向上定位含 prompts/ 与 skills/ 的资产根目录（兼容 src/ 与 dist/）。

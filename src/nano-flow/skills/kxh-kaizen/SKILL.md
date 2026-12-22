@@ -12,10 +12,10 @@ disable-model-invocation: true
 
 ## 与 `dream` 的分工及写边界
 
-| 技能     | 职责                 | 可写目标                                                                                                                                                                                              | 只读边界                                                                   |
-| -------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `kaizen` | 迭代工作方式与硬约束 | 工作区 `AGENTS.md`；`repos/dsh-toolkit/src/nano-flow/prompts/{system,user}.md`（自注入 `AGENTS.md`）；`repos/dsh-toolkit/src/nano-flow/skills/kxh-*` 个人 skill（含 `kxh-flow` 与 `kxh-kaizen` 本身） | 非 `kxh-*` 第三方 skill、`.agents/domains/`、`GUIDE.md`、`.agents/skills/` |
-| `dream`  | 迭代领域知识文档     | `.agents/domains/`（CONTEXT/questions/adr/workflows）、`GUIDE.md`、`.agents/skills/domain-*`                                                                                                          | 个人 skill、`AGENTS.md`、`prompts/`、Plan 正文与轨迹                       |
+| 技能     | 职责                 | 可写目标                                                                                                                                                                                                                        | 只读边界                                                                   |
+| -------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `kaizen` | 迭代工作方式与硬约束 | 工作区 `AGENTS.md`；`repos/dsh-toolkit/src/nano-flow/prompts/{system,user,orchestration}.md`（system/user 自注入 `AGENTS.md`）；`repos/dsh-toolkit/src/nano-flow/skills/kxh-*` 个人 skill（含 `kxh-flow` 与 `kxh-kaizen` 本身） | 非 `kxh-*` 第三方 skill、`.agents/domains/`、`GUIDE.md`、`.agents/skills/` |
+| `dream`  | 迭代领域知识文档     | `.agents/domains/`（CONTEXT/questions/adr/workflows）、`GUIDE.md`、`.agents/skills/domain-*`                                                                                                                                    | 个人 skill、`AGENTS.md`、`prompts/`、Plan 正文与轨迹                       |
 
 - **个人 skill 与第三方 skill 判据**：在 `repos/dsh-toolkit/src/nano-flow/skills/` 中，目录名以 **`kxh-` 前缀开头**（`kxh-*`）的即为个人 skill（可由 `kaizen` 迭代）；其余非 `kxh-` 前缀目录均为第三方只读 skill（上游同步走 `.agents/domains/dsh/workflows/002-更新随包远程skill/002-更新随包远程skill.md`）。若对第三方 skill 有高频补充用法，将包装规则写入 `kxh-flow`，原地保留第三方目录不动。
 
@@ -24,13 +24,13 @@ disable-model-invocation: true
 ### 0. 盘点目标范围、字节基线与技能清单
 
 1. 核查可写目标现状并保护并发人工手改：
-   - 在 `repos/dsh-toolkit` 跑 `git status` / `git diff`；读取 `src/nano-flow/prompts/{system,user}.md`，扫描 `src/nano-flow/skills/` 按 `kxh-*` 目录前缀识别全部个人 skill（默认主目标 `kxh-flow/`，允许命中证据或用户点名的其他 `kxh-*` 个人 skill 及 `kxh-kaizen/` 自身）。
+   - 在 `repos/dsh-toolkit` 跑 `git status` / `git diff`；读取 `src/nano-flow/prompts/{system,user,orchestration}.md`，扫描 `src/nano-flow/skills/` 按 `kxh-*` 目录前缀识别全部个人 skill（默认主目标 `kxh-flow/`，允许命中证据或用户点名的其他 `kxh-*` 个人 skill 及 `kxh-kaizen/` 自身）。
    - 在工作区根仓跑 `git status` / `git diff`，读取根 `AGENTS.md`。
    - 多文件审校或精简时，记录每个目标文件的当前字节数与总字节数作为前后对比基线（单文件极短微调可省略）。
 2. 盘点当前工作区全部可用技能的精确注册名与调用策略（`model-invoked` vs `disable-model-invocation: true`），供后续编排引用：
    - `.agents` 层级：项目 `<gitRoot>/.agents/skills/`（含 `nested-skill` 发现的嵌套 `.agents/**/SKILL.md`）与用户 `$DSH_AGENTS_HOME`（缺省 `~/.agents/skills/` 及嵌套 `.agents`）。
    - 随包技能：`repos/dsh-toolkit/src/nano-flow/skills/`（个人与第三方一并纳入引用清单）。
-3. 将现有 `AGENTS.md`、`prompts/{system,user}.md` 与目标个人 skill 正文合并为「已生效规则」基线，防跨层重复。
+3. 将现有 `AGENTS.md`、`prompts/{system,user,orchestration}.md` 与目标个人 skill 正文合并为「已生效规则」基线，防跨层重复。
 4. 若目标个人 skill（默认 `kxh-flow`）已存在且用户尚未明示模式，直接用紧凑编号列表 + 推荐项（便于 `1 A / 2 B` 直答）：
    - 原地更新并精简常驻指令与受命中个人 skill（推荐，默认项）
    - 仅做去散文审校（按第 3 步先结构化强制再删死散文，不挖新日志）
@@ -83,6 +83,7 @@ disable-model-invocation: true
 3. **不可机械化判断类（常驻最小化、按需下沉）**：仅对机械检查抓不到的判断准则保留散文，按单一真相源唯一归位，严禁跨层重复与触碰第三方 skill：
    - **工作区 `AGENTS.md`（每轮常驻，成本最高）**：收缩到当前工作区专属的极简路径、目录或环境硬约定（如 `.worktrees/`、`.temp/`、`.hallmark/`）。
    - **`repos/dsh-toolkit/src/nano-flow/prompts/{system,user}.md`（dsh-toolkit 自注入 `AGENTS.md`，每轮常驻）**：收缩到跨工作区、无论是否调用个人 skill 都每轮必须生效的通用运行规则与短提醒；新增前先找可删减的过期句抵消篇幅。
+   - **`repos/dsh-toolkit/src/nano-flow/prompts/orchestration.md`（“调度模式”开关控制，按需注入）**：主会话调度、委派与回传规则的单一事实源；开启“调度模式”时加入 user prompt 组装，关闭时不注入，其他层只引用不复制。
    - **`repos/dsh-toolkit/src/nano-flow/skills/kxh-flow/`（预期主产物，按需手调）**：承接跨任务的个人工作模式、流程编排与第三方/外部技能补充用法，归位到 `SKILL.md`、`worker.md` 与 `playbooks/*.md`。
    - **其他个人 skill（含 `kxh-kaizen/` 自身）**：仅当证据或用户指示明确指向该专职个人 skill 的专属流程或避坑点时原地落位，不把通用个人偏好塞进专职 skill。
 

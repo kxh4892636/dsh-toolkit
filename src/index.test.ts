@@ -265,6 +265,8 @@ describe("src/index", () => {
     expect(postRes.status).toBe(200);
     expect(facade.settings().rotateAt).toBe(0.7);
 
+    expect(h.eventListeners.get("system-prompt/assemble")).toHaveLength(1);
+
     expect(sessionController.prompt).toBe(origPrompt);
     await h.callRoute(C.TOOLKIT_STATE_PATH, {
       method: "POST",

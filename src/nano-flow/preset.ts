@@ -47,9 +47,9 @@ export const createNanoFlowPreset = (entryUrl: string): PresetDefinition => {
       dsh("tool-schedule"),
       dsh("command-goal"),
       dsh("tool-goal"),
-      // auto: false 关掉自动压缩；不挂 dsh-command-compact 不暴露 /compact，由轮转经 serviceFor 取用。
+      // auto: false 关掉自动压缩；subagent 定向 pre-step 复用 thresholdRatio 0.4；不挂 dsh-command-compact 不暴露 /compact，由轮转经 serviceFor 取用。
       group("compaction", { compaction: true }, [
-        dsh("compaction-basic", { config: { auto: false } }),
+        dsh("compaction-basic", { config: { auto: false, thresholdRatio: 0.4 } }),
       ]),
       { id: "nano-flow", name: entryUrl, config: { nanoFlowOnly: true } },
       group("delegation", { workflowEngine: true }, [

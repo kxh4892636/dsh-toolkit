@@ -11,11 +11,12 @@ const INP = { className: "dshtk-input", type: "text", inputMode: "decimal" as co
 const TIP = { label: "Nano Flow 设置", side: "top" as const, portal: true };
 const UNIT: Record<string, string> = { KB: "大小/KB", 字: "字数" };
 const errOf = api.describeHostError;
+type NumericSettingKey = Exclude<keyof C.NanoFlowSettings, "schedulingMode">;
 const FIELDS =
   "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例"
     .split("|")
-    .map((s) => s.split(":") as [keyof C.NanoFlowSettings, string, string]);
-type Draft = Readonly<Record<keyof C.NanoFlowSettings, string>>;
+    .map((s) => s.split(":") as [NumericSettingKey, string, string]);
+type Draft = Readonly<Record<NumericSettingKey, string>>;
 type PanelSt = {
   tools: readonly C.ToolkitToolInfo[];
   error: string;
@@ -27,7 +28,7 @@ const fmt = (v: number, u: string): string => (u === "KB" ? KB_FMT.format(v / 10
 const toDraft = (s: C.NanoFlowSettings): Draft =>
   Object.fromEntries(FIELDS.map(([k, , u]) => [k, fmt(s[k], u)])) as Draft;
 const parsePatch = (d: Draft): { patch: Partial<C.NanoFlowSettings> } | { error: string } => {
-  const patch: Partial<Record<keyof C.NanoFlowSettings, number>> = {};
+  const patch: Partial<Record<NumericSettingKey, number>> = {};
   for (const [k, label, u] of FIELDS) {
     const raw = d[k].replace(/[, ]/gu, "");
     const n = raw ? Number(raw) : Number.NaN;
