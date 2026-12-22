@@ -13,7 +13,7 @@ const UNIT: Record<string, string> = { KB: "大小/KB", 字: "字数" };
 const errOf = api.describeHostError;
 type NumericSettingKey = keyof C.NanoFlowSettings;
 const FIELDS =
-  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例"
+  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例|subagentThresholdRatio:子代理压缩阈值:比例"
     .split("|")
     .map((s) => s.split(":") as [NumericSettingKey, string, string]);
 type Draft = Readonly<Record<NumericSettingKey, string>>;
@@ -34,7 +34,9 @@ const parsePatch = (d: Draft): { patch: Partial<C.NanoFlowSettings> } | { error:
     const n = raw ? Number(raw) : Number.NaN;
     if (!Number.isFinite(n)) return { error: label + " 必须是数字" };
     const sc = u === "KB" ? 1024 : 1;
-    patch[k] = k === "rotateAt" ? n * sc : Math.round(n * sc);
+    if (k === "subagentThresholdRatio" && (n <= C.SUBAGENT_RETAIN_RATIO || n > 1))
+      return { error: `${label}必须大于 ${C.SUBAGENT_RETAIN_RATIO} 且不超过 1` };
+    patch[k] = u === "比例" ? n : Math.round(n * sc);
   }
   return { patch };
 };
@@ -101,6 +103,9 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
           </div>
         ))}
       </div>
+      <p className="dshtk-row-hint">
+        子代理压缩阈值须大于 {C.SUBAGENT_RETAIN_RATIO} 且不超过 1，保存后重启 DSH 生效。
+      </p>
       <div className="dshtk-actions">
         {onClose && (
           <Btn variant="ghost" type="button" onClick={onClose}>

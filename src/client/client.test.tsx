@@ -390,6 +390,7 @@ describe("client/toolkit-panel", () => {
       ...C.DEFAULT_NANO_FLOW_SETTINGS,
       specMaxBytes: 1536, // 1.5 KB
       rotateAt: 0.65,
+      subagentThresholdRatio: 0.52,
     };
     const saveGate = deferred<Response>();
     let saveCalls = 0;
@@ -408,8 +409,9 @@ describe("client/toolkit-panel", () => {
     const rotateInput = screen.getByLabelText("轮转阈值 比例") as HTMLInputElement;
     expect(specInput.value).toBe("1.5");
     expect(rotateInput.value).toBe("0.65");
-    // 共 10 个输入字段
-    expect(screen.getAllByRole("textbox")).toHaveLength(10);
+    const threshold = screen.getByLabelText("子代理压缩阈值 比例") as HTMLInputElement;
+    expect(threshold.value).toBe("0.52");
+    expect(screen.getAllByRole("textbox")).toHaveLength(11);
 
     // 单字段复位：将 spec.md 改为 50 后点击其恢复默认按钮 -> 回到 34
     fireEvent.change(specInput, { target: { value: "50" } });
@@ -420,6 +422,12 @@ describe("client/toolkit-panel", () => {
     // 整组恢复默认：rotateAt 也回到 0.55
     fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
     expect(rotateInput.value).toBe("0.55");
+    expect(threshold.value).toBe("0.4");
+    fireEvent.change(threshold, { target: { value: "0.13" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(screen.getByText("子代理压缩阈值必须大于 0.13 且不超过 1")).toBeTruthy();
+    expect(saveCalls).toBe(0);
+    fireEvent.change(threshold, { target: { value: "0.375" } });
 
     // 非法输入拦截：非数字与空串均在前端拦截，不发 POST
     fireEvent.change(specInput, { target: { value: "not-a-num" } });
@@ -446,6 +454,7 @@ describe("client/toolkit-panel", () => {
     };
     expect(lastBody.patch.specMaxBytes).toBe(2560);
     expect(lastBody.patch.rotateAt).toBe(0.7);
+    expect(lastBody.patch.subagentThresholdRatio).toBe(0.375);
 
     saveGate.resolve(
       jsonRes({ settings: { ...C.DEFAULT_NANO_FLOW_SETTINGS, specMaxBytes: 2560, rotateAt: 0.7 } }),

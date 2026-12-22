@@ -169,9 +169,10 @@ metadata:
 
 - 所有数字在 **开关旁的下拉设置面板**维护（持久化到 `$DSH_HOME/toolkit/nano-flow.json`）：
   spec / note / CONTEXT / question / ADR / workflow / GUIDE 体积、description 字数、
-  单个 active Plan 的 note 数，以及会话轮转阈值。体积字段在面板里以 **KB** 输入
+  单个 active Plan 的 note 数、主会话轮转阈值和子代理压缩阈值。体积字段在面板里以 **KB** 输入
   （1 KB = 1024 字节，存储仍是字节）。ADR 数量与追踪 Note 行数不限制。上限只由面板与
   `nano_flow_check` 生效，不再向提示词注入「篇幅限制」块。
+- 子代理压缩阈值默认 0.4，须大于保留比例 0.13 且不超过 1。保存后重启 DSH，预设注册时读取新值。实际触发点还受模型输出预留与安全余量限制。
 - 记忆维护由 **dream** 承担：`skills/kxh-dream/SKILL.md` 是随包技能（`disable-model-invocation`，只能人工或定时任务点名调用）；
   宿主每天 08:00 的定时任务只投一句「调用 dream 技能」，指令本体在技能里；
   输入由 `nano_flow_dream` 工具的 `scan` 提供（进程内实现 `src/nano-flow/dream/scan.ts`，

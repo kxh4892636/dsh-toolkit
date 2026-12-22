@@ -1,7 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type * as DshSkill from "@deepseek-ai/dsh-skill";
 import type { AgentPresetRegistry } from "@deepseek-ai/dsh-agent-preset-registry";
-import { TOOL_IDS, type ToolkitToolInfo } from "../contract.js";
+import { NANO_FLOW_PRESET_ID, TOOL_IDS, type ToolkitToolInfo } from "../contract.js";
 import { createNanoFlowPreset } from "../nano-flow/preset.js";
 import * as Nested from "../nested-skill/provider.js";
 import { describeError, isRecord } from "../shared/guards.js";
@@ -167,9 +167,9 @@ export const createOfficeSkillsTool = (): ToolkitTool => ({
 });
 export const createNanoFlowTool = (options: {
   readonly entryUrl: string;
+  subagentThresholdRatio?(): number;
   attach?(ctx: Context): void;
 }): ToolkitTool => {
-  const def = createNanoFlowPreset(options.entryUrl);
   let registry: AgentPresetRegistry | undefined;
   let failure: string | undefined;
   return {
@@ -182,7 +182,7 @@ export const createNanoFlowTool = (options: {
       if (!registry) return { status: "starting" };
       try {
         // list() 可能等待宿主装配完成，只在 HTTP 查询时调用。
-        const preset = (await registry.list()).find((p) => p.id === def.id);
+        const preset = (await registry.list()).find((p) => p.id === NANO_FLOW_PRESET_ID);
         const error = preset ? preset.broken : "Nano Flow 预设未注册";
         return error ? { status: "failed", error } : { status: "active" };
       } catch (e) {
@@ -197,6 +197,7 @@ export const createNanoFlowTool = (options: {
         let active = true;
         const reg = c.agentPresets;
         try {
+          const def = createNanoFlowPreset(options.entryUrl, options.subagentThresholdRatio?.());
           const registration = reg.register(def);
           c.effect(
             () => async () => {

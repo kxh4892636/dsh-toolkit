@@ -53,11 +53,12 @@ const createMockContext = (opts: HarnessOptions = {}) => {
   };
   if (!("connection" in services)) services["connection"] = defaultConnection;
 
+  const registerPreset = vi.fn(async () => vi.fn());
   const ctxObj: Record<string, unknown> = {
     logger: { warn: (m: string) => warnings.push(m) },
     get: (k: string) => services[k],
     agentPresets: {
-      register: async () => vi.fn(),
+      register: registerPreset,
       list: async () => [{ id: C.NANO_FLOW_PRESET_ID }],
     },
     effect: (fn: () => (() => void) | void, label = "") => {
@@ -108,6 +109,7 @@ const createMockContext = (opts: HarnessOptions = {}) => {
 
   return {
     ctx: ctxObj as unknown as Context,
+    registerPreset,
     services,
     warnings,
     effects,
@@ -184,7 +186,12 @@ describe("src/index", () => {
     );
     await writeFile(
       nanoFlowFile,
-      JSON.stringify({ version: 1, specMaxBytes: 16384, rotateAt: 0.6 }),
+      JSON.stringify({
+        version: 1,
+        specMaxBytes: 16384,
+        rotateAt: 0.6,
+        subagentThresholdRatio: 0.57,
+      }),
       "utf8",
     );
 
@@ -276,6 +283,20 @@ describe("src/index", () => {
       body: JSON.stringify({ id: TOOL_IDS.nanoFlow, enabled: true }),
     });
     await vi.waitFor(() => expect(sessionController.prompt).not.toBe(origPrompt));
+    expect(h.registerPreset).toHaveBeenCalledWith(
+      expect.objectContaining({
+        plugins: expect.arrayContaining([
+          expect.objectContaining({
+            id: "compaction",
+            config: [
+              expect.objectContaining({
+                config: { auto: false, thresholdRatio: 0.57, retainRatio: 0.13 },
+              }),
+            ],
+          }),
+        ]),
+      }),
+    );
     // 轮转已包住 sessionController.prompt，触发一次调用验证 sessionOf 正常委托
     expect(sessionController.prompt).not.toBe(origPrompt);
     await sessionController.prompt({ mode: "queue", sessionId: "live-1" } as never);

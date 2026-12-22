@@ -86,13 +86,14 @@ const parseSettings = (raw: unknown, base: NF): NF => {
   for (const k of C.NANO_FLOW_SETTING_KEYS) {
     const v = raw[k];
     if (v === undefined) continue;
-    const rot = k === "rotateAt";
+    const ratio = k === "rotateAt" || k === "subagentThresholdRatio";
+    const min = k === "subagentThresholdRatio" ? C.SUBAGENT_RETAIN_RATIO : 0;
     if (
       typeof v !== "number" ||
-      (rot ? !Number.isFinite(v) || v <= 0 || v > 1 : !Number.isInteger(v) || v <= 0)
+      (ratio ? !Number.isFinite(v) || v <= min || v > 1 : !Number.isInteger(v) || v <= 0)
     )
       throw new InvalidNanoFlowSettingsError(
-        `${rot ? "rotateAt 必须落在 (0, 1]" : `${k} 必须是正整数`}，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
+        `${ratio ? `${k} 必须落在 (${min}, 1]` : `${k} 必须是正整数`}，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
       );
     out[k] = v;
   }

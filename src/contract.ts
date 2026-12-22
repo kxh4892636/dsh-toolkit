@@ -23,6 +23,7 @@ export const TOOL_IDS = {
   officeSkills: "office-skills",
   nanoFlow: "nano-flow",
 } as const;
+export const SUBAGENT_RETAIN_RATIO = 0.13;
 export const DEFAULT_NANO_FLOW_SETTINGS = {
   specMaxBytes: 34 * 1024,
   noteMaxBytes: 13 * 1024,
@@ -34,6 +35,7 @@ export const DEFAULT_NANO_FLOW_SETTINGS = {
   workflowMaxBytes: 34 * 1024,
   guideMaxBytes: 21 * 1024,
   rotateAt: 0.55,
+  subagentThresholdRatio: 0.4,
 };
 export type NanoFlowSettings = Readonly<typeof DEFAULT_NANO_FLOW_SETTINGS>;
 export const NANO_FLOW_SETTING_KEYS = Object.keys(
