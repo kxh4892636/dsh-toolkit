@@ -313,7 +313,7 @@ const checkAllDomains = (c: Ctx, dom?: string): void => {
   try {
     const size = fs.statSync(guide).size;
     if (size > c.limits.guideMaxBytes) {
-      const m = `GUIDE.md ${size} 字节，超过 ${c.limits.guideMaxBytes}；只保留索引与指针`;
+      const m = `GUIDE.md ${size} 字节，超过 ${c.limits.guideMaxBytes} 字节。由 dream 移除目录、热点和重复细节，优先保留跨领域判断所需的适用条件、选择依据和验证方法。`;
       err(c, guide, "size", m);
     }
   } catch (e) {

@@ -84,7 +84,7 @@ Nano Flow 默认使用会话当前的本地工作目录。选择远程主机后�
 
 输入框工具栏的“调度模式”开关按会话隔离（新会话默认关）控制 `prompts/orchestration.md`：仅当前会话开启时作为独立运行时上下文加入 user prompt 组装，关闭时不注入；选中状态按会话存于 `$DSH_HOME/toolkit/nano-flow-scheduling.json`，不影响其他会话或全局设置。
 
-`pretty-doc` 只可手调：把素材写成飞书文档；画板走 diagram-design 的 SVG，嵌入前用 `scripts/larkify_svg.py` 内联样式（飞书画板不认 CSS，ADR 017）。
+`pretty-doc` 可手动调用，也可由模型按需调用，把素材写成飞书文档。画板走 diagram-design 的 SVG，嵌入前用 `scripts/larkify_svg.py` 内联样式（飞书画板不认 CSS，ADR 017）。
 
 **目录布局**
 
@@ -173,7 +173,7 @@ metadata:
   （1 KB = 1024 字节，存储仍是字节）。ADR 数量与追踪 Note 行数不限制。上限只由面板与
   `nano_flow_check` 生效，不再向提示词注入「篇幅限制」块。
 - 子代理压缩阈值默认 0.4，须大于保留比例 0.13 且不超过 1。保存后重启 DSH，预设注册时读取新值。实际触发点还受模型输出预留与安全余量限制。
-- 记忆维护由 **dream** 承担：`skills/kxh-dream/SKILL.md` 是随包技能（`disable-model-invocation`，只能人工或定时任务点名调用）；
+- 记忆维护由 **dream** 承担：`skills/kxh-dream/SKILL.md` 是随包技能，可手动调用，也可由模型按需调用。执行维护仍需用户或定时任务授权。
   宿主每天 08:00 的定时任务只投一句「调用 dream 技能」，指令本体在技能里；
   输入由 `nano_flow_dream` 工具的 `scan` 提供（进程内实现 `src/nano-flow/dream/scan.ts`，
   按「Plan + 会话」记 `lastTurn` 游标于 `$DSH_HOME/toolkit/nano-flow-dream.json` v3），只读取纯 v2 记录并输出新 turn；

@@ -1,7 +1,6 @@
 ---
 name: learning
 description: 整理 Markdown 知识笔记、制作 Anki 卡片；按目标路由到对应正文。
-disable-model-invocation: true
 ---
 
 # Learning

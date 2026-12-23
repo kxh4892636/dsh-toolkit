@@ -1,12 +1,11 @@
 ---
 name: kxh-flow
-description: 个人默认工作模式：按任务分流剧本，以触发编排串联编码、审查修复、真物实测与本地 commit 闭环，统一授权边界、子代理写边界与防覆盖保护。
-disable-model-invocation: true
+description: 开发任务的默认工作流程。按任务选择编码交付、只读调研、删减重写或排障验收剧本，协调子代理、审查、实测与本地提交。
 ---
 
 # kxh-flow
 
-本技能目录路径来自 `<skill_resources>` 中的 `Base directory`（下文记作 `<skill-dir>`）。同一会话启用 `/kxh-flow` 后，后续同类开发轮次默认延续本流水线，无需每轮重敲。
+本技能目录路径来自 `<skill_resources>` 中的 `Base directory`（下文记作 `<skill-dir>`）。同一会话加载 `kxh-flow` 后，后续同类开发轮次默认延续本流水线。加载技能不扩大当前任务的授权范围。
 
 ## 必选触发（Non-negotiables）
 
@@ -20,7 +19,7 @@ disable-model-invocation: true
 - **画图 / Agent 文档 / Plan 保鲜** → 图表 → `diagram-design`；写或改 skill、提示词、`AGENTS.md` → `writing-for-agents`；active Plan note 超限或保鲜 → `compress-notes`。
 - **重复手工流程** → 优先沉淀为脚本、workflow 或 skill（Build the Lever）。**改随包个人 skill 后** → 门禁 → 打包 → 安装 profile → 核对版本，并说明需重启宿主才生效。
 - **涉及业务域** → 先读 `.agents/domains/<domain>/` 或加载 `domain-*` skill。**配置或 URL 改动** → 先给预期结果（URL / schema / 影响评估）再动手。**跨系统批量写入或删除** → 先出预览等用户确认。
-- **仅手调技能（仅提示用户手动输入，不经 `skill` 工具调用）** → `/ponytail-audit`、`/show-me`、`/pretty-doc`、`/learning`、`/dream`。
+- **仅手调技能**（如 `/ponytail-audit`、`/show-me`）→ 仅提示用户手动输入，不经 `skill` 工具调用。
 
 ## 任务分流（Playbooks）
 

@@ -934,7 +934,12 @@ describe("validate.ts", () => {
     writeFile(root, ".agents/domains/GUIDE.md", "x".repeat(200));
     const r2 = checkWorkspace(root, { limits: { guideMaxBytes: 100 } });
     expect(r2.ok).toBe(false);
-    expect(r2.errors.some((e) => e.path.endsWith("GUIDE.md") && e.rule === "size")).toBe(true);
+    expect(r2.errors).toContainEqual({
+      path: ".agents/domains/GUIDE.md",
+      rule: "size",
+      message:
+        "GUIDE.md 200 字节，超过 100 字节。由 dream 移除目录、热点和重复细节，优先保留跨领域判断所需的适用条件、选择依据和验证方法。",
+    });
 
     // 绝对 domainsPath 落在 rootDir 外，writer 拒绝创建 GUIDE.md 且记录 read/write 错误
     const outsideDomains = makeTempDir("dsh-out-domains-");

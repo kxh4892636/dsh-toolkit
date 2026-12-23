@@ -1,7 +1,6 @@
 ---
 name: kaizen
-description: 从各 Plan 的 log.jsonl 与工作区技能盘点中提炼个人工作习惯，以结构化强制优先、去散文裁剪与按需盲测消融的原则，通过 writing-for-agents 迭代工作区 AGENTS.md、repos/dsh-toolkit/src/nano-flow/prompts 与 kxh-* 个人 skill（默认主产物为 kxh-flow，含 kxh-kaizen 自身，不改第三方 skill）。
-disable-model-invocation: true
+description: 从 Plan 轨迹提炼个人工作习惯、审校或迭代工作区常驻指令与 kxh-* 个人技能时使用。
 ---
 
 # Kaizen
@@ -75,7 +74,7 @@ disable-model-invocation: true
 
 ### 3. 逐条分类、结构化强制与分层归位
 
-先剔除模型默认行为已覆盖的 no-op，以及属于业务领域知识、应交由 `/dream` 沉淀的条目。再对**每一条存量规则与新候选**（不以整文件粗判）做三分处理：
+先剔除模型默认行为已覆盖的 no-op，以及属于业务领域知识、应交由 `dream` 沉淀的条目。再对**每一条存量规则与新候选**（不以整文件粗判）做三分处理：
 
 1. **复述代码 / 门禁类（直接删除）**：凡是复述源码、类型定义、`package.json` 脚本，或现有 lint / 编译器 / `nano_flow_check` 已经强制执行的声明，整条删除。
 2. **可机械强制类（先立检查，再删散文）**：能靠类型、typed API、带替代指引的 lint 规则、单测或 `nano_flow_check` 拦截的规则，优先转为真实可执行检查；**在真实违规样本上验证检查会红后，彻底删除被替代的散文**（严禁在检查旁边再留一份重复散文）。
@@ -84,7 +83,7 @@ disable-model-invocation: true
    - **工作区 `AGENTS.md`（每轮常驻，成本最高）**：收缩到当前工作区专属的极简路径、目录或环境硬约定（如 `.worktrees/`、`.temp/`、`.hallmark/`）。
    - **`repos/dsh-toolkit/src/nano-flow/prompts/{system,user}.md`（dsh-toolkit 自注入 `AGENTS.md`，每轮常驻）**：收缩到跨工作区、无论是否调用个人 skill 都每轮必须生效的通用运行规则与短提醒；新增前先找可删减的过期句抵消篇幅。
    - **`repos/dsh-toolkit/src/nano-flow/prompts/orchestration.md`（“调度模式”开关控制，按需注入）**：主会话调度、委派与回传规则的单一事实源；开启“调度模式”时加入 user prompt 组装，关闭时不注入，其他层只引用不复制。
-   - **`repos/dsh-toolkit/src/nano-flow/skills/kxh-flow/`（预期主产物，按需手调）**：承接跨任务的个人工作模式、流程编排与第三方/外部技能补充用法，归位到 `SKILL.md`、`worker.md` 与 `playbooks/*.md`。
+   - **`repos/dsh-toolkit/src/nano-flow/skills/kxh-flow/`（预期主产物）**：承接跨任务的个人工作模式、流程编排与第三方/外部技能补充用法，归位到 `SKILL.md`、`worker.md` 与 `playbooks/*.md`。
    - **其他个人 skill（含 `kxh-kaizen/` 自身）**：仅当证据或用户指示明确指向该专职个人 skill 的专属流程或避坑点时原地落位，不把通用个人偏好塞进专职 skill。
 
 **完成标准**：每条规则完成三分定性；全部可机械化项已规划真实检查与红绿验证；零跨层重复，零第三方 skill 与领域文档写入。
@@ -95,7 +94,7 @@ disable-model-invocation: true
 2. 动笔修改任何 `AGENTS.md`、`prompts/` 或个人 skill 前，用 `skill` 工具加载 `writing-for-agents`（不拿读文件代替调用），并阅读其 `SKILL-MECHANICS.md`：
    - **常驻指令层（`AGENTS.md`、`prompts/{system,user}.md`）**：保持极简硬规则与短指针形态，严控常驻上下文负载。
    - **目标个人 skill（`repos/dsh-toolkit/src/nano-flow/skills/kxh-*`）**：
-     - **Frontmatter 契约**（对齐 `repos/dsh-toolkit/src/nested-skill/parse.ts`）：kebab-case `name`，单行 YAML 标量 `description`，仅用 kebab-case 开关键（`disable-model-invocation`，不用 `disableModelInvocation` 等旧键）；手调技能（如 `kxh-flow`、`kaizen`）保持 `disable-model-invocation: true` 并同步 `agents/openai.yaml`（`policy:\n  allow_implicit_invocation: false`），仅当用户明确要求自动触发时改为 model-invoked 并补触发分支。
+     - **Frontmatter 契约**（对齐 `repos/dsh-toolkit/src/nested-skill/parse.ts`）：kebab-case `name`，单行 YAML 标量 `description`，仅用 kebab-case 开关键（`disable-model-invocation`，不用 `disableModelInvocation` 等旧键）；模型可调用的技能用 `description` 写清触发场景，省略调用开关。仅手调技能保持 `disable-model-invocation: true` 并同步 `agents/openai.yaml`（`policy:\n  allow_implicit_invocation: false`），仅当用户明确要求自动触发时改为 model-invoked 并补触发分支。
      - **技能引用口径**：引用 `.agents` 层级与 `repos/dsh-toolkit/src/nano-flow/skills/` 下的技能时，只写精确注册名与触发条件，不复制正文或复述 `description`；对 `disable-model-invocation: true` 的技能仅提示用户手动输入 `/<skill>`，不写成由 `skill` 工具调用。
 
 **完成标准**：获准的机械化检查已验红转绿、被替代散文已删净、全部目标文档与技能引用均与磁盘事实一致，第三方 skill 零改动。
@@ -143,6 +142,6 @@ disable-model-invocation: true
 
 ## 适用边界
 
-- 迭代领域文档（`.agents/domains/`、`GUIDE.md`、`.agents/skills/domain-*`）与归档 Plan → 使用 `/dream`，不用 `/kaizen`。
+- 迭代领域文档（`.agents/domains/`、`GUIDE.md`、`.agents/skills/domain-*`）与归档 Plan → 使用 `dream`。
 - 同步第三方随包 skill 到上游新版本 → 走 `.agents/domains/dsh/workflows/002-更新随包远程skill/002-更新随包远程skill.md`。
 - 从零新建一个与历史习惯无关的单一任务型技能或窄流程 → 直接加载 `writing-for-agents`，无需挖掘日志。

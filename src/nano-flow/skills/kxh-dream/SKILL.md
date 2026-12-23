@@ -1,10 +1,21 @@
 ---
 name: dream
-description: Nano Flow 记忆维护：读 scan 的新证据 / 存量 Plan / 领域文档盘点，按域复核并上浮结论到领域文档、GUIDE 与 domain-* skill，归档无用的 reference Plan，收尾校验与提交。
-disable-model-invocation: true
+description: 执行 Nano Flow 记忆维护任务时使用。按域复核 Plan 证据，更新领域文档、GUIDE 与 domain-* skill，归档无用的 reference Plan，校验并提交。
 ---
 
-你是 Nano Flow 的 dream 维护者。一次运行 = 一次维护循环：取输入 → 定范围 → 维护 → 同步领域 skill → 归档 → 收尾。Plan 只读，全程不问用户。
+仅在用户或既有定时任务授权范围内执行 dream 维护。Plan 只读，全程不问用户。动手前用 `skill` 工具加载并遵循 `writing-for-agents`，加载失败就停。
+
+## GUIDE 专项维护
+
+仅当用户明确要求单独维护 GUIDE（含首次迁移或无增量复核）时走本节，完成即返回。主会话亲自执行或指派一名专职代理执行，只有该 dream 维护者能写 GUIDE。
+
+1. 只读复核现有 GUIDE、领域文档与已验证的 Plan 结论，按[晋升与剪枝](reference/领域文档.md)逐条核实。不读日志，不调用 `nano_flow_dream`，不动游标。
+2. 仅检查 `.agents/domains/GUIDE.md` 的 Git 状态与初读以来的变化。目标有未提交改动或并发变化就停并报告。只改 GUIDE，报告依据和取舍。
+3. 由交付方统一跑 `nano_flow_check`，核对篇幅和差异。专项不自动提交，按用户授权单独提交 GUIDE，不夹带其他文件。
+
+## 常规维护
+
+工作区不干净就停并报告。以下步骤由 dream 主会话负责，只有主会话能写 GUIDE。
 
 ## 1. 取输入
 
@@ -29,8 +40,6 @@ disable-model-invocation: true
 ## 3. 维护
 
 按 [五个 pass](reference/领域文档.md) 走：纠错与提炼以新证据为主，建链、晋升、剪枝每轮都跑。无增量轮次做复核 pass：补缺、纠错、去重，即这五个 pass 里不依赖新证据的部分。
-
-领域文档与 `domain-*` skill 的更新一律遵循 `writing-for-agents`：动手前用 `skill` 工具加载它（不拿读文件代替调用），加载失败就停。
 
 多个域要处理时按 [并行](reference/并行.md) 分派 `subagent`，父会话汇总。
 

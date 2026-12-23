@@ -176,6 +176,36 @@ describe("skills.ts", () => {
     return file;
   };
 
+  it.each([
+    ["code-spec", true],
+    ["compress-notes", true],
+    ["dream", true],
+    ["kxh-flow", true],
+    ["kaizen", true],
+    ["learning", true],
+    ["pretty-doc", true],
+    ["in-your-own-words", false],
+    ["ponytail-audit", false],
+    ["reframe", false],
+    ["sharpen", false],
+    ["show-me", false],
+  ] as const)(
+    "lists and loads bundled skill %s with modelInvocable=%s and user invocation enabled",
+    async (name: string, modelInvocable: boolean): Promise<void> => {
+      const provider = createAssetSkillProvider(skillsDirAsset(resolveAssetsRoot()));
+      const result = await provider.list({});
+      const candidates = "candidates" in result ? result.candidates : result;
+      const candidate = candidates.find((skill: SkillCandidate): boolean => skill.name === name);
+      const invocation = { modelInvocable, userInvocable: true };
+      expect(candidate).toMatchObject({ invocation });
+      expect(await provider.get(candidate!, {})).toMatchObject({
+        name,
+        invocation,
+        content: expect.stringMatching(/\S/),
+      });
+    },
+  );
+
   it("loads valid skills concurrently, ignores invalid entries, and permanently caches in memory", async () => {
     const skillsDir = makeTempDir("nf-skills-");
     const betaFile = writeSkill(
