@@ -300,12 +300,12 @@ describe("host/store", () => {
       await expect(store.update(bad)).rejects.toThrow(InvalidNanoFlowSettingsError);
     }
 
-    // update：全部 9 个正整数键校验（含 0 / 负 / 小数 / string / symbol）
+    // update：全部 10 个正整数键校验（含 0 / 负 / 小数 / string / symbol）
     expect(C.NANO_FLOW_SETTING_KEYS).not.toContain("schedulingMode");
     const intKeys = C.NANO_FLOW_SETTING_KEYS.filter(
       (k) => k !== "rotateAt" && k !== "subagentThresholdRatio",
     );
-    expect(intKeys).toHaveLength(9);
+    expect(intKeys).toHaveLength(10);
     for (const k of intKeys) {
       await expect(store.update({ [k]: 0 })).rejects.toThrow(InvalidNanoFlowSettingsError);
       await expect(store.update({ [k]: -5 })).rejects.toThrow(InvalidNanoFlowSettingsError);
@@ -314,6 +314,9 @@ describe("host/store", () => {
     }
     // 覆盖 JSON.stringify(v) 为 undefined 时回落 typeof v 的分支
     await expect(store.update({ specMaxBytes: Symbol("x") })).rejects.toThrow("实际为 symbol");
+    await expect(
+      store.update({ modelIdleTimeoutSec: C.MAX_MODEL_IDLE_TIMEOUT_SEC + 1 }),
+    ).rejects.toThrow(InvalidNanoFlowSettingsError);
 
     // update：rotateAt 边界 (0, 1]
     for (const bad of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
@@ -324,7 +327,7 @@ describe("host/store", () => {
         InvalidNanoFlowSettingsError,
       );
     }
-    // update：全部 11 项合法写入并带 version: 1 落盘，undefined 键保留旧值
+    // update：全部 12 项合法写入并带 version: 1 落盘，undefined 键保留旧值
     const fullPatch: C.NanoFlowSettings = {
       specMaxBytes: 1000,
       noteMaxBytes: 2000,
@@ -337,6 +340,7 @@ describe("host/store", () => {
       guideMaxBytes: 7000,
       rotateAt: 0.75,
       subagentThresholdRatio: 1,
+      modelIdleTimeoutSec: 60,
     };
     const updated = await store.update({ ...fullPatch, ignoredExtra: 999 });
     expect(updated).toEqual(fullPatch);
@@ -358,33 +362,33 @@ describe("host/store", () => {
     expect(err.name).toBe("InvalidNanoFlowSettingsError");
   });
 
-  it("createSessionSchedulingStore 按会话隔离、串行持久化、过滤无效数据并保留写失败旧值", async () => {
+  it("createSessionSchedulingStore 缺省开启、按会话隔离、串行持久化、过滤无效数据并保留写失败旧值", async () => {
     const warnings: string[] = [];
     const logger = { warn: (m: string) => warnings.push(m) };
     const io = memoryIo();
     const store = createSessionSchedulingStore(io, logger);
 
     await store.load();
-    expect(store.enabled("a")).toBe(false);
-    expect(store.enabled("b")).toBe(false);
+    expect(store.enabled("a")).toBe(true);
+    expect(store.enabled("b")).toBe(true);
 
     const [a, b] = await Promise.all([store.set("a", true), store.set("b", true)]);
     expect([a, b]).toEqual([true, true]);
     expect(store.enabled("a")).toBe(true);
     expect(store.enabled("b")).toBe(true);
-    expect(store.enabled("new-session")).toBe(false);
+    expect(store.enabled("new-session")).toBe(true);
     expect(JSON.parse(io.text!)).toEqual({ version: 1, sessions: { a: true, b: true } });
 
     const reloaded = createSessionSchedulingStore(memoryIo(io.text), logger);
     await reloaded.load();
     expect(reloaded.enabled("a")).toBe(true);
     expect(reloaded.enabled("b")).toBe(true);
-    expect(reloaded.enabled("new-session")).toBe(false);
+    expect(reloaded.enabled("new-session")).toBe(true);
 
     expect(await store.set("a", false)).toBe(false);
     expect(store.enabled("a")).toBe(false);
     expect(store.enabled("b")).toBe(true);
-    expect(JSON.parse(io.text!)).toEqual({ version: 1, sessions: { b: true } });
+    expect(JSON.parse(io.text!)).toEqual({ version: 1, sessions: { a: false, b: true } });
 
     for (const raw of ["{bad", "[]", JSON.stringify({ version: 2, sessions: { a: true } })]) {
       const warn: string[] = [];
@@ -392,7 +396,7 @@ describe("host/store", () => {
         warn: (m: string) => warn.push(m),
       });
       await bad.load();
-      expect(bad.enabled("a")).toBe(false);
+      expect(bad.enabled("a")).toBe(true);
       expect(warn.at(-1)).toContain("调度模式");
     }
     const filtered = createSessionSchedulingStore(
@@ -406,7 +410,8 @@ describe("host/store", () => {
     );
     await filtered.load();
     expect(filtered.enabled("good")).toBe(true);
-    for (const id of ["off", "str", "num", ""]) expect(filtered.enabled(id)).toBe(false);
+    expect(filtered.enabled("off")).toBe(false);
+    for (const id of ["str", "num", ""]) expect(filtered.enabled(id)).toBe(true);
 
     let failWrite = true;
     let text = io.text;
@@ -419,13 +424,13 @@ describe("host/store", () => {
     };
     const stable = createSessionSchedulingStore(failingIo, logger);
     await stable.load();
-    await expect(stable.set("c", true)).rejects.toThrow("disk full");
-    expect(stable.enabled("c")).toBe(false);
+    await expect(stable.set("c", false)).rejects.toThrow("disk full");
+    expect(stable.enabled("c")).toBe(true);
     expect(stable.enabled("b")).toBe(true);
     expect(stable.enabled("a")).toBe(false);
     failWrite = false;
-    expect(await stable.set("c", true)).toBe(true);
-    expect(stable.enabled("c")).toBe(true);
+    expect(await stable.set("c", false)).toBe(false);
+    expect(stable.enabled("c")).toBe(false);
   });
 });
 

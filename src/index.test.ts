@@ -353,37 +353,38 @@ describe("src/index", () => {
       return result.contexts.map((entry) => entry.name);
     };
 
-    for (const sid of ["a", "b", "new", undefined]) {
-      expect(await assembleFor(sid)).toEqual([USER_CONTEXT_NAME]);
+    for (const sid of ["a", "b", "new"]) {
+      expect(await assembleFor(sid)).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
     }
+    expect(await assembleFor()).toEqual([USER_CONTEXT_NAME]);
     const setMode = (sid: string, schedulingMode: boolean) =>
       h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH, {
         method: "POST",
         body: JSON.stringify({ sessionId: sid, schedulingMode }),
       });
-    const onA = await setMode("a", true);
-    expect(onA.status).toBe(200);
-    expect(await onA.json()).toEqual({ schedulingMode: true });
-    expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
-    expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME]);
-    expect(await assembleFor("new")).toEqual([USER_CONTEXT_NAME]);
-    expect(await assembleFor()).toEqual([USER_CONTEXT_NAME]);
-
-    expect((await setMode("b", true)).status).toBe(200);
-    expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
-    expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
-    expect((await setMode("a", false)).status).toBe(200);
+    const offA = await setMode("a", false);
+    expect(offA.status).toBe(200);
+    expect(await offA.json()).toEqual({ schedulingMode: false });
     expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME]);
     expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(await assembleFor("new")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(await assembleFor()).toEqual([USER_CONTEXT_NAME]);
+
+    expect((await setMode("b", false)).status).toBe(200);
+    expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME]);
+    expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME]);
+    expect((await setMode("a", true)).status).toBe(200);
+    expect(await assembleFor("a")).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(await assembleFor("b")).toEqual([USER_CONTEXT_NAME]);
     const getB = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH + "?sessionId=b");
-    expect(await getB.json()).toEqual({ schedulingMode: true });
+    expect(await getB.json()).toEqual({ schedulingMode: false });
     const getA = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH + "?sessionId=a");
-    expect(await getA.json()).toEqual({ schedulingMode: false });
+    expect(await getA.json()).toEqual({ schedulingMode: true });
     const getNew = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH + "?sessionId=new");
-    expect(await getNew.json()).toEqual({ schedulingMode: false });
+    expect(await getNew.json()).toEqual({ schedulingMode: true });
     expect(JSON.parse(await readFile(schedulingFile, "utf8"))).toEqual({
       version: 1,
-      sessions: { b: true },
+      sessions: { a: true, b: false },
     });
     const missing = await h.callRoute(C.TOOLKIT_NANO_FLOW_SCHEDULING_PATH);
     expect(missing.status).toBe(400);
@@ -630,5 +631,102 @@ describe("src/index", () => {
       "2026-12-10-ws",
     );
     h3.disposeAll();
+  });
+
+  it("model-timeout 工具通过宿主 settings 写入/恢复 streamIdleTimeoutMs，缺 settings 报 failed", async () => {
+    const root = await makeTempDir("dsh-tk-timeout-");
+    const calls: { ns: string; ops: unknown; revision: number | undefined }[] = [];
+    const descriptors = [
+      {
+        ns: "llm-pi-ai",
+        revision: 2,
+        value: { providers: { magpie: { streamIdleTimeoutMs: 600000 } } },
+        user: { providers: { magpie: { streamIdleTimeoutMs: 600000 } } },
+      },
+      { ns: "llm-deepseek", revision: 4, value: { streamIdleTimeoutMs: 300000 } },
+    ];
+    const settings = {
+      describe: () => descriptors,
+      mutate: async (ns: string, ops: unknown, revision?: number) => {
+        calls.push({ ns, ops, revision });
+      },
+    };
+    const h = createMockContext({ services: { settings } });
+    apply(h.ctx, {
+      stateFile: join(root, "state.json"),
+      nanoFlowFile: join(root, "nf.json"),
+      schedulingFile: join(root, "scheduling.json"),
+      bindingsFile: join(root, "bindings.json"),
+      watch: false,
+      includeUserRoots: false,
+    });
+    const facade = h.provided.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade;
+    await vi.waitFor(() => expect(facade.settings().modelIdleTimeoutSec).toBe(60));
+
+    const enable = await h.callRoute(C.TOOLKIT_STATE_PATH, {
+      method: "POST",
+      body: JSON.stringify({ id: C.TOOL_IDS.modelTimeout, enabled: true }),
+    });
+    expect(enable.status).toBe(200);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[0]).toEqual({
+      ns: "llm-pi-ai",
+      revision: 2,
+      ops: [{ op: "set", path: ["providers", "magpie", "streamIdleTimeoutMs"], value: 60000 }],
+    });
+    expect(calls[1]).toEqual({
+      ns: "llm-deepseek",
+      revision: 4,
+      ops: [{ op: "set", path: ["streamIdleTimeoutMs"], value: 60000 }],
+    });
+
+    const patch = await h.callRoute(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { modelIdleTimeoutSec: 90 } }),
+    });
+    expect(patch.status).toBe(200);
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[2]).toEqual({
+      ns: "llm-pi-ai",
+      revision: 2,
+      ops: [{ op: "set", path: ["providers", "magpie", "streamIdleTimeoutMs"], value: 90000 }],
+    });
+
+    const disable = await h.callRoute(C.TOOLKIT_STATE_PATH, {
+      method: "POST",
+      body: JSON.stringify({ id: C.TOOL_IDS.modelTimeout, enabled: false }),
+    });
+    expect(disable.status).toBe(200);
+    await vi.waitFor(() => expect(calls).toHaveLength(6));
+    expect(calls[4]).toEqual({
+      ns: "llm-pi-ai",
+      revision: 2,
+      ops: [{ op: "set", path: ["providers", "magpie", "streamIdleTimeoutMs"], value: 600000 }],
+    });
+    expect(calls[5]).toEqual({
+      ns: "llm-deepseek",
+      revision: 4,
+      ops: [{ op: "unset", path: ["streamIdleTimeoutMs"] }],
+    });
+    h.disposeAll();
+
+    const missing = createMockContext();
+    apply(missing.ctx, {
+      stateFile: join(root, "state2.json"),
+      nanoFlowFile: join(root, "nf2.json"),
+      schedulingFile: join(root, "scheduling2.json"),
+      bindingsFile: join(root, "bindings2.json"),
+      watch: false,
+      includeUserRoots: false,
+    });
+    const failed = await missing.callRoute(C.TOOLKIT_STATE_PATH, {
+      method: "POST",
+      body: JSON.stringify({ id: C.TOOL_IDS.modelTimeout, enabled: true }),
+    });
+    const body = (await failed.json()) as C.ToolkitStateResponse;
+    const tool = body.tools.find((item) => item.id === C.TOOL_IDS.modelTimeout);
+    expect(tool?.status).toBe("failed");
+    expect(tool?.error).toContain("settings");
+    missing.disposeAll();
   });
 });

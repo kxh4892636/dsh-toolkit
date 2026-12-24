@@ -11,6 +11,7 @@ import * as routes from "./host/routes.js";
 import * as svc from "./host/services.js";
 import * as store from "./host/store.js";
 import * as tk from "./host/tools.js";
+import { createModelTimeoutTool } from "./host/model-timeout.js";
 import { attachPlanLog, type PersistenceLike } from "./nano-flow/planning/plan-log.js";
 import * as ps from "./nano-flow/planning/state.js";
 import { applyNanoFlow } from "./nano-flow/plugin.js";
@@ -185,6 +186,10 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
       entryUrl: nanoFlowEntryUrl(import.meta.url),
       subagentThresholdRatio: () => nf.current().subagentThresholdRatio,
       attach: (c) => attachSessionTools(c, bf, () => nf.current(), nf.subscribe),
+    }),
+    createModelTimeoutTool({
+      seconds: () => nf.current().modelIdleTimeoutSec,
+      subscribe: nf.subscribe,
     }),
   ];
   const ctrl = tk.createToolkitController({ ctx, logger, store: stateStore, tools });
