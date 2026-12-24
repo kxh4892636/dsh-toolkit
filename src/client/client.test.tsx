@@ -372,17 +372,16 @@ describe("client/toolkit-panel", () => {
     });
   });
 
+  const modelTool: C.ToolkitToolInfo = {
+    id: C.TOOL_IDS.modelTimeout,
+    title: "模型响应超时",
+    description: "timeout desc",
+    enabled: true,
+    status: "active",
+  };
+
   it("仅 model-timeout 开启时可打开设置弹层、修改并保存秒数", async () => {
-    const tools: C.ToolkitToolInfo[] = [
-      ...sampleTools(false),
-      {
-        id: C.TOOL_IDS.modelTimeout,
-        title: "模型响应超时",
-        description: "timeout desc",
-        enabled: true,
-        status: "active",
-      },
-    ];
+    const tools = [...sampleTools(false), modelTool];
     let savedPatch: Record<string, unknown> | undefined;
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock.mockImplementation((input, init) => {
@@ -395,7 +394,7 @@ describe("client/toolkit-panel", () => {
         const body = typeof init.body === "string" ? init.body : "";
         savedPatch = (JSON.parse(body) as { patch: Record<string, unknown> }).patch;
         return Promise.resolve(
-          jsonRes({ settings: { ...C.DEFAULT_NANO_FLOW_SETTINGS, modelIdleTimeoutSec: 120 } }),
+          jsonRes({ settings: { ...C.DEFAULT_NANO_FLOW_SETTINGS, modelIdleTimeoutSec: 2147483 } }),
         );
       }
       return Promise.resolve(jsonRes({ message: "unexpected" }, 500));
@@ -408,23 +407,30 @@ describe("client/toolkit-panel", () => {
     fireEvent.click(screen.getByRole("button", { name: "模型响应超时设置" }));
     const input = (await screen.findByLabelText("模型无数据超时 秒")) as HTMLInputElement;
     expect(input.value).toBe("60");
-    fireEvent.change(input, { target: { value: "120" } });
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
+    expect(screen.getByText(/连续无数据.*中断请求.*重试/)).toBeTruthy();
+    expect(screen.queryByText(/保存后重启 DSH/)).toBeNull();
+    for (const [value, message] of [
+      ["", "模型无数据超时 必须是数字"],
+      ["abc", "模型无数据超时 必须是数字"],
+      ["0", "模型无数据超时必须是正整数秒"],
+      ["-1", "模型无数据超时必须是正整数秒"],
+      ["1.5", "模型无数据超时必须是正整数秒"],
+      ["2147484", "模型无数据超时不能超过 2147483"],
+    ] as const) {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      expect(screen.getByText(message)).toBeTruthy();
+      expect(savedPatch).toBeUndefined();
+    }
+    fireEvent.change(input, { target: { value: "2147483" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(savedPatch?.["modelIdleTimeoutSec"]).toBe(120));
+    await waitFor(() => expect(savedPatch).toStrictEqual({ modelIdleTimeoutSec: 2147483 }));
     expect(screen.getByRole("group", { name: "模型响应超时设置" })).toBeTruthy();
   });
 
   it("两工具同时开启时设置弹层互斥切换，关闭其中一个不影响另一个", async () => {
-    let tools: C.ToolkitToolInfo[] = [
-      ...sampleTools(true),
-      {
-        id: C.TOOL_IDS.modelTimeout,
-        title: "模型响应超时",
-        description: "timeout desc",
-        enabled: true,
-        status: "active",
-      },
-    ];
+    let tools = [...sampleTools(true), modelTool];
     const fetchMock = vi.fn<typeof fetch>();
     fetchMock.mockImplementation((input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -474,6 +480,75 @@ describe("client/toolkit-panel", () => {
     await waitFor(() => expect(nanoGroup()).toBeNull());
   });
 
+  it("取消丢弃默认值草稿，两组交替保存和重置只提交本组字段", async () => {
+    const { modelIdleTimeoutSec, ...nanoDefaults } = C.DEFAULT_NANO_FLOW_SETTINGS;
+    const nano = { ...nanoDefaults, rotateAt: 0.72, planMaxNotes: 50 };
+    let settings = { ...nano, modelIdleTimeoutSec: 90 };
+    const patches: Partial<C.NanoFlowSettings>[] = [];
+    const fetchMock = vi.fn<typeof fetch>((url, init) => {
+      if (url === "api/toolkit/state")
+        return Promise.resolve(jsonRes({ tools: [...sampleTools(true), modelTool] }));
+      if (init?.method === "POST") {
+        const body = typeof init.body === "string" ? init.body : "";
+        const { patch } = JSON.parse(body) as { patch: Partial<C.NanoFlowSettings> };
+        patches.push(patch);
+        settings = { ...settings, ...patch };
+      }
+      return Promise.resolve(jsonRes({ settings }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ToolkitPanel />);
+    const modelGear = await screen.findByRole("button", { name: "模型响应超时设置" });
+    const nanoGear = screen.getByRole("button", { name: "Nano Flow 设置" });
+    const save = async (): Promise<void> => {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await screen.findByRole("button", { name: "保存" });
+    };
+
+    for (const [gear, label, original, reset] of [
+      [modelGear, "模型无数据超时 秒", "90", "60"],
+      [nanoGear, "轮转阈值 比例", "0.72", "0.55"],
+    ] as const) {
+      fireEvent.click(gear);
+      const input = (await screen.findByLabelText(label)) as HTMLInputElement;
+      expect(input.value).toBe(original);
+      fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
+      expect(input.value).toBe(reset);
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      expect(screen.queryByLabelText(label)).toBeNull();
+      fireEvent.click(gear);
+      expect((await screen.findByLabelText<HTMLInputElement>(label)).value).toBe(original);
+      fireEvent.click(gear);
+    }
+    expect(patches).toEqual([]);
+
+    fireEvent.click(modelGear);
+    const timeout = await screen.findByLabelText<HTMLInputElement>("模型无数据超时 秒");
+    fireEvent.click(screen.getByTitle("恢复默认：模型无数据超时"));
+    expect(timeout.value).toBe("60");
+    fireEvent.change(timeout, { target: { value: "1" } });
+    await save();
+    fireEvent.click(nanoGear);
+    const rotate = await screen.findByLabelText<HTMLInputElement>("轮转阈值 比例");
+    expect(rotate.value).toBe("0.72");
+    fireEvent.change(rotate, { target: { value: "0.68" } });
+    await save();
+    fireEvent.click(modelGear);
+    expect((await screen.findByLabelText<HTMLInputElement>("模型无数据超时 秒")).value).toBe("1");
+    fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
+    await save();
+    fireEvent.click(nanoGear);
+    expect((await screen.findByLabelText<HTMLInputElement>("轮转阈值 比例")).value).toBe("0.68");
+    fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
+    await save();
+    expect(patches).toStrictEqual([
+      { modelIdleTimeoutSec: 1 },
+      { ...nano, rotateAt: 0.68 },
+      { modelIdleTimeoutSec },
+      nanoDefaults,
+    ]);
+  });
+
   it("NanoFlowSettingsForm: 11 项参数 KB 换算、单字段复位、整组默认、非法拦截、保存与错误", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
@@ -513,9 +588,10 @@ describe("client/toolkit-panel", () => {
     expect(rotateInput.value).toBe("0.65");
     const threshold = screen.getByLabelText("子代理压缩阈值 比例") as HTMLInputElement;
     expect(threshold.value).toBe("0.52");
-    const modelTimeout = screen.getByLabelText("模型无数据超时 秒") as HTMLInputElement;
-    expect(modelTimeout.value).toBe("60");
-    expect(screen.getAllByRole("textbox")).toHaveLength(12);
+    expect(screen.queryByLabelText("模型无数据超时 秒")).toBeNull();
+    expect(screen.getAllByRole("textbox")).toHaveLength(11);
+    expect(screen.getByText(/保存后重启 DSH/)).toBeTruthy();
+    expect(screen.queryByText(/连续无数据/)).toBeNull();
 
     // 单字段复位：将 spec.md 改为 50 后点击其恢复默认按钮 -> 回到 34
     fireEvent.change(specInput, { target: { value: "50" } });
@@ -544,18 +620,9 @@ describe("client/toolkit-panel", () => {
     expect(screen.getByText("spec.md 必须是数字")).toBeTruthy();
     expect(saveCalls).toBe(0);
 
-    fireEvent.change(specInput, { target: { value: "2.5" } });
-    fireEvent.change(modelTimeout, {
-      target: { value: String(C.MAX_MODEL_IDLE_TIMEOUT_SEC + 1) },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(screen.getByText(`模型无数据超时不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}`)).toBeTruthy();
-    expect(saveCalls).toBe(0);
-
     // 合法保存：验证 KB * 1024 取整与 rotateAt 浮点透传，并验证保存中状态
     fireEvent.change(specInput, { target: { value: "2.5" } });
     fireEvent.change(rotateInput, { target: { value: "0.7" } });
-    fireEvent.change(modelTimeout, { target: { value: "90" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(screen.getByRole("button", { name: "保存中…" })).toBeTruthy();
     expect(saveCalls).toBe(1);
@@ -563,12 +630,12 @@ describe("client/toolkit-panel", () => {
     const rawBody = fetchMock.mock.calls.at(-1)?.[1]?.body;
     expect(typeof rawBody).toBe("string");
     const lastBody = JSON.parse(rawBody as string) as {
-      patch: C.NanoFlowSettings;
+      patch: Partial<C.NanoFlowSettings>;
     };
     expect(lastBody.patch.specMaxBytes).toBe(2560);
     expect(lastBody.patch.rotateAt).toBe(0.7);
     expect(lastBody.patch.subagentThresholdRatio).toBe(0.375);
-    expect(lastBody.patch.modelIdleTimeoutSec).toBe(90);
+    expect(lastBody.patch).not.toHaveProperty("modelIdleTimeoutSec");
 
     saveGate.resolve(
       jsonRes({ settings: { ...C.DEFAULT_NANO_FLOW_SETTINGS, specMaxBytes: 2560, rotateAt: 0.7 } }),

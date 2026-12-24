@@ -12,11 +12,13 @@ const TIP = { label: "Nano Flow 设置", side: "top" as const, portal: true };
 const UNIT: Record<string, string> = { KB: "大小/KB", 字: "字数" };
 const errOf = api.describeHostError;
 type NumericSettingKey = keyof C.NanoFlowSettings;
-const FIELDS =
-  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例|subagentThresholdRatio:子代理压缩阈值:比例|modelIdleTimeoutSec:模型无数据超时:秒"
+type Fields = readonly [NumericSettingKey, string, string][];
+const NANO_FIELDS: Fields =
+  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例|subagentThresholdRatio:子代理压缩阈值:比例"
     .split("|")
     .map((s) => s.split(":") as [NumericSettingKey, string, string]);
-type Draft = Readonly<Record<NumericSettingKey, string>>;
+const TIMEOUT_FIELDS: Fields = [["modelIdleTimeoutSec", "模型无数据超时", "秒"]];
+type Draft = Partial<Record<NumericSettingKey, string>>;
 type PanelSt = {
   tools: readonly C.ToolkitToolInfo[];
   error: string;
@@ -25,31 +27,44 @@ type PanelSt = {
   pending: ReadonlySet<string>;
 };
 const fmt = (v: number, u: string): string => (u === "KB" ? KB_FMT.format(v / 1024) : String(v));
-const toDraft = (s: C.NanoFlowSettings): Draft =>
-  Object.fromEntries(FIELDS.map(([k, , u]) => [k, fmt(s[k], u)])) as Draft;
-const parsePatch = (d: Draft): { patch: Partial<C.NanoFlowSettings> } | { error: string } => {
+const toDraft = (s: C.NanoFlowSettings, fields: Fields): Draft =>
+  Object.fromEntries(fields.map(([k, , u]) => [k, fmt(s[k] ?? DEF[k], u)]));
+const parsePatch = (
+  d: Draft,
+  fields: Fields,
+): { patch: Partial<C.NanoFlowSettings> } | { error: string } => {
   const patch: Partial<Record<NumericSettingKey, number>> = {};
-  for (const [k, label, u] of FIELDS) {
-    const raw = d[k].replace(/[, ]/gu, "");
+  for (const [k, label, u] of fields) {
+    const value = d[k] ?? "";
+    const raw = k === "modelIdleTimeoutSec" ? value.trim() : value.replace(/[, ]/gu, "");
     const n = raw ? Number(raw) : Number.NaN;
     if (!Number.isFinite(n)) return { error: label + " 必须是数字" };
     const sc = u === "KB" ? 1024 : 1;
     if (k === "subagentThresholdRatio" && (n <= C.SUBAGENT_RETAIN_RATIO || n > 1))
       return { error: `${label}必须大于 ${C.SUBAGENT_RETAIN_RATIO} 且不超过 1` };
-    if (k === "modelIdleTimeoutSec" && n > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
-      return { error: `${label}不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}` };
+    if (k === "modelIdleTimeoutSec") {
+      if (!/^\d+$/u.test(raw) || n < 1) return { error: `${label}必须是正整数秒` };
+      if (n > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
+        return { error: `${label}不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}` };
+    }
     patch[k] = u === "比例" ? n : Math.round(n * sc);
   }
   return { patch };
 };
 interface SettingsFormProps {
+  readonly fields?: Fields;
   readonly onClose?: () => void;
 }
 export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
   props: SettingsFormProps,
 ): ReactElement => {
-  const { onClose } = props;
-  const [st, setSt] = useState({ status: "loading", draft: toDraft(DEF), err: "", saving: false });
+  const { fields = NANO_FIELDS, onClose } = props;
+  const [st, setSt] = useState({
+    status: "loading",
+    draft: toDraft(DEF, fields),
+    err: "",
+    saving: false,
+  });
   const saveCtrl = useRef<AbortController | undefined>(undefined);
   const set = (p: Partial<typeof st>): void => setSt((s) => ({ ...s, ...p }));
   const setOne = (k: keyof C.NanoFlowSettings, v: string): void =>
@@ -57,13 +72,13 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
   useEffect(() => {
     const ctrl = new AbortController();
     void api.fetchNanoFlowSettings(ctrl.signal).then(
-      (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), status: "" }),
+      (n) => !ctrl.signal.aborted && set({ draft: toDraft(n, fields), status: "" }),
       (r: unknown) => !ctrl.signal.aborted && set({ status: errOf(r) }),
     );
     return () => (ctrl.abort(), saveCtrl.current?.abort());
-  }, []);
+  }, [fields]);
   const save = (): void => {
-    const parsed = parsePatch(st.draft);
+    const parsed = parsePatch(st.draft, fields);
     if ("error" in parsed) return set({ err: parsed.error });
     saveCtrl.current?.abort();
     const ctrl = (saveCtrl.current = new AbortController());
@@ -71,19 +86,19 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
     void api
       .updateNanoFlowSettings(parsed.patch, ctrl.signal)
       .then(
-        (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), err: "" }),
+        (n) => !ctrl.signal.aborted && set({ draft: toDraft(n, fields), err: "" }),
         (r: unknown) => !ctrl.signal.aborted && set({ err: errOf(r) }),
       )
       .finally(() => !ctrl.signal.aborted && set({ saving: false }));
   };
   if (st.status === "loading") return <p className="dshtk-row-hint">正在读取设置…</p>;
   if (st.status) return <p className="dshtk-notice">{st.status}</p>;
-  const reset = (): void => set({ draft: toDraft(DEF) });
+  const reset = (): void => set({ draft: toDraft(DEF, fields) });
   return (
     <div className="dshtk-settings">
       {st.err && <p className="dshtk-notice">{st.err}</p>}
       <div className="dshtk-field-grid">
-        {FIELDS.map(([k, label, u]) => (
+        {fields.map(([k, label, u]) => (
           <div key={k} className="dshtk-field">
             <span className="dshtk-field-label">{`${label}（${UNIT[u] ?? u}）`}</span>
             <span className="dshtk-field-control">
@@ -106,7 +121,9 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
         ))}
       </div>
       <p className="dshtk-row-hint">
-        子代理压缩阈值须大于 {C.SUBAGENT_RETAIN_RATIO} 且不超过 1，保存后重启 DSH 生效。
+        {fields.some(([k]) => k === "modelIdleTimeoutSec")
+          ? `连续无数据达到设定秒数时，宿主会中断请求并按策略重试。可填 1 至 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC} 的整数。`
+          : `子代理压缩阈值须大于 ${C.SUBAGENT_RETAIN_RATIO} 且不超过 1，保存后重启 DSH 生效。`}
       </p>
       <div className="dshtk-actions">
         {onClose && (
@@ -176,7 +193,7 @@ const renderTool = (
           role="group"
           aria-label={isNano ? "Nano Flow 上限" : "模型响应超时设置"}
         >
-          <NanoFlowSettingsForm onClose={onOpen} />
+          <NanoFlowSettingsForm fields={isNano ? NANO_FIELDS : TIMEOUT_FIELDS} onClose={onOpen} />
         </div>
       )}
     </li>

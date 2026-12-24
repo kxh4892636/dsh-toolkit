@@ -14,7 +14,9 @@
 
 打开 `nano-flow` 开关后预设选择器里才会出现"Nano Flow",只有选中它的会话才挂载 Nano Flow 的提示词,工具与 skill.
 
-打开 `model-timeout` 后，插件通过宿主 `settings` 服务把所有已配置 provider 的 `streamIdleTimeoutMs` 设为 Nano Flow 设置里的「模型无数据超时（秒）」（默认 60），关闭时恢复用户原值或取消覆盖。重试沿用宿主 `dsh-llm-retry` 的 provider 重试策略。
+打开 `model-timeout` 后，在「模型响应超时设置」中填写「模型无数据超时（秒）」，范围为 1 到 2147483 的整数，默认 60 秒。插件通过宿主 `settings` 服务将秒数换算成毫秒，写入根级及各 provider 的 `streamIdleTimeoutMs`。关闭时恢复用户原值或取消覆盖。重试沿用宿主 `dsh-llm-retry` 的 provider 重试策略。
+
+「模型响应超时设置」和「Nano Flow 设置」一次只能展开一个。保存只更新当前面板的字段，单项和整组恢复默认只改草稿，取消或切换面板会丢弃未保存的修改。已有配置继续生效。
 
 ## 安装
 
@@ -72,7 +74,7 @@ DSH 的 `@deepseek-ai/dsh-skill-office` 以 `dsh-office` 提供内置 `office`�
 
 Nano Flow 默认使用会话当前的本地工作目录。选择远程主机后，跳过本地 GUIDE 和笔记读取，并拒绝四个工具调用。管理员显式指定 `workspace` 时始终使用该本地目录。
 
-开关右侧的箭头按钮(`Nano Flow 设置`)只在开关打开时出现,点开是上限与轮转阈值的下拉面板.
+打开 `nano-flow` 后，点击开关旁的「Nano Flow 设置」箭头，可调整 9 项文档限制、主会话轮转阈值和子代理压缩阈值。
 
 挂载后会话里多出六样东西:
 
