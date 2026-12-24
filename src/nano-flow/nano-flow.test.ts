@@ -66,7 +66,11 @@ describe("runtime.ts", () => {
     expect(sysPrompt).toContain("# Nano Flow");
     expect(sysPrompt).toContain("按领域功能垂直划分子目录");
     expect(sysPrompt).toContain("不按 `reference/`、`scripts/` 做水平分层");
-    expect(readPromptAsset(realAssets, "user.md")).toContain("nano_flow_check");
+    const userPrompt = readPromptAsset(realAssets, "user.md");
+    expect(userPrompt).toContain("nano_flow_check");
+    for (const effort of ["low", "medium", "high", "max"]) {
+      expect(userPrompt).toContain(`\`${effort}\``);
+    }
   });
 
   it("resolveAssetsRoot walks up to locate prompts/ and skills/ or falls back", () => {
