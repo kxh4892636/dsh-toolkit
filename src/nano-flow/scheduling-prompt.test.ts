@@ -73,55 +73,61 @@ const setupPrompt = async () => {
 };
 
 describe("nano-flow scheduling prompt", () => {
-  it("真实 SystemPrompt 按会话 ID 注入 orchestration，A/B 与新会话互不影响", async () => {
+  it("真实 SystemPrompt 按会话 ID 注入 orchestration，缺省开启且显式关闭优先", async () => {
     const { ctx, store, warnings, setInput, assembleFor, sessionOf } = await setupPrompt();
     const names = (assembly: { contexts: readonly { name: string }[] }): string[] =>
       assembly.contexts.map((entry) => entry.name);
 
-    for (const id of ["a", "b", "new", undefined]) {
+    for (const id of ["a", "b", "new"]) {
       const assembly = await assembleFor(id);
-      expect(names(assembly)).toEqual([USER_CONTEXT_NAME]);
+      expect(names(assembly)).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
       expect(assembly.contexts[0]).toEqual({
         name: USER_CONTEXT_NAME,
         text: inputText,
         interpolate: false,
       });
     }
+    expect(names(await assembleFor())).toEqual([USER_CONTEXT_NAME]);
 
-    await store.set("a", true);
-    const onA = await assembleFor("a");
-    expect(names(onA)).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
-    expect(onA.contexts[0]?.text).toContain(userPrompt);
-    expect(onA.contexts[1]).toEqual({
+    await store.set("a", false);
+    expect(names(await assembleFor("a"))).toEqual([USER_CONTEXT_NAME]);
+    const onB = await assembleFor("b");
+    expect(names(onB)).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(onB.contexts[0]?.text).toContain(userPrompt);
+    expect(onB.contexts[1]).toEqual({
       name: ORCHESTRATION_CONTEXT_NAME,
       text: orchestration,
       interpolate: false,
     });
-    for (const id of ["b", "new", undefined])
-      expect(names(await assembleFor(id))).toEqual([USER_CONTEXT_NAME]);
+    expect(names(await assembleFor("new"))).toEqual([
+      USER_CONTEXT_NAME,
+      ORCHESTRATION_CONTEXT_NAME,
+    ]);
+    expect(names(await assembleFor())).toEqual([USER_CONTEXT_NAME]);
 
     const refreshedInput = `${userPrompt}\n\n<!-- nano-flow turn 4 -->`;
     setInput(refreshedInput);
-    const refreshed = ctx.systemPrompt.refreshContext(onA, { session: sessionOf("a") });
+    const refreshed = ctx.systemPrompt.refreshContext(onB, { session: sessionOf("b") });
     expect(refreshed.contexts).toEqual([
       { name: USER_CONTEXT_NAME, text: refreshedInput, interpolate: false },
       { name: ORCHESTRATION_CONTEXT_NAME, text: orchestration, interpolate: false },
     ]);
-    expect(names(ctx.systemPrompt.refreshContext(refreshed, { session: sessionOf("a") }))).toEqual([
+    expect(names(ctx.systemPrompt.refreshContext(refreshed, { session: sessionOf("b") }))).toEqual([
       USER_CONTEXT_NAME,
       ORCHESTRATION_CONTEXT_NAME,
     ]);
-    expect(names(await assembleFor("a"))).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(names(await assembleFor("b"))).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
 
-    await store.set("b", true);
-    expect(names(await assembleFor("a"))).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
-    expect(names(await assembleFor("b"))).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
-    await store.set("a", false);
-    expect(names(await assembleFor("a"))).toEqual([USER_CONTEXT_NAME]);
-    expect(names(await assembleFor("b"))).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
-    expect(names(await assembleFor("new"))).toEqual([USER_CONTEXT_NAME]);
     await store.set("b", false);
+    expect(names(await assembleFor("a"))).toEqual([USER_CONTEXT_NAME]);
     expect(names(await assembleFor("b"))).toEqual([USER_CONTEXT_NAME]);
+    await store.set("a", true);
+    expect(names(await assembleFor("a"))).toEqual([USER_CONTEXT_NAME, ORCHESTRATION_CONTEXT_NAME]);
+    expect(names(await assembleFor("b"))).toEqual([USER_CONTEXT_NAME]);
+    expect(names(await assembleFor("new"))).toEqual([
+      USER_CONTEXT_NAME,
+      ORCHESTRATION_CONTEXT_NAME,
+    ]);
     expect(warnings).toEqual([]);
   });
 

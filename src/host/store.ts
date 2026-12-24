@@ -95,6 +95,10 @@ const parseSettings = (raw: unknown, base: NF): NF => {
       throw new InvalidNanoFlowSettingsError(
         `${ratio ? `${k} 必须落在 (${min}, 1]` : `${k} 必须是正整数`}，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
       );
+    if (k === "modelIdleTimeoutSec" && v > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
+      throw new InvalidNanoFlowSettingsError(
+        `modelIdleTimeoutSec 不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}，实际为 ${v}`,
+      );
     out[k] = v;
   }
   return out as unknown as NF;
@@ -140,12 +144,12 @@ export const createNanoFlowSettingsStore = (io: TextFileIo, logger: { warn(m: st
 };
 export type NanoFlowSettingsStore = ReturnType<typeof createNanoFlowSettingsStore>;
 
-type SchedulingModes = ReadonlyMap<string, true>;
+type SchedulingModes = ReadonlyMap<string, boolean>;
 
 export const createSessionSchedulingStore = (io: TextFileIo, logger: { warn(m: string): void }) => {
   const s = createFileStore<SchedulingModes>(io, new Map(), (m) => new Map(m));
   return {
-    enabled: (sessionId: string): boolean => s.get().get(sessionId) === true,
+    enabled: (sessionId: string): boolean => s.get().get(sessionId) ?? true,
     load: (): Promise<SchedulingModes> =>
       s.exec(async (cur) => {
         let stage = "读取调度模式失败";
@@ -157,9 +161,9 @@ export const createSessionSchedulingStore = (io: TextFileIo, logger: { warn(m: s
           const sessions = isRecord(raw) ? raw["sessions"] : undefined;
           if (!isRecord(raw) || raw["version"] !== 1 || !isRecord(sessions))
             throw new Error("调度模式必须是 version 1 对象");
-          const next = new Map<string, true>();
+          const next = new Map<string, boolean>();
           for (const [id, on] of Object.entries(sessions)) {
-            if (id && on === true) next.set(id, true);
+            if (id && typeof on === "boolean") next.set(id, on);
           }
           return next;
         } catch (e) {
@@ -171,8 +175,7 @@ export const createSessionSchedulingStore = (io: TextFileIo, logger: { warn(m: s
         .save(
           (cur) => {
             const next = new Map(cur);
-            if (schedulingMode) next.set(sessionId, true);
-            else next.delete(sessionId);
+            next.set(sessionId, schedulingMode);
             return next;
           },
           (v) => ({ version: 1, sessions: Object.fromEntries(v) }),

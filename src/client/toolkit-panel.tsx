@@ -13,7 +13,7 @@ const UNIT: Record<string, string> = { KB: "大小/KB", 字: "字数" };
 const errOf = api.describeHostError;
 type NumericSettingKey = keyof C.NanoFlowSettings;
 const FIELDS =
-  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例|subagentThresholdRatio:子代理压缩阈值:比例"
+  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例|subagentThresholdRatio:子代理压缩阈值:比例|modelIdleTimeoutSec:模型无数据超时:秒"
     .split("|")
     .map((s) => s.split(":") as [NumericSettingKey, string, string]);
 type Draft = Readonly<Record<NumericSettingKey, string>>;
@@ -21,7 +21,7 @@ type PanelSt = {
   tools: readonly C.ToolkitToolInfo[];
   error: string;
   loading: boolean;
-  open: boolean;
+  open: string | null;
   pending: ReadonlySet<string>;
 };
 const fmt = (v: number, u: string): string => (u === "KB" ? KB_FMT.format(v / 1024) : String(v));
@@ -36,6 +36,8 @@ const parsePatch = (d: Draft): { patch: Partial<C.NanoFlowSettings> } | { error:
     const sc = u === "KB" ? 1024 : 1;
     if (k === "subagentThresholdRatio" && (n <= C.SUBAGENT_RETAIN_RATIO || n > 1))
       return { error: `${label}必须大于 ${C.SUBAGENT_RETAIN_RATIO} 且不超过 1` };
+    if (k === "modelIdleTimeoutSec" && n > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
+      return { error: `${label}不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}` };
     patch[k] = u === "比例" ? n : Math.round(n * sc);
   }
   return { patch };
@@ -135,11 +137,13 @@ const renderTool = (
   onToggle: (on: boolean) => void,
   onOpen: () => void,
 ): ReactElement => {
-  const show = t.id === C.TOOL_IDS.nanoFlow && t.enabled;
+  const isNano = t.id === C.TOOL_IDS.nanoFlow;
+  const show = (isNano || t.id === C.TOOL_IDS.modelTimeout) && t.enabled;
+  const settingsLabel = isNano ? "Nano Flow 设置" : "模型响应超时设置";
   const cfg = {
     variant: "ghost" as const,
     size: "sm" as const,
-    "aria-label": "Nano Flow 设置",
+    "aria-label": settingsLabel,
     "aria-expanded": open,
     onClick: onOpen,
   };
@@ -152,7 +156,7 @@ const renderTool = (
         </span>
         <span className="dshtk-row-actions">
           {show && (
-            <Tooltip {...TIP}>
+            <Tooltip {...TIP} label={settingsLabel}>
               <Btn {...cfg}>
                 <Chev size={14} />
               </Btn>
@@ -167,7 +171,11 @@ const renderTool = (
         {t.error && ` · ${t.error}`}
       </div>
       {show && open && (
-        <div className="dshtk-settings-popover" role="group" aria-label="Nano Flow 上限">
+        <div
+          className="dshtk-settings-popover"
+          role="group"
+          aria-label={isNano ? "Nano Flow 上限" : "模型响应超时设置"}
+        >
           <NanoFlowSettingsForm onClose={onOpen} />
         </div>
       )}
@@ -204,7 +212,7 @@ export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
     tools: [],
     error: "",
     loading: true,
-    open: false,
+    open: null,
     pending: new Set(),
   }));
   const ref = useRef({ seq: 0, applied: 0, ctrls: new Set<AbortController>() });
@@ -227,7 +235,7 @@ export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
     return () => (ctrl.abort(), active.forEach((c) => c.abort()), active.clear());
   }, []);
   const toggle = (t: C.ToolkitToolInfo, on: boolean): void => {
-    if (t.id === C.TOOL_IDS.nanoFlow && !on) set({ open: false });
+    if (!on) setSt((s) => (s.open === t.id ? { ...s, open: null } : s));
     const ctrl = new AbortController();
     ref.current.ctrls.add(ctrl);
     const seq = (ref.current.seq += 1);
@@ -243,7 +251,8 @@ export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
       )
       .finally(() => (ref.current.ctrls.delete(ctrl), !ctrl.signal.aborted && mark(t.id, false)));
   };
-  const toggleOpen = (): void => setSt((s) => ({ ...s, open: !s.open }));
+  const toggleOpen = (id: string): void =>
+    setSt((s) => ({ ...s, open: s.open === id ? null : id }));
   return (
     <div className="dshtk-panel">
       <div className="dshtk-section">
@@ -257,7 +266,13 @@ export const ToolkitPanel: React.FC<ToolkitPanelProps> = (
         ) : (
           <ul className="dshtk-rows">
             {st.tools.map((t) =>
-              renderTool(t, st.pending.has(t.id), st.open, (on) => toggle(t, on), toggleOpen),
+              renderTool(
+                t,
+                st.pending.has(t.id),
+                st.open === t.id,
+                (on) => toggle(t, on),
+                () => toggleOpen(t.id),
+              ),
             )}
           </ul>
         )}

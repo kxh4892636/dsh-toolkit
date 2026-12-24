@@ -22,8 +22,10 @@ export const TOOL_IDS = {
   nestedSkill: "nested-skill",
   officeSkills: "office-skills",
   nanoFlow: "nano-flow",
+  modelTimeout: "model-timeout",
 } as const;
 export const SUBAGENT_RETAIN_RATIO = 0.13;
+export const MAX_MODEL_IDLE_TIMEOUT_SEC = Math.floor(2_147_483_647 / 1000);
 export const DEFAULT_NANO_FLOW_SETTINGS = {
   specMaxBytes: 34 * 1024,
   noteMaxBytes: 13 * 1024,
@@ -36,6 +38,7 @@ export const DEFAULT_NANO_FLOW_SETTINGS = {
   guideMaxBytes: 21 * 1024,
   rotateAt: 0.55,
   subagentThresholdRatio: 0.4,
+  modelIdleTimeoutSec: 60,
 };
 export type NanoFlowSettings = Readonly<typeof DEFAULT_NANO_FLOW_SETTINGS>;
 export const NANO_FLOW_SETTING_KEYS = Object.keys(
