@@ -1,137 +1,53 @@
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-
 import type { Context } from "@deepseek-ai/cordis";
-import type { Agent } from "@deepseek-ai/dsh-agent";
-import type { AssembleContext } from "@deepseek-ai/dsh-system-prompt";
 import type { ToolDefinition as HostTool, ToolRunContext } from "@deepseek-ai/dsh-tools";
-import type { WorkingDirectoryService } from "@deepseek-ai/dsh-working-directory";
+import type {} from "@deepseek-ai/dsh-working-directory";
 
-import { hasMethod, serviceOf } from "../host/services.js";
-import { describeError } from "../shared/guards.js";
-import { createCheckTool } from "./documents/check.js";
-import { createDreamTool } from "./dream/tool.js";
-import { createBindTool, createCreateTool } from "./planning/tools.js";
 import {
-  createToolRuntime,
-  readPromptAsset,
-  resolveAssetsRoot,
-  resolveDomainsDir,
-  setBounded,
-  skillsDirAsset,
-  type NanoFlowConfig,
-  type ToolDefinition,
-} from "./runtime.js";
-import { createAssetSkillProvider } from "./skills.js";
+  serviceOf,
+  PLAN_SESSION_SERVICE,
+  type ToolkitPlanSessionFacade,
+} from "../host/services.js";
+import { createNnfBridge, createPlanBindTool } from "../plan-panel/index.js";
 
-export const PROMPT_SECTION = "nano-flow:system";
-export const USER_CONTEXT_NAME = "nano-flow:input";
-export const USER_CONTEXT_ORDER = 1;
-
-type PluginConfig = NanoFlowConfig & { readonly workspace?: string };
-type SubagentCompaction = {
-  compactIfNeeded(agent: Agent, trigger: "pressure", signal: AbortSignal): Promise<unknown>;
-};
-type PresetServices = {
-  serviceFor(agent: { readonly ctx: Context }, name: "compaction"): unknown;
+export type NanoFlowPresetConfig = {
+  readonly nanoFlowOnly?: boolean;
+  readonly nnfPath?: string;
+  readonly workspace?: string;
 };
 
-const MAX_GUIDE_CACHE = 1024;
-
-const makePromptText = (
-  fixed: string,
-  wd: WorkingDirectoryService,
-  cfg: PluginConfig,
-): ((c: AssembleContext) => string) => {
-  const cache = new Map<string, { mtimeMs: number; size: number; text: string }>();
-  return ({ session }: AssembleContext): string => {
-    if (!cfg.workspace && session && wd.host(session)) return fixed;
-    const cwd = cfg.workspace || (session && wd.get(session));
-    if (!cwd) return fixed;
-    const guidePath = join(resolveDomainsDir(cwd, cfg.domainRoot), "GUIDE.md");
-    try {
-      const { mtimeMs, size } = statSync(guidePath);
-      const hit = cache.get(guidePath);
-      if (hit && hit.mtimeMs === mtimeMs && hit.size === size) return hit.text;
-      const guide = readFileSync(guidePath, "utf8").trim();
-      const text = guide ? `${fixed}\n\n${guide}` : fixed;
-      setBounded(cache, guidePath, { mtimeMs, size, text }, MAX_GUIDE_CACHE);
-      return text;
-    } catch {
-      cache.delete(guidePath);
-      return fixed;
-    }
-  };
-};
-
-const toHostTool = (
-  def: ToolDefinition,
-  wd: WorkingDirectoryService,
-  workspace?: string,
-): HostTool => ({
-  ...def,
-  output: {
-    schema: { type: "string" },
-    render: (_args: unknown, value: unknown): { type: "text"; text: string }[] => [
-      { type: "text", text: String(value) },
-    ],
-  },
-  execute: async (args: unknown, { agent, signal }: ToolRunContext): Promise<string> => {
-    if (!workspace && agent && wd.host(agent.session))
-      throw new Error("Nano Flow 仅支持本地工作目录");
-    const cwd = workspace || (agent && (await wd.ensure(agent, signal)));
-    if (!cwd) throw new Error("无法确定当前会话工作目录");
-    return def.execute(args, { cwd, ...(agent && { sessionId: agent.session.id }) });
-  },
-});
-
-const mountNanoFlow = (ctx: Context, cfg: PluginConfig): void => {
-  const assets = resolveAssetsRoot(import.meta.url);
-  const fixed = readPromptAsset(assets, "system.md").trim();
-  const userPrompt = readPromptAsset(assets, "user.md").trim();
-  const runtime = createToolRuntime(ctx, cfg);
-  ctx.systemPrompt.section({
-    name: PROMPT_SECTION,
-    order: 1,
-    text: makePromptText(fixed, ctx.workingDirectory, cfg),
-    interpolate: false,
+export const applyNanoFlow = (ctx: Context, cfg: NanoFlowPresetConfig = {}): void => {
+  ctx.inject(["tools", "workingDirectory"], (c) => {
+    const bridge = createNnfBridge({ ...(cfg.nnfPath && { nnfPath: cfg.nnfPath }) });
+    const bind = createPlanBindTool({ bridge });
+    const tool: HostTool = {
+      name: bind.name,
+      description: bind.description,
+      parameters: bind.parameters as HostTool["parameters"],
+      output: {
+        schema: { type: "string" },
+        render: (_args: unknown, value: unknown): { type: "text"; text: string }[] => [
+          { type: "text", text: String(value) },
+        ],
+      },
+      execute: async (args: unknown, { agent, signal }: ToolRunContext): Promise<string> => {
+        if (!cfg.workspace && agent && c.workingDirectory.host(agent.session))
+          throw new Error("Plan 绑定仅支持本地工作目录");
+        const cwd = cfg.workspace || (agent && (await c.workingDirectory.ensure(agent, signal)));
+        if (!cwd) throw new Error("无法确定当前会话工作目录");
+        const sessionId = agent?.session.id;
+        if (!sessionId) throw new Error("无法确定当前会话 id，不能绑定 Plan");
+        const host = serviceOf<ToolkitPlanSessionFacade>(c, PLAN_SESSION_SERVICE);
+        if (!host) throw new Error("当前会话未挂载宿主会话服务，无法读取原生日志路径");
+        const logPath = await host.sessionLogPath(sessionId);
+        if (!logPath) throw new Error("无法定位当前会话的原生日志路径，不能绑定 Plan");
+        return bind.execute(args, {
+          sessionId,
+          logPath,
+          workspace: cwd,
+          ...(signal && { signal }),
+        });
+      },
+    };
+    c.effect(() => c.tools.register(tool), "toolkit: plan bind tool");
   });
-  ctx.systemPrompt.context({
-    name: USER_CONTEXT_NAME,
-    order: USER_CONTEXT_ORDER,
-    text: ({ session }: AssembleContext): string => {
-      const turn = session && ctx.agents.turnBoundaryOf(session).lastTurn;
-      return turn ? `${userPrompt}\n\n<!-- nano-flow turn ${turn} -->` : userPrompt;
-    },
-    interpolate: false,
-  });
-  for (const create of [createCreateTool, createBindTool, createCheckTool, createDreamTool]) {
-    ctx.tools.register(toHostTool(create(runtime), ctx.workingDirectory, cfg.workspace));
-  }
-  ctx.skills.registerProvider(() => createAssetSkillProvider(skillsDirAsset(assets)));
-  ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
-    if (signal.aborted) return next();
-    const header = agent.session.header;
-    if (header.origin !== "subagent" && (header.delegationDepth ?? 0) <= 0) return next();
-    try {
-      const presets = serviceOf<PresetServices>(ctx, "agentPresets");
-      const compaction = hasMethod<PresetServices>(presets, "serviceFor")
-        ? presets.serviceFor(agent, "compaction")
-        : undefined;
-      if (hasMethod<SubagentCompaction>(compaction, "compactIfNeeded")) {
-        await compaction.compactIfNeeded(agent, "pressure", signal);
-      }
-    } catch (error) {
-      ctx.logger.warn(
-        `nano-flow: subagent step compaction failed: ${describeError(error)}; continuing the turn`,
-      );
-    }
-    return next();
-  });
-};
-
-export const applyNanoFlow = (ctx: Context, cfg: PluginConfig): void => {
-  ctx.inject(["tools", "systemPrompt", "workingDirectory", "agents"], (c: Context) =>
-    mountNanoFlow(c, cfg),
-  );
 };

@@ -5,17 +5,14 @@ import * as api from "./api.js";
 const { Button: Btn, Input, Switch, Tooltip } = UI;
 const Rst = UI.IconRefreshOutlineRegular;
 const Chev = UI.IconChevronDownOutlineRegular;
-const DEF = C.DEFAULT_NANO_FLOW_SETTINGS;
-const KB_FMT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+const DEF = C.DEFAULT_TOOLKIT_SETTINGS;
 const INP = { className: "dshtk-input", type: "text", inputMode: "decimal" as const };
-const TIP = { label: "Nano Flow 设置", side: "top" as const, portal: true };
-const UNIT: Record<string, string> = { KB: "大小/KB", 字: "字数" };
+const TIP = { label: "模型响应超时设置", side: "top" as const, portal: true };
 const errOf = api.describeHostError;
-type NumericSettingKey = keyof C.NanoFlowSettings;
-const FIELDS =
-  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:GUIDE.md:KB|rotateAt:轮转阈值:比例|subagentThresholdRatio:子代理压缩阈值:比例|modelIdleTimeoutSec:模型无数据超时:秒"
-    .split("|")
-    .map((s) => s.split(":") as [NumericSettingKey, string, string]);
+type NumericSettingKey = keyof C.ToolkitSettings;
+const FIELDS: readonly [NumericSettingKey, string, string][] = [
+  ["modelIdleTimeoutSec", "模型无数据超时", "秒"],
+];
 type Draft = Readonly<Record<NumericSettingKey, string>>;
 type PanelSt = {
   tools: readonly C.ToolkitToolInfo[];
@@ -24,39 +21,35 @@ type PanelSt = {
   open: string | null;
   pending: ReadonlySet<string>;
 };
-const fmt = (v: number, u: string): string => (u === "KB" ? KB_FMT.format(v / 1024) : String(v));
-const toDraft = (s: C.NanoFlowSettings): Draft =>
-  Object.fromEntries(FIELDS.map(([k, , u]) => [k, fmt(s[k], u)])) as Draft;
-const parsePatch = (d: Draft): { patch: Partial<C.NanoFlowSettings> } | { error: string } => {
+const toDraft = (s: C.ToolkitSettings): Draft =>
+  Object.fromEntries(FIELDS.map(([k]) => [k, String(s[k])])) as Draft;
+const parsePatch = (d: Draft): { patch: Partial<C.ToolkitSettings> } | { error: string } => {
   const patch: Partial<Record<NumericSettingKey, number>> = {};
-  for (const [k, label, u] of FIELDS) {
+  for (const [k, label] of FIELDS) {
     const raw = d[k].replace(/[, ]/gu, "");
     const n = raw ? Number(raw) : Number.NaN;
     if (!Number.isFinite(n)) return { error: label + " 必须是数字" };
-    const sc = u === "KB" ? 1024 : 1;
-    if (k === "subagentThresholdRatio" && (n <= C.SUBAGENT_RETAIN_RATIO || n > 1))
-      return { error: `${label}必须大于 ${C.SUBAGENT_RETAIN_RATIO} 且不超过 1` };
     if (k === "modelIdleTimeoutSec" && n > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
       return { error: `${label}不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}` };
-    patch[k] = u === "比例" ? n : Math.round(n * sc);
+    patch[k] = Math.round(n);
   }
   return { patch };
 };
 interface SettingsFormProps {
   readonly onClose?: () => void;
 }
-export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
+export const ToolkitSettingsForm: React.FC<SettingsFormProps> = (
   props: SettingsFormProps,
 ): ReactElement => {
   const { onClose } = props;
   const [st, setSt] = useState({ status: "loading", draft: toDraft(DEF), err: "", saving: false });
   const saveCtrl = useRef<AbortController | undefined>(undefined);
   const set = (p: Partial<typeof st>): void => setSt((s) => ({ ...s, ...p }));
-  const setOne = (k: keyof C.NanoFlowSettings, v: string): void =>
+  const setOne = (k: keyof C.ToolkitSettings, v: string): void =>
     setSt((s) => ({ ...s, draft: { ...s.draft, [k]: v } }));
   useEffect(() => {
     const ctrl = new AbortController();
-    void api.fetchNanoFlowSettings(ctrl.signal).then(
+    void api.fetchToolkitSettings(ctrl.signal).then(
       (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), status: "" }),
       (r: unknown) => !ctrl.signal.aborted && set({ status: errOf(r) }),
     );
@@ -69,7 +62,7 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
     const ctrl = (saveCtrl.current = new AbortController());
     set({ saving: true });
     void api
-      .updateNanoFlowSettings(parsed.patch, ctrl.signal)
+      .updateToolkitSettings(parsed.patch, ctrl.signal)
       .then(
         (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), err: "" }),
         (r: unknown) => !ctrl.signal.aborted && set({ err: errOf(r) }),
@@ -85,7 +78,7 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
       <div className="dshtk-field-grid">
         {FIELDS.map(([k, label, u]) => (
           <div key={k} className="dshtk-field">
-            <span className="dshtk-field-label">{`${label}（${UNIT[u] ?? u}）`}</span>
+            <span className="dshtk-field-label">{`${label}（${u}）`}</span>
             <span className="dshtk-field-control">
               <Input
                 {...INP}
@@ -97,7 +90,7 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
                 type="button"
                 className="dshtk-field-reset"
                 title={"恢复默认：" + label}
-                onClick={() => setOne(k, fmt(DEF[k], u))}
+                onClick={() => setOne(k, String(DEF[k]))}
               >
                 <Rst size={14} />
               </button>
@@ -105,9 +98,7 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
           </div>
         ))}
       </div>
-      <p className="dshtk-row-hint">
-        子代理压缩阈值须大于 {C.SUBAGENT_RETAIN_RATIO} 且不超过 1，保存后重启 DSH 生效。
-      </p>
+      <p className="dshtk-row-hint">保存后重启 DSH 生效。</p>
       <div className="dshtk-actions">
         {onClose && (
           <Btn variant="ghost" type="button" onClick={onClose}>
@@ -137,13 +128,11 @@ const renderTool = (
   onToggle: (on: boolean) => void,
   onOpen: () => void,
 ): ReactElement => {
-  const isNano = t.id === C.TOOL_IDS.nanoFlow;
-  const show = (isNano || t.id === C.TOOL_IDS.modelTimeout) && t.enabled;
-  const settingsLabel = isNano ? "Nano Flow 设置" : "模型响应超时设置";
+  const show = t.id === C.TOOL_IDS.modelTimeout && t.enabled;
   const cfg = {
     variant: "ghost" as const,
     size: "sm" as const,
-    "aria-label": settingsLabel,
+    "aria-label": TIP.label,
     "aria-expanded": open,
     onClick: onOpen,
   };
@@ -156,7 +145,7 @@ const renderTool = (
         </span>
         <span className="dshtk-row-actions">
           {show && (
-            <Tooltip {...TIP} label={settingsLabel}>
+            <Tooltip {...TIP}>
               <Btn {...cfg}>
                 <Chev size={14} />
               </Btn>
@@ -171,12 +160,8 @@ const renderTool = (
         {t.error && ` · ${t.error}`}
       </div>
       {show && open && (
-        <div
-          className="dshtk-settings-popover"
-          role="group"
-          aria-label={isNano ? "Nano Flow 上限" : "模型响应超时设置"}
-        >
-          <NanoFlowSettingsForm onClose={onOpen} />
+        <div className="dshtk-settings-popover" role="group" aria-label={TIP.label}>
+          <ToolkitSettingsForm onClose={onOpen} />
         </div>
       )}
     </li>

@@ -1,281 +1,143 @@
 # dsh-toolkit
 
-一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件:**一组可独立开关的工具**.
-侧边栏的 `toolkit` 面板逐项列出工具与开关,开关状态由宿主持久化,刷新与重启后保持.**所有工具默认关闭**,需要先在面板里打开.
+一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件：**一组可独立开关的工具**、全局压缩设置工具 `compaction_settings`，以及一个极薄的 `Nano Flow` 预设（提供 `plan_bind` 与 NOTE 面板）。
 
-当前工具:
+侧边栏的 `toolkit` 面板逐项列出可开关工具与开关，开关状态由宿主持久化，刷新与重启后保持。**可开关工具默认关闭**，需要先在面板里打开。
 
-| 工具 id         | 名称                      | 默认 | 作用                                                                                        |
-| --------------- | ------------------------- | ---- | ------------------------------------------------------------------------------------------- |
-| `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`(内建一层形态之外)                                  |
-| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office 技能(provider `dsh-office`)                                           |
-| `nano-flow`     | Nano Flow 预设            | 关   | 在预设选择器注册「Nano Flow」预设(固定提示词、工具、随包 skill、Note 面板、Plan 日志与轮转) |
-| `model-timeout` | 模型响应超时              | 关   | 模型请求连续无数据达到设定秒数时主动中断，由宿主按重试策略重试（默认 60 秒）                |
+| 工具 id         | 名称                      | 默认 | 作用                                                                         |
+| --------------- | ------------------------- | ---- | ---------------------------------------------------------------------------- |
+| `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`（内建一层形态之外）                 |
+| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office 技能（provider `dsh-office`）                          |
+| `model-timeout` | 模型响应超时              | 关   | 模型请求连续无数据达到设定秒数时主动中断，由宿主按重试策略重试（默认 60 秒） |
 
-打开 `nano-flow` 开关后预设选择器里才会出现"Nano Flow",只有选中它的会话才挂载 Nano Flow 的提示词,工具与 skill.
+另外两个工具不需要面板开关：
 
-打开 `model-timeout` 后，插件通过宿主 `settings` 服务把所有已配置 provider 的 `streamIdleTimeoutMs` 设为 Nano Flow 设置里的「模型无数据超时（秒）」（默认 60），关闭时恢复用户原值或取消覆盖。重试沿用宿主 `dsh-llm-retry` 的 provider 重试策略。
+- `compaction_settings` 对所有预设与会话可用，动态设置自动压缩的触发阈值与保留比例。
+- `plan_bind` 只挂载在 `Nano Flow` 预设内，用于把当前会话绑定到 Plan 并联动 NOTE 面板。
 
 ## 安装
 
-桌面版自带 CLI 管理 `desktop` profile;`PATH` 上的 `dsh` 属于另一套安装,不认该 profile.
+桌面版自带 CLI 管理 `desktop` profile；`PATH` 上的 `dsh` 属于另一套安装，不认该 profile。
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" `
   plugin --profile desktop add <absolute path to the packed .tgz>
 ```
 
-profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂载.宿主启动时组合 bundle,
-因此**重启宿主**(或新建会话)后生效.
+profile 的 `dsh.profile.bundles` 会多出本包及其 `cordis.patch.yml` 挂载。宿主启动时组合 bundle，因此**重启宿主**（或新建会话）后生效。
+
+`plan_bind` 与 NOTE 面板通过 `nnf` CLI 读写 Plan。`nnf` 尚未发布到 npm（当前版本 0.0.1，从本地 tgz 安装），插件按以下顺序定位入口：
+
+1. 插件配置 `nnfPath`（profile 的 cordis 配置，指向 `dist/main.mjs`）；
+2. 环境变量 `NNF_PATH`，例如 `export NNF_PATH=/abs/path/to/nano-flow/dist/main.mjs`（PowerShell：`$env:NNF_PATH = 'C:\path\to\dist\main.mjs'`）；
+3. 从插件安装位置用 `createRequire` 解析 `@kxh4892636/nano-flow/package.json`，取同包内的 `dist/main.mjs`。把 0.0.1 本地 tgz 装进同一 profile 的 `node_modules` 即可被解析到：
+
+```bash
+# 在 repos/nano-flow 打包，得到 kxh4892636-nano-flow-0.0.1.tgz
+pnpm run build && npm pack
+# 装进插件所在的 profile（示例为 web profile，DSH_HOME 默认 ~/.dsh）
+pnpm --dir "$DSH_HOME/profiles/web" add /abs/path/kxh4892636-nano-flow-0.0.1.tgz
+```
+
+`nnfPath` 或 `NNF_PATH` 指向不存在的文件时直接报错，不回落。全局 `npm install --global` 得到的 `nnf` 不在解析链内，需要把 `nnfPath` 或 `NNF_PATH` 指向它的 `dist/main.mjs`（包目录可用 `npm root -g` 定位）。未找到 `nnf` 时 `plan_bind` 返回可读错误，NOTE 面板隐藏并记录警告。
 
 ## 样式方案
 
-与宿主同一套做法:插件通过 `meta().stylesheets` 提供 `toolkit.css`,**只写 `--dsw-*` token,不出现字面色值**;能复用原生组件的地方直接复用,不重画控件.
+与宿主同一套做法：插件通过 `meta().stylesheets` 提供 `toolkit.css`，**只写 `--dsw-*` token，不出现字面色值**；能复用原生组件的地方直接复用，不重画控件。
 
-| 位置             | 复用的原生样式 / 组件                                                                                                                                                             |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 面板容器与行卡片 | 复刻设置页 `section / rows / rowCard / rowHead / rowName / rowTag / rowActions` 的度量:`--dsw-alias-settings-card-fill/-stroke`,`--dsw-radius-xl`,`0.5px` 描边,`12px 14px` 内边距 |
-| 工具开关         | 宿主 `@deepseek-ai/dsh-client-ui-primitives` 的 `Switch`(滑块自带 `--dsw-alias-switch-thumb`)                                                                                     |
-| 图标             | `currentColor` 描边 SVG,尺寸由 class 决定(与宿主 `.triggerIcon svg` 同规则)                                                                                                       |
+| 位置             | 复用的原生样式 / 组件                                                                                                                                                                 |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 面板容器与行卡片 | 复刻设置页 `section / rows / rowCard / rowHead / rowName / rowTag / rowActions` 的度量：`--dsw-alias-settings-card-fill/-stroke`、`--dsw-radius-xl`、`0.5px` 描边、`12px 14px` 内边距 |
+| 工具开关         | 宿主 `@deepseek-ai/dsh-client-ui-primitives` 的 `Switch`（滑块自带 `--dsw-alias-switch-thumb`）                                                                                       |
+| 图标             | `currentColor` 描边 SVG，尺寸由 class 决定（与宿主 `.triggerIcon svg` 同规则）                                                                                                        |
 
-## 工具一:嵌套 skill 发现
+## 工具：嵌套 skill 发现
 
-把任意深度的 `SKILL.md` 注册成宿主 skill provider,典型布局:
+把任意深度的 `SKILL.md` 注册成宿主 skill provider，典型布局：
 
 ```text
 .agents/
 └── skills/
-    └── nano-flow/
+    └── domain-dsh/
         └── references/
-            └── skills/
-                └── code-spec/
-                    └── SKILL.md          ← 内建 provider 看不到,本工具能看到
+            └── extra/
+                └── SKILL.md          ← 内建 provider 看不到，本工具能看到
 ```
 
-注册名取 skill frontmatter 的 `name` 原样;rank 是同来源一层形态的 rank 加一
-(项目 `.agents` 201 / custom 301 / 用户 `.agents` 501),因此同来源同名冲突时显式声明的
-一层形态获胜,跨来源仍按宿主来源序.某个扫描根的 watcher 起不来时,本次目录以
-`complete: false` 返回,注册表保留上一份结果而不是缓存它.关闭该工具会卸载 provider,
-嵌套 skill 立刻从目录里消失.
+注册名取 skill frontmatter 的 `name` 原样；rank 是同来源一层形态的 rank 加一（项目 `.agents` 201 / custom 301 / 用户 `.agents` 501），因此同来源同名冲突时显式声明的一层形态获胜，跨来源仍按宿主来源序。某个扫描根的 watcher 起不来时，本次目录以 `complete: false` 返回，注册表保留上一份结果而不是缓存它。关闭该工具会卸载 provider，嵌套 skill 立刻从目录里消失。
 
-## 工具二:移除 dsh 自带 office 技能
+## 工具：移除 dsh 自带 office 技能
 
 DSH 的 `@deepseek-ai/dsh-skill-office` 以 `dsh-office` 提供内置 `office`。开启后过滤 `ctx.skills` 的 `list`、`snapshot` 和 `get` 中该 provider 的条目，关闭即恢复。其他 provider 的同名技能和 `document_*` 工具不受影响。
 
-## 预设:Nano Flow
+## 工具：模型响应超时
 
-`nano-flow` 是 toolkit 面板里的一个开关(默认关):打开时根插件调用
-`ctx.agentPresets.register()` 把预设注册进 roster,关闭时注销.预设行挂载的也是本包的
-唯一入口 `dist/index.mjs`,靠 `config.nanoFlowOnly: true` 只走预设内的那一半.预设的 standing mount 在独立
-作用域里注册,所以**开关就是预设是否出现**:打开后预设选择器里才有"Nano Flow",选中它的
-会话才有提示词,工具与 skill.预设通过 `@deepseek-ai/dsh-tool-registry-ptc` 设置根工具。模型通过 `run_code` 内的 `tools` SDK 调用四个 Nano Flow 工具。宿主需要提供 PTC 运行时。关闭开关会同时卸载轮转和 Plan 日志监听。
+打开 `model-timeout` 后，插件通过宿主 `settings` 服务把所有已配置 provider 的 `streamIdleTimeoutMs` 设为「模型响应超时设置」里的秒数（默认 60），关闭时恢复用户原值或取消覆盖。重试沿用宿主 `dsh-llm-retry` 的 provider 重试策略。设置值存在 `$DSH_HOME/toolkit/settings.json`（`modelIdleTimeoutSec`，默认 60）。
 
-Nano Flow 默认使用会话当前的本地工作目录。选择远程主机后，跳过本地 GUIDE 和笔记读取，并拒绝四个工具调用。管理员显式指定 `workspace` 时始终使用该本地目录。
+## 会话级工具：compaction_settings
 
-开关右侧的箭头按钮(`Nano Flow 设置`)只在开关打开时出现,点开是上限与轮转阈值的下拉面板.
+`compaction_settings` 对所有预设与会话可用，动态设置后续自动压缩的触发阈值与保留比例：
 
-挂载后会话里多出六样东西:
+| 参数             | 含义                                                       | 范围     | 默认                                |
+| ---------------- | ---------------------------------------------------------- | -------- | ----------------------------------- |
+| `thresholdRatio` | 自动压缩触发阈值，占上下文窗口比例                         | `(0, 1]` | `0.8`                               |
+| `retainRatio`    | 压缩后逐字保留的近期上下文比例（基于扣除输出预留后的窗口） | `(0, 1]` | `0.16`，且必须小于 `thresholdRatio` |
 
-| 类别       | 内容                                                                                                                                                                                                                                                  |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 固定提示词 | `prompts/system.md` 与 `.agents/domains/GUIDE.md` 的当前快照拼接, 作为系统提示词段 `order: 1` 注入                                                                                                                                                    |
-| 每轮提示词 | `prompts/user.md`, 按 `agents.turnBoundaryOf(session).lastTurn` 在每轮装配运行时上下文; 不冒充用户消息, UI 以 context 卡片显示                                                                                                                        |
-| 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan)、`nano_flow_check`(校验 + 自动修复 + 生成全部索引) 与 `nano_flow_dream`(按游标扫描新 turn 与推进游标)                                                         |
-| skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`dream`,`kaizen`,`hallmark`,`code-spec`,`kxh-flow`,`learning`,`ponytail`,`ponytail-audit`,`ponytail-review`,`show-me`,`pretty-doc`,`diagram-design`,`sharpen`,`reframe`,`in-your-own-words` |
-| Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由                                                                         |
-| Plan 日志  | 已绑定会话每轮把 `<plan>/log.jsonl` 追加纯 v2 轨迹(`session`/`turn`/`event`, 输入输出与工具参数结果全量无截断, 子代理会话共写同文件并标 `parent`), 绑定表在 `$DSH_HOME/toolkit/nano-flow-plan-bindings.json`                                          |
+- 两项独立，至少传一个；省略的参数保持当前值。参数非法或 `retainRatio >= thresholdRatio` 时报错且不改当前值。
+- 仅在当前 DSH 进程内存中生效：运行时覆盖所有预设与会话的宿主 `compaction-basic` 实例配置（含隔离预设），清除旧的 `retainTokens` 并同步 `modelPolicies`，新出现的压缩实例自动套用。不写宿主配置、不写设置文件、不是 toolkit 面板开关。
+- 重启 DSH 后恢复宿主配置默认值，需要重新设置。
+- 旧 Nano Flow 的 `subagentThresholdRatio`（0.4）不是保留比例，已随旧实现删除。
 
-输入框工具栏的“调度模式”开关按会话隔离（新会话默认开）控制 `prompts/orchestration.md`：仅当前会话开启时作为独立运行时上下文加入 user prompt 组装，关闭时不注入；选中状态按会话存于 `$DSH_HOME/toolkit/nano-flow-scheduling.json`（缺省视为开启，显式关闭写 `false`，已有条目优先），不影响其他会话或全局设置。
+## 预设：Nano Flow
 
-`pretty-doc` 可手动调用，也可由模型按需调用，把素材写成飞书文档。画板走 diagram-design 的 SVG，嵌入前用 `scripts/larkify_svg.py` 内联样式（飞书画板不认 CSS，ADR 017）。
+`Nano Flow` 预设始终注册（没有面板开关），是在 PTC 预设基础上去掉部分工具、并额外提供 Plan 绑定与 NOTE 面板的极薄预设：
 
-**目录布局**
+- 继承 PTC 行为：默认 persona 前缀、`agent-instructions`、`time-context`、`tool-registry-ptc`、shell / fs / jobs / schedule 工具、带 `customSkillDirs`（解析 `@deepseek-ai/dsh-agent-preset/skills`）的 `skill-filesystem` 与 `tool-skill`、goal 工具、子代理工具、web 与 `present`。
+- 继承完整原生压缩链：`compaction-basic`（`auto: true`）、`command-compact` 与 `tool-result-pruner`，默认开启宿主自动压缩；阈值与保留比例由 `compaction_settings` 的全局设置独立覆盖。
+- 以当前 web PTC 预设为基准，去掉旧预设实际缺席的工具：`ask-user`、`planning/plan-mode`、`tool-todo`、`tool-document`、`tool-plugin-manager/market`、`workflow-ptc/tool-workflow`。
+- 不包含旧 Nano Flow 的提示词注入、随包 skill、Plan 日志采集、调度模式开关或自定义轮转；Plan、note、领域文档、dream、全局指令与受管 skill 统一由 `nnf` CLI 管理。
+- 仅该预设额外提供 `plan_bind` 工具与 NOTE 面板。
 
-```text
-.agents/domains/
-├── GUIDE.md                       # 会话启动快照（L3）；正文只由 dream 维护，create 仅补空模板
-├── CONTEXT-MAP.md                 # 生成：Contexts + Relationships
-└── {domain-name}/
-    ├── CONTEXT.md                 # 职责、术语、relations
-    ├── questions/
-    │   ├── index.md               # 生成
-    │   └── 001-中文问题.md
-    ├── adr/
-    │   ├── index.md               # 生成
-    │   └── 001-中文决策.md
-    ├── workflows/
-    │   ├── index.md               # 生成
-    │   └── 001-中文工作流/
-    │       ├── 001-中文工作流.md  # 入口文档；内部按领域功能垂直划分子目录（不按 reference/scripts 水平分层）
-    │       └── <领域功能>/        # 可选：按功能就近放该功能的细节文档、脚本与静态资源
-    └── plans/{active|reference|archived}/
-        └── YYYY-MM-DD-中文工作名/
-            ├── spec.md
-            ├── notes_index.md     # 生成
-            ├── 001-中文标题.md
-            └── artifacts/         # 可选：当前 Plan 独有的引用产物
-```
+### plan_bind
 
-story 已并入 spec，不再创建 `story.md`。索引文件都是生成物，模型不需要手改；`nano_flow_check`
-每次运行都会按源文档重新生成。
+工具 schema 只有 `{ plan: string }`（`additionalProperties: false`），`plan` 是 Plan 稳定 id 或目录名；会话 id、原生日志路径与工作区由宿主注入，不由模型传。
 
-**YAML 头**
+- 只在本地工作目录可用；远程工作目录报错「Plan 绑定仅支持本地工作目录」。
+- 宿主从当前会话取 `sessionId`、从 `sessionPersistence.stat(sid).location.path` 取原生日志路径（仅作索引，不读日志内容）、从 `workingDirectory.ensure` 取工作区；任一项缺失即报错，不猜路径。
+- 以绝对工作区路径为子进程 `cwd` 调用 `nnf plan bind --plan <plan> --agent dsh --session <sid> --log-path <path>`，不传 `--workspace`，由 nnf 向上解析工作区根；成功返回绑定摘要并立即联动 NOTE 面板。同一会话只保留一个绑定，再次调用即切换。
+- `nnf` 入口依次取插件配置 `nnfPath`、环境变量 `NNF_PATH`、本包可解析的 `@kxh4892636/nano-flow` 包内 `dist/main.mjs`。以 `process.execPath <entry> ... --compact` 启动，不经过 shell，默认 60 秒超时并响应中止信号；非零退出或非法输出抛可读错误（解析 stderr 的 `error` / `hint`）。
 
-所有领域文档以 YAML 头开始，固定包含 `name` 与 `description`；自由扩展放进 `metadata`：
+### NOTE 面板
 
-```yaml
----
-name: 001-取消订单
-description: 客户可以取消未发货订单。
-status: pending
-reason:
-related_noted: []
-next_step: 读取 spec 并确认接口契约
-metadata:
-  owner: 订单组
----
-```
+输入框上方的只读 dock，只在 `Nano Flow` 预设的会话中出现，切换会话或预设会清空旧快照：未绑定或绑定失效时隐藏；绑定后显示该 Plan 的未完成 note（状态名 + 名称，悬停显示描述、原因与下一步）。
 
-- `name` 是索引的唯一键；`adr` / `question` / `note` / `workflow` 的 name 必须带三位数字前缀，
-  并与文件名或目录名一致；`related_noted` 引用同一个 Plan 里的 note name。
-- CONTEXT 额外有 `relations: [{ to: 目标域目录名, description: 关系说明 }]`，`CONTEXT-MAP.md`
-  由脚本汇总生成；跨域关系只在源域定义一次。
-- ADR 可选 `status`：`proposed | accepted | deprecated | superseded`。
-- spec 固定 `status`：`pending | in_progress | completed`，由全部 note 派生。
-- note 固定 `status`：`pending | in_progress | blocked | completed`；`blocked` 时 `reason` 必填，
-  其他状态不写；`next_step` 是单行下一步。`related_noted` 只表达关联，不构成 DAG。
-  **只有用户验收通过后才写 `completed`**；交付完成但未验收时置 `blocked` 并在 `reason` 写“等待用户验收”。
-  `blocked` 表示这条 note 无法正常继续：等待用户验收或确认、被其他 note 阻塞、外部前置未就绪等。
-- spec 正文自由组织，只在最后保留 `## 追踪 Note`；check 用未完成 note 自动生成该表。
-  `notes_index.md` 收录全部 note（name / description / related_noted）。
-
-**工具**
-
-- `nano_flow_create`：`kind=domain` 建 `CONTEXT.md`、questions / adr / workflows 与 `GUIDE.md` 空模板；
-  `kind=plan` 建 `spec.md` 与 `notes_index.md`；`kind=note` 建一条 note（可自动取下一个三位编号）。
-  只补缺失文件，不覆盖已有内容；GUIDE 正文仍只由 dream 维护。
-- `nano_flow_bind`：把当前会话绑定到指定 Plan（可按 `domain` / `lifecycle` 消歧），是**唯一绑定入口**。
-  同一会话只保留一个绑定，再次调用即切换；Note 看板与后续 `log.jsonl` 立即跟随。
-  未绑定时看板不显示、`log.jsonl` 也不落盘。
-- `nano_flow_check`：校验 YAML 头、三位 name、篇幅、status / reason / related_noted 与 spec 状态派生，
-  以及页面文末 `## 相关` 互链（目标存在、原因非空）、`GUIDE.md` 体积与 active Plan 的 note 数量；
-  同时生成/更新 `CONTEXT-MAP.md`、`questions/index.md`、`adr/index.md`、`workflows/index.md`、
-  `notes_index.md` 与 spec 的 `## 追踪 Note`。可用 `domain` / `plan` 缩小范围，`strict=false`
-  把旧格式文档记为警告并跳过。**check 不写 Plan 绑定**。
-- `nano_flow_dream`：dream 会话专用工具。`action=scan` 按「Plan + 会话」`turn` 游标（v3 状态文件）扫描纯 v2 `log.jsonl`，
-  只列出游标之后的新 turn 并标注子代理会话；`action=mark` 在 `nano_flow_check` 与 `git commit` 成功后按 `turn` 上界推进游标（只进不退）。
-- 确定性自动修复（结果进「已自动修复 N 项」，只报不改的仍进 errors）：spec 状态按 note 派生、
-  name 与文件名不一致时对齐并联动 `related_noted`、非 blocked 的 note 去掉 `reason`、
-  多行头字段折成单行、域下缺 `questions/` 时建目录。
-
-**上限与轮转**
-
-- 所有数字在 **开关旁的下拉设置面板**维护（持久化到 `$DSH_HOME/toolkit/nano-flow.json`）：
-  spec / note / CONTEXT / question / ADR / workflow / GUIDE 体积、description 字数、
-  单个 active Plan 的 note 数、主会话轮转阈值和子代理压缩阈值。体积字段在面板里以 **KB** 输入
-  （1 KB = 1024 字节，存储仍是字节）。ADR 数量与追踪 Note 行数不限制。上限只由面板与
-  `nano_flow_check` 生效，不再向提示词注入「篇幅限制」块。
-- 子代理压缩阈值默认 0.4，须大于保留比例 0.13 且不超过 1。保存后重启 DSH，预设注册时读取新值。实际触发点还受模型输出预留与安全余量限制。
-- 记忆维护由 **dream** 承担：`skills/kxh-dream/SKILL.md` 是随包技能，可手动调用，也可由模型按需调用。执行维护仍需用户或定时任务授权。
-  宿主每天 08:00 的定时任务只投一句「调用 dream 技能」，指令本体在技能里；
-  输入由 `nano_flow_dream` 工具的 `scan` 提供（进程内实现 `src/nano-flow/dream/scan.ts`，
-  按「Plan + 会话」记 `lastTurn` 游标于 `$DSH_HOME/toolkit/nano-flow-dream.json` v3），只读取纯 v2 记录并输出新 turn；
-  dream 处理后跑 check 并 commit，成功后用同工具的 `mark` 按 `turn` 上界推进游标。五 pass 写回领域文档与 `GUIDE.md`，并同步 `.agents/skills/domain-*`。互链写在页面文末
-  `## 相关` 段（`- [链接](相对.md) — 原因`），check 校验目标与原因。
-- 预设挂 `@deepseek-ai/dsh-compaction-basic`（`auto: false`，且**不挂** `dsh-command-compact`）：
-  没有 `/compact` 命令，也不按步或按模型切换自动压缩。自动轮转到点后调用一次
-  `compactNow(agent, signal)`，由宿主的压缩引擎摘要旧历史 —— 插件自己不再维护上下文。
-- 轮转挂在**宿主半**并监听压力：订阅 `sessionProjections.onChanged` 的 `contextPressure` 更新，
-  只处理主会话（非 subagent、`delegationDepth` 为 0）、实际组合预设为 `nano-flow`、有活体 agent
-  且具备 `compaction.compactNow` 的会话。组合预设优先取 `composedPreset(agent.ctx)`，取不到再扫
-  日志里最后一条 `agent-preset/selected` / header。压力优先取投影的 `projectedTokens`，缺失时取
-  `pressureTokens`（再缺时退回 `tokenMeter.contextPressure`），达到 `rotateAt × contextWindow`
-  即越线登记，**不再等用户发下一条消息**。挂载后先扫描一次当前 live sessions；面板保存设置触发订阅，
-  复查全部 live sessions（调低阈值立即生效）。阈值与默认值仍在工具栏面板维护，无手动轮转命令。
-  agent 或预设暂时不匹配时不写锁存，后续仍高压的事件可再次尝试；只有确定缺压缩服务时按高压期去重告警一次。
-- 越线后的流程（同一会话、同一活体 agent，日志不换）：
-  1. 立即为会话登记 `pending` 并锁存；不强行取消正在执行的工具或流式输出。若 `agent.status === "running"`
-     且宿主 `inbox.nextTurn` 为空（turn 执行中且无预存排队消息），直接经包装前的真实 `prompt` 以 `mode: "steer"`
-     注入前置检查点提示词（告知即将执行轮转，暂停当前任务、更新 `spec.md` 与 note 后结束本轮），在下一 step
-     边界介入并等当前 turn 正常 `turn/end`（10 分钟超时；若 `steer` 落盘前原 turn 已结束则改等新 turn）；
-     若此时已空闲、宿主 `inbox.nextTurn` 已有预存消息或未暴露 `status`，先等 `agent.whenIdle()` 让已有队列自然跑完，
-     再以 `mode: "queue"` 注入检查点 turn 并等其结束；
-  2. 等 agent 空闲后 `compactNow(agent, signal)`：引擎内部自己 `sessions.flush`，写
-     `compaction/start|summary|end` 与一条 `compact-checkpoint` 替换消息；手动路径只保留最后一个
-     surface 节点，其余全部摘要化；
-  3. 再以 `mode: "queue"` 注入后置恢复提示词（告知轮转已结束，读取 `spec.md` 与 `notes_index.md`，
-     执行 `nano_flow_check`，并继续执行轮转前未完成的任务；开头独立一行附 `/kxh-flow` 手势，由宿主
-     在恢复轮注入 kxh-flow 技能正文）；宿主准入（`accepted`）即完成本轮轮转收尾，
-     不阻塞续跑 turn 期间的再次压力越线与二次轮转；
-  4. 按 FIFO 放行轮转期间暂存的同会话用户 queue 请求（排在后置恢复之后）。自动路径没有原始用户请求要补投。
-     注入都换新 `requestId`、直接走原 `prompt`，不再进暂存闸门，也不改写用户原文。
-- 暂存规则：从登记起到达的同会话 `queue` 请求在轮转收尾前保持未决，**不提前回 `accepted`**。调用方
-  `AbortSignal` 在入队前与等待中都生效：已中止直接拒绝；等待中取消会移出 FIFO 并拒绝原 Promise，之后
-  不再投递。轮转收尾用各调用者原来的 receiver 身份与原信号调用真实 `prompt` 交给宿主准入，以宿主
-  成功/失败/拒绝结果结算各自的原 Promise；宿主拒绝会原样拒绝调用方并 `warn`。`steer` 不暂存，其他会话、
-  子 agent 与后台 job 不受影响。这些消息不承担触发或压力判断；轮转前已经进入宿主 inbox 的消息会先
-  自然跑完，再由轮转接管。
-- 防重入：确认目标后登记 `pending` 并按存活会话对象写入高水位锁存（`WeakSet`，不设淘汰容量）；轮转期间
-  即使压缩把压力降下来也不提前解锁。收尾时读当前压力：仍高就保持该会话锁存，低于阈值才清理；之后要观测到
-  回落到阈值以下，下一次越线才会再触发。这样压缩无效时不会每条消息/每个事件反复注入，其他会话也不会挤掉它。
-- 失败策略：检查点拒绝、异常结束（`aborted`/`error`/`blocked`）或超时只 `warn`、清理残留未消费的检查点消息并中止
-  本次轮转（不压缩、不误发后置恢复）；压缩异常只 `warn` 并继续投递
-  后置恢复（让已暂停的任务恢复继续）；后置恢复拒绝只 `warn`，收尾均按接收顺序结算暂存
-  请求。等待空闲超时或关闭开关时停止后续注入，并按接收顺序把仍有效的暂存请求交宿主准入；已交给宿主
-  执行的维护轮无法撤回。缺 `sessionController`、`sessionProjections.onChanged`、token 读数或 `subscribe` 时整段不挂载。
-- 轮转不写在预设行里：预设行读不到 `ctx.agent`（cordis 对服务属性做 inject 守卫），而根插件
-  又不能声明 `agent` 依赖（根上下文里没有 agent），因此由宿主半通过 `ctx.inject(["sessionController", "sessions", "tokenMeter", "sessionProjections"])` 挂载，异常统一走 `ctx.logger.warn`。
-- `src/nano-flow/documents/` 是唯一校验与索引生成实现，`nano_flow_check` 在进程内直接调用
-  `checkWorkspace` 并读取当前设置（`runtime.limits()`），不再拉起子进程脚本。
-
-**已删除的旧能力**
-
-`nano_flow_read` / `nano_flow_write`、`notes.json` 与 notes DAG、`notes-guard` 的 fs/tools
-收口、ready 面板与 `/api/toolkit/nano-flow-ready`、`story.md`、旧 `QUESTIONS.md` / `INDEX.md`、
-`assets.lock.json`。文档改用普通文件工具读写；`nano_flow_check` 负责机器校验与索引。
-
-**验证**
-
-1. 重新构建并安装插件，重启宿主；新建会话时预设选择器出现"Nano Flow"。
-2. 选中该预设：系统提示里出现 Nano Flow 规则；本轮首次请求的上下文中有一句
-   `prompts/user.md`（UI 以 context 卡片显示，不显示为用户消息），后续每轮再追加一次。
-3. 换一个预设：上述提示词、工具与 skill 全部消失。
-4. 在空工作区让模型建 domain、plan、note：出现 `CONTEXT-MAP.md`、域文档骨架、`GUIDE.md` 空模板、
-   `spec.md`、`notes_index.md`；`nano_flow_check` 通过并列出更新的索引。
-5. 打开 toolkit 面板的"Nano Flow 设置"，改一个上限并保存；重启后值保持，下一次 check 生效。
-6. 把轮转阈值调到很低（如 0.05）并正常对话：压力在 turn 执行过程中越线即自动登记，通过 `steer` 在下一 step
-   边界介入执行「轮转前检查点（更新 spec 与 note 并结束本轮）」，随后日志多出 `compaction/start|summary|end`
-   与一条 `compact-checkpoint` 替换消息，再以 `queue` 注入「轮转后恢复（轮转已结束、读回 spec 与 `notes_index.md`
-   并执行 `nano_flow_check` 后继续执行未完成任务）」，
-   最后才放行登记后新到的排队消息；会话 id 不变、GUI 历史仍在，下一条请求的 `usage.totalTokens` 回落；
-   轮转前起的子 agent 与后台 job 仍存活。
-7. 把一条 note 置 `blocked` 但不写 `reason`：`nano_flow_check` 报"缺少 reason"；补上后通过，
-   spec 的状态与 `## 追踪 Note` 自动更新。
-8. 在 nano-flow 会话里改一条未完成 note 的 `status`：输入框上方的 Note 面板默认展开、5s 内更新；
-   hover 显示该 note 的 `description`，有 `reason`（阻塞）与 `next_step` 时各多一行；note 全部完成，或该会话没有绑定/绑定目录失效时面板消失。
-9. 先在新会话调用 `nano_flow_bind`，再正常对话几轮（至少触发一次工具调用）：当前 Plan 目录出现
-   纯 v2 `log.jsonl`（`v: 2`），首行是本会话 `session` 段头，其后每轮一行 `turn`（`sessionId`/`turn`/`input`/`output`/`tools`/`usage`，无截断；若派发子代理则同文件追加带 `parent` 的子会话记录）。
-   重启/重开会话后历史正常加载，会话日志里不再出现 `nano-flow/notes`。
-10. 在同一会话用 `nano_flow_bind` 切到另一个 Plan：Note 看板立即换 Plan，后续轮次写入新 Plan 的
-    `log.jsonl`；旧 Plan 的日志保留已写入的轮次，不再追加。
+- 每 5 秒请求 `/api/toolkit/plan-notes?sessionId=<id>`，支持 ETag / 304。
+- 宿主路由以工作区为 `cwd` 先调用 `nnf plan bound --agent dsh --session <sid>`（不传 `--workspace`）；`bound=false` 时返回空快照并隐藏面板；已绑定则以 `plan.id` 调用 `nnf plan status --plan <id>`，把未完成 note 映射为 `{ planName, planTitle?, planPath, notes }`。
+- 调用失败与未绑定分开处理：未绑定返回空快照，调用失败记录警告并返回 500。
+- 远程工作目录且未显式配置 `workspace` 时不显示面板。
 
 ## 配置
 
-全部字段可选;写在 profile 的 cordis 配置里,面板开关写在状态文件中(见下).
+全部字段可选，写在 profile 的 cordis 配置里；面板开关写在状态文件中（见下）。
 
-| 字段                        | 默认                              | 含义                         |
-| --------------------------- | --------------------------------- | ---------------------------- |
-| `watch`                     | `true`                            | 监听扫描根以感知目录变化     |
-| `watchUsePolling`           | `false`                           | 以轮询代替原生文件系统事件   |
-| `watchPollIntervalMs`       | `100`                             | 轮询探测间隔                 |
-| `watchStabilityThresholdMs` | `200`                             | 变更条目稳定窗口             |
-| `includeUserRoots`          | `true`                            | 是否扫描用户 `.agents` 根    |
-| `agentsHome`                | `$DSH_AGENTS_HOME` \| `~/.agents` | 用户 agent 根                |
-| `excludedDirs`              | 见源码                            | 额外剪除的目录名             |
-| `extraRoots`                | `[]`                              | 以 `custom` 来源扫描的额外根 |
-| `stateFile`                 | `$DSH_HOME/toolkit/state.json`    | 工具开关的文件位置           |
+| 字段                        | 默认                              | 含义                                                                                     |
+| --------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------- |
+| `watch`                     | `true`                            | 监听扫描根以感知目录变化                                                                 |
+| `watchUsePolling`           | `false`                           | 以轮询代替原生文件系统事件                                                               |
+| `watchPollIntervalMs`       | `100`                             | 轮询探测间隔                                                                             |
+| `watchStabilityThresholdMs` | `200`                             | 变更条目稳定窗口                                                                         |
+| `includeUserRoots`          | `true`                            | 是否扫描用户 `.agents` 根                                                                |
+| `agentsHome`                | `$DSH_AGENTS_HOME` \| `~/.agents` | 用户 agent 根                                                                            |
+| `excludedDirs`              | 见源码                            | 额外剪除的目录名                                                                         |
+| `extraRoots`                | `[]`                              | 以 `custom` 来源扫描的额外根                                                             |
+| `stateFile`                 | `$DSH_HOME/toolkit/state.json`    | 工具开关的文件位置                                                                       |
+| `settingsFile`              | `$DSH_HOME/toolkit/settings.json` | 模型响应超时设置的文件位置                                                               |
+| `workspace`                 | 无                                | 固定 `plan_bind` 与 NOTE 面板使用的本地工作区根                                          |
+| `nnfPath`                   | 无                                | `nnf` 入口（`dist/main.mjs`）；缺省读 `NNF_PATH`，再解析已安装的 `@kxh4892636/nano-flow` |
 
-状态文件形状:
+`nanoFlowOnly` 是预设行内部使用的分流开关，供插件自身挂载，不供用户配置。
+
+状态文件形状：
 
 ```json
 {
@@ -286,27 +148,29 @@ metadata:
 
 ## 宿主路由
 
-浏览器半通过连接服务的同源路由读写开关(`ctx.connection.fetch.register`,已鉴权):
+浏览器半通过连接服务的同源路由读写开关与读取面板（`ctx.connection.fetch.register`，已鉴权）：
 
-| 路由                           | 方法 | 请求                    | 响应                                                               |
-| ------------------------------ | ---- | ----------------------- | ------------------------------------------------------------------ |
-| `/api/toolkit/state`           | GET  | -                       | `{ tools: [{ id, title, description, enabled, status, error? }] }` |
-| `/api/toolkit/state`           | POST | `{ id, enabled }`       | 同上(切换后的目录)                                                 |
-| `/api/toolkit/nano-flow`       | GET  | -                       | `{ settings }`                                                     |
-| `/api/toolkit/nano-flow`       | POST | `{ patch }`             | 同上(保存后的完整设置)                                             |
-| `/api/toolkit/nano-flow/notes` | GET  | query `?sessionId=<id>` | `{ snapshot \| null }`                                             |
+| 路由                      | 方法 | 请求                    | 响应                                                               |
+| ------------------------- | ---- | ----------------------- | ------------------------------------------------------------------ |
+| `/api/toolkit/state`      | GET  | -                       | `{ tools: [{ id, title, description, enabled, status, error? }] }` |
+| `/api/toolkit/state`      | POST | `{ id, enabled }`       | 同上（切换后的目录）                                               |
+| `/api/toolkit/settings`   | GET  | -                       | `{ settings: { modelIdleTimeoutSec } }`                            |
+| `/api/toolkit/settings`   | POST | `{ patch }`             | 同上（保存后的设置）                                               |
+| `/api/toolkit/plan-notes` | GET  | query `?sessionId=<id>` | `{ snapshot \| null }`，带 ETag / 304                              |
 
-错误体为 `{ error, message }`:`invalid-body`(400),`unknown-tool`(400),
-`invalid-settings`(400),`internal`(500).
+错误体为 `{ error, message }`：`invalid-body`（400）、`unknown-tool`（400）、`invalid-settings`（400）、`internal`（500）。
 
-## 宿主要求和验证
+## 验证
 
-`0.6.0` 面向 DSH `0.3.0-rc.1`，声明 `engines.dsh` 为 `^0.3.0-rc.1`。客户端直接使用该版本的官方类型。
-
-1. 在侧边栏打开 toolkit。`enabled` 表示保存的开关，`status` 表示 `disabled`、`starting`、`active` 或 `failed`。预设装配失败时查看 `error`。
-2. 在本地工作区启用嵌套技能，验证新会话可发现多层目录中的技能。指定远程执行主机时不扫描本地目录。
+1. 在侧边栏打开 toolkit。`enabled` 表示保存的开关，`status` 表示 `disabled`、`starting`、`active` 或 `failed`。
+2. 打开嵌套 skill，验证新会话可发现多层目录中的技能；指定远程执行主机时不扫描本地目录。
 3. 打开 Office 屏蔽，验证内置 `office` 不可见，关闭后恢复。
-4. 启用 Nano Flow，在新会话预设列表选择它，确认 `run_code` 提供四个 Nano Flow 工具及 goal 工具。
+4. 打开模型响应超时，修改秒数并保存，重启后保持且宿主 provider 的 `streamIdleTimeoutMs` 生效。
+5. 在任意预设会话调用 `compaction_settings`（如 `{"thresholdRatio":0.7,"retainRatio":0.2}`）：返回已应用的压缩引擎数；后续自动压缩按新值运行；非法值报错；重启 DSH 后恢复宿主默认；宿主配置文件未被改写。
+6. 新建会话时预设选择器出现「Nano Flow」。选中后可用 `plan_bind`，其他预设中没有该工具。
+7. 在 Nano Flow 会话调用 `plan_bind`（参数为 Plan id 或目录名）：返回绑定摘要，输入框上方出现并刷新 NOTE 面板；再绑定另一个 Plan 时面板切换；新会话未绑定时面板隐藏。
+8. 移除或改错 `nnfPath` / `NNF_PATH` 且未安装 `@kxh4892636/nano-flow` 时，`plan_bind` 返回可读错误，NOTE 面板隐藏并记录警告。
+9. 确认旧的 `nano_flow_create` / `nano_flow_check` / `nano_flow_bind` / `nano_flow_dream` 工具、固定提示词与随包 skill 注入、调度开关、Plan 日志、自动轮转与旧 `/api/toolkit/nano-flow*` 路由均已移除。
 
 ## 卸载
 
@@ -323,14 +187,6 @@ pnpm --filter @kxh4892636/dsh-toolkit check
 pnpm --filter @kxh4892636/dsh-toolkit build
 ```
 
-打包用 `pnpm pack`:`prepack` 是 `vp run --no-cache build`,先跑一次完整 `build`,所以
-tarball 一定带 `dist/nano-flow/`.`pnpm pack` 的生命周期只有 `prepack` / `prepare` /
-`postpack`,**不执行 `prepublishOnly`**--把构建挂在那里的写法会让本地打包静默带上陈旧
-`dist`(缺 nano-flow 资产,装进去运行时 `resolveAssetsRoot()` 直接抛错).要禁用 `vp run`
-的缓存,flag 必须写在脚本名之前(`vp run --no-cache build`),写在后面会被转发给被调脚本.
+打包用 `pnpm pack`：`prepack` 是 `vp run --no-cache build`，先跑一次完整 `build`，所以 tarball 一定带最新 `dist/`。`pnpm pack` 的生命周期只有 `prepack` / `prepare` / `postpack`，**不执行 `prepublishOnly`**——把构建挂在那里的写法会让本地打包静默带上陈旧 `dist`。要禁用 `vp run` 的缓存，flag 必须写在脚本名之前（`vp run --no-cache build`），写在后面会被转发给被调脚本。
 
-`build` 分两步:`vp pack` 按 `vite.config.ts` 顺序产出宿主半 `dist/index.mjs` 与客户端半
-`dist/client.js`(后者通过 banner/footer 直接包成宿主模块载体的 `window.__ModuleLoader__.load`
-形态),`scripts/copy-nano-flow-assets.mjs` 将 `prompts/` 与 `skills/` 复制到 `dist/nano-flow/`.
-`react`,`react-dom` 与 UI 基座必须保持外部--它们由宿主页面提供,自带一份会拆开 hook 上下文,
-浏览器打包边界由 `src/layering.test.ts` 守住.
+`build` 一次 `vp pack` 按 `vite.config.ts` 顺序产出宿主半 `dist/index.mjs` 与客户端半 `dist/client.js`（后者通过 banner/footer 直接包成宿主模块载体的 `window.__ModuleLoader__.load` 形态）。`react`、`react-dom` 与 UI 基座必须保持外部——它们由宿主页面提供，自带一份会拆开 hook 上下文；浏览器打包边界由 `src/layering.test.ts` 守住。

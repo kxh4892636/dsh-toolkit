@@ -1,35 +1,30 @@
+import type {} from "@deepseek-ai/dsh-agent-preset-registry";
 import type {} from "@deepseek-ai/dsh-session-projection";
-import type {} from "@deepseek-ai/dsh-system-prompt";
 import type { SessionId } from "@deepseek-ai/dsh-session";
 import type { SessionPersistence } from "@deepseek-ai/dsh-session-persistence";
+import type { ToolDefinition as HostTool } from "@deepseek-ai/dsh-tools";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import z, { type default as Schema } from "@deepseek-ai/schemastery";
+import { attachCompactionPolicy } from "./compaction/policy.js";
+import { createCompactionTool } from "./compaction/tool.js";
 import { NANO_FLOW_PRESET_ID, TOOL_IDS } from "./contract.js";
 import * as routes from "./host/routes.js";
 import * as svc from "./host/services.js";
 import * as store from "./host/store.js";
 import * as tk from "./host/tools.js";
 import { createModelTimeoutTool } from "./host/model-timeout.js";
-import { attachPlanLog, type PersistenceLike } from "./nano-flow/planning/plan-log.js";
-import * as ps from "./nano-flow/planning/state.js";
 import { applyNanoFlow } from "./nano-flow/plugin.js";
-import { nanoFlowEntryUrl } from "./nano-flow/preset.js";
-import { attachRotation, type RotationSession } from "./nano-flow/rotate.js";
-import { attachSchedulingPrompt } from "./nano-flow/scheduling-prompt.js";
+import { createNanoFlowPreset, nanoFlowEntryUrl } from "./nano-flow/preset.js";
+import { createNnfBridge, type NnfBridge } from "./plan-panel/index.js";
 import { DEFAULT_EXCLUDED_DIRS, type NestedSkillOptions } from "./nested-skill/provider.js";
 import { describeError, isRecord } from "./shared/guards.js";
 export { TOOL_IDS };
 export const name = "toolkit";
 export const inject = ["skills"];
-type K =
-  | "stateFile"
-  | "nanoFlowFile"
-  | "schedulingFile"
-  | "bindingsFile"
-  | "workspace"
-  | "domainRoot";
+type K = "stateFile" | "settingsFile" | "workspace" | "nnfPath";
 export type Config = NestedSkillOptions & Partial<Record<K, string>> & { nanoFlowOnly?: boolean };
 export const Config: Schema<Config> = z.object({
   watch: z.boolean().default(true),
@@ -41,57 +36,80 @@ export const Config: Schema<Config> = z.object({
   excludedDirs: z.array(z.string()).default(DEFAULT_EXCLUDED_DIRS),
   extraRoots: z.array(z.string()).default([]),
   stateFile: z.string(),
-  nanoFlowFile: z.string(),
-  schedulingFile: z.string(),
-  bindingsFile: z.string(),
+  settingsFile: z.string(),
   workspace: z.string(),
-  domainRoot: z.string(),
+  nnfPath: z.string(),
   nanoFlowOnly: z.boolean(),
 });
-// 收集宿主存活会话 id（持久化 + 内存活跃）；无法列举或空列表返回 undefined 以免误清表。
-const aliveIds = async (ctx: Context, bf: string): Promise<ReadonlySet<string> | undefined> => {
-  const p: SessionPersistence | undefined = ctx.get("sessionPersistence");
-  if (!p) return undefined;
-  let stage = "listing sessions";
-  try {
-    const alive = new Set<string>((await p.list()).map((s) => s.header.id));
-    const ss = ctx.get("sessions");
-    stage = "checking live sessions";
-    if (ss)
-      for (const id of Object.keys(await ps.readBindings(bf)))
-        if (!alive.has(id) && ss.get(id as SessionId)) alive.add(id);
-    return alive.size > 0 ? alive : undefined;
-  } catch (e) {
-    ctx.logger.warn(`toolkit: ${stage} for binding cleanup failed: ${describeError(e)}`);
-    return undefined;
-  }
+
+type SessionLike = { readonly header?: Record<string, unknown> };
+type NotesResult = {
+  readonly snapshot: import("./contract.js").NotesSnapshot;
+  readonly etag: string;
 };
-const sub = (c: Context) => (l: (s: never, e: never) => void) =>
-  c.on("session/event", l as never, { global: true }) as () => void;
+const weakEtag = (snapshot: unknown): string =>
+  `W/"${createHash("sha1").update(JSON.stringify(snapshot)).digest("base64url")}"`;
+
+const presetOf = (ctx: Context, session: SessionLike): string | undefined => {
+  try {
+    const projections = ctx.get("sessionProjections") as
+      | { getProjections?: (s: unknown, keys: string[]) => { values?: Record<string, unknown> } }
+      | undefined;
+    const value = projections?.getProjections?.(session, ["agentPreset"])?.values?.["agentPreset"];
+    if (typeof value === "string") return value;
+  } catch {}
+  return isRecord(session.header) && typeof session.header["agentPreset"] === "string"
+    ? session.header["agentPreset"]
+    : undefined;
+};
+
+const toHostTool = (def: {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+  execute(args: unknown): Promise<string> | string;
+}): HostTool => ({
+  name: def.name,
+  description: def.description,
+  parameters: def.parameters as HostTool["parameters"],
+  output: {
+    schema: { type: "string" },
+    render: (_args: unknown, value: unknown): { type: "text"; text: string }[] => [
+      { type: "text", text: String(value) },
+    ],
+  },
+  execute: async (args: unknown): Promise<string> => def.execute(args),
+});
+
 const attachHost = (
   ctx: Context,
   cfg: Config,
-  bf: string,
   ctrl: tk.ToolkitController,
-  nf: store.NanoFlowSettingsStore,
-  scheduling: store.SessionSchedulingStore,
+  settings: store.ToolkitSettingsStore,
+  bridge: NnfBridge,
 ): void => {
   const { logger } = ctx;
-  const settings = () => nf.current();
-  const notesOf = async (sid: string): Promise<routes.NotesResult | null> => {
-    const session = ctx.get("sessions")?.get(sid as SessionId);
-    const wd = ctx.get("workingDirectory");
-    if (!cfg.workspace && session && wd?.host(session)) return null;
-    const ws = cfg.workspace || (session && (wd?.get(session) ?? session.header.cwd));
-    const b = ws ? (await ps.readBindings(bf))[sid] : undefined;
-    if (!ws || !b) return null;
-    try {
-      return await ps.readNotesSnapshot(ps.resolvePlanDirectory(b, ws), ws);
-    } catch (e) {
-      return (logger.warn(`toolkit: notes snapshot failed: ${describeError(e)}`), null);
-    }
+  const notesOf = async (sid: string): Promise<NotesResult | null> => {
+    const sessions = ctx.get("sessions") as
+      | { get?: (id: SessionId) => SessionLike | undefined }
+      | undefined;
+    const session = sessions?.get?.(sid as SessionId);
+    if (!session || presetOf(ctx, session) !== NANO_FLOW_PRESET_ID) return null;
+    const wd = ctx.get("workingDirectory") as
+      | { host?: (s: unknown) => unknown; get?: (s: unknown) => string | undefined }
+      | undefined;
+    if (!cfg.workspace && wd?.host?.(session)) return null;
+    const headerCwd =
+      isRecord(session.header) && typeof session.header["cwd"] === "string"
+        ? session.header["cwd"]
+        : undefined;
+    const ws = cfg.workspace || wd?.get?.(session) || headerCwd;
+    if (!ws) return null;
+    const res = await bridge.readPlanNotes({ sessionId: sid, workspace: ws });
+    if (!res.bound) return null;
+    return { snapshot: res.snapshot, etag: res.etag ?? weakEtag(res.snapshot) };
   };
-  const nanoFlow = { get: settings, update: (p: unknown) => nf.update(p) };
+  const toolkitSettings = { get: settings.current, update: (p: unknown) => settings.update(p) };
   ctx.inject(["connection"], (c: Context) => {
     const conn = svc.serviceOf<routes.ToolkitRouteRegistry>(c, "connection");
     if (isRecord(conn) && svc.hasMethod(conn["fetch"], "register"))
@@ -101,69 +119,49 @@ const attachHost = (
             controller: ctrl,
             connection: conn,
             logger,
-            nanoFlow,
-            scheduling: { get: scheduling.enabled, update: scheduling.set },
+            settings: toolkitSettings,
             notes: { of: notesOf },
           }),
         "toolkit: routes",
       );
   });
 };
-const attachSessionTools = (
-  ctx: Context,
-  bf: string,
-  settings: store.NanoFlowSettingsStore["current"],
-  onSettingsChange: store.NanoFlowSettingsStore["subscribe"],
-): void => {
+
+const registerPreset = (ctx: Context, cfg: Config): void => {
   const { logger } = ctx;
-  ctx.inject(
-    ["sessionController", "sessions", "tokenMeter", "sessionProjections"],
-    (c: Context) => {
-      const sessionOf = (id: string) =>
-        c.get("sessions")?.get(id as SessionId) as unknown as RotationSession | undefined;
-      c.effect(
-        () =>
-          attachRotation({
-            services: c,
-            logger,
-            presetId: NANO_FLOW_PRESET_ID,
-            settings,
-            subscribe: sub(c),
-            onSettingsChange,
-            sessionOf,
-          }),
-        "toolkit: nano-flow rotation",
-      );
-    },
-  );
-  ctx.inject(["sessionPersistence"], (c: Context) => {
-    const p = svc.serviceOf<PersistenceLike>(c, "sessionPersistence");
-    const getSessionHeader = (sid: string): Record<string, unknown> | undefined => {
-      const h = c.get("sessions")?.get(sid as SessionId)?.header;
-      return isRecord(h) ? h : undefined;
-    };
-    const stop = attachPlanLog({
-      bindingsFile: bf,
-      subscribe: sub(c),
-      logger,
-      getSessionHeader,
-      getPreset: (id: string): string | undefined => {
-        try {
-          const session = c.get("sessions")?.get(id as SessionId);
-          if (!session) return undefined;
-          const value = c.get("sessionProjections")?.getProjections(session, ["agentPreset"])
-            .values.agentPreset;
-          return typeof value === "string" ? value : undefined;
-        } catch (e) {
-          logger.warn(`toolkit: reading preset projection failed: ${describeError(e)}`);
-          return undefined;
-        }
+  ctx.inject(["agentPresets"], (c: Context) => {
+    const registration = c.agentPresets.register(
+      createNanoFlowPreset(nanoFlowEntryUrl(import.meta.url), {
+        ...(cfg.nnfPath && { nnfPath: cfg.nnfPath }),
+        ...(cfg.workspace && { workspace: cfg.workspace }),
+      }),
+    );
+    c.effect(
+      () => async () => {
+        const unregister = await registration.catch(() => undefined);
+        await unregister?.();
       },
-      ...(svc.hasMethod<PersistenceLike>(p, "open") ? { getPersistence: () => p } : {}),
-    });
-    c.effect(() => () => stop(), "toolkit: plan log");
+      "toolkit: nano-flow preset",
+    );
+    void registration.catch((e: unknown) =>
+      logger.warn(`toolkit: nano-flow preset registration failed: ${describeError(e)}`),
+    );
   });
 };
+
+const registerCompaction = (ctx: Context): void => {
+  ctx.inject(["tools"], (c: Context) => {
+    c.effect(() => {
+      const controller = attachCompactionPolicy(c);
+      const unregister = c.tools.register(toHostTool(createCompactionTool(controller)));
+      return () => {
+        unregister();
+        controller.dispose();
+      };
+    }, "toolkit: compaction");
+  });
+};
+
 // 2 路分流：nanoFlowOnly 进预设半，否则挂载宿主根插件。
 export const apply = (ctx: Context, cfg: Config = {}): void => {
   if (cfg.nanoFlowOnly === true) return applyNanoFlow(ctx, cfg);
@@ -171,48 +169,43 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
   const home = resolveDshHome();
   const io = (v: string | undefined, f: string) =>
     store.nodeTextFileIo(v || join(home, "toolkit", f));
-  const bf = cfg.bindingsFile || ps.defaultBindingsFile(home);
-  const nf = store.createNanoFlowSettingsStore(io(cfg.nanoFlowFile, "nano-flow.json"), logger);
-  const scheduling = store.createSessionSchedulingStore(
-    io(cfg.schedulingFile, "nano-flow-scheduling.json"),
-    logger,
-  );
-  attachSchedulingPrompt(ctx, (sessionId) => scheduling.enabled(sessionId));
+  const settings = store.createToolkitSettingsStore(io(cfg.settingsFile, "settings.json"), logger);
   const stateStore = store.createToolkitStateStore(io(cfg.stateFile, "state.json"));
   const tools = [
     tk.createNestedSkillTool(cfg),
     tk.createOfficeSkillsTool(),
-    tk.createNanoFlowTool({
-      entryUrl: nanoFlowEntryUrl(import.meta.url),
-      subagentThresholdRatio: () => nf.current().subagentThresholdRatio,
-      attach: (c) => attachSessionTools(c, bf, () => nf.current(), nf.subscribe),
-    }),
     createModelTimeoutTool({
-      seconds: () => nf.current().modelIdleTimeoutSec,
-      subscribe: nf.subscribe,
+      seconds: () => settings.current().modelIdleTimeoutSec,
+      subscribe: settings.subscribe,
     }),
   ];
   const ctrl = tk.createToolkitController({ ctx, logger, store: stateStore, tools });
-  const bindQ = store.createSerialQueue();
-  const facade: svc.ToolkitNanoFlowFacade = {
-    settings: () => nf.current(),
-    rebindSession: (s, d, w) =>
-      bindQ(async () => void (await ps.replaceBinding(bf, s, d, w, await aliveIds(ctx, bf)))),
+  const bridge = createNnfBridge({ ...(cfg.nnfPath && { nnfPath: cfg.nnfPath }) });
+  const facade: svc.ToolkitPlanSessionFacade = {
+    sessionLogPath: async (sessionId) => {
+      const p = svc.serviceOf<SessionPersistence>(ctx, "sessionPersistence");
+      if (!p || !svc.hasMethod<SessionPersistence>(p, "stat")) return undefined;
+      const snap = await p.stat(sessionId as SessionId);
+      return snap?.location?.path;
+    },
   };
   const provide = () => {
     try {
-      return ctx.provide(svc.NANO_FLOW_SERVICE, facade);
+      return ctx.provide(svc.PLAN_SESSION_SERVICE, facade);
     } catch (e) {
       return (
-        logger.warn(`toolkit: providing ${svc.NANO_FLOW_SERVICE} failed: ${describeError(e)}`),
+        logger.warn(`toolkit: providing ${svc.PLAN_SESSION_SERVICE} failed: ${describeError(e)}`),
         () => {}
       );
     }
   };
-  ctx.effect(provide, "toolkit: nano-flow service");
-  attachHost(ctx, cfg, bf, ctrl, nf, scheduling);
+  ctx.effect(provide, "toolkit: plan session service");
+  attachHost(ctx, cfg, ctrl, settings, bridge);
+  registerPreset(ctx, cfg);
+  registerCompaction(ctx);
   ctx.effect(() => ctrl.dispose, "toolkit: controller");
-  void Promise.all([nf.load(), scheduling.load()])
+  void settings
+    .load()
     .then(() => ctrl.initialize())
     .catch((e: unknown) => logger.warn(`toolkit: start failed: ${describeError(e)}`));
 };
