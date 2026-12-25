@@ -28,4 +28,4 @@
 
 ## 4. 创建
 
-读取 `/nano-flow-cli skill` 通过 `nnf anki` 创建 anki 牌组/卡片;
+加载 `nano-flow-cli` 技能，通过 `nnf anki` 创建 anki 牌组/卡片;

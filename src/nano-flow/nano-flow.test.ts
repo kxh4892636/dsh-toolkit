@@ -2,13 +2,15 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { Context } from "@deepseek-ai/cordis";
@@ -45,6 +47,63 @@ const makeTempDir = (prefix: string): string => {
   return dir;
 };
 
+const stripMarkdownFences = (text: string): string => {
+  const kept: string[] = [];
+  let fence: { char: string; length: number } | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (!fence) {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && !(open[1]!.startsWith("`") && open[2]!.includes("`"))) {
+        fence = { char: open[1]![0]!, length: open[1]!.length };
+        continue;
+      }
+      kept.push(line);
+      continue;
+    }
+    const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+    if (close && close[1]![0] === fence.char && close[1]!.length >= fence.length) {
+      fence = undefined;
+    }
+  }
+  return kept.join("\n");
+};
+
+const findBrokenSkillLinks = (skillsDir: string): { checked: number; broken: string[] } => {
+  const markdownFiles: string[] = [];
+  const collect = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) collect(full);
+      else if (entry.name.endsWith(".md")) markdownFiles.push(full);
+    }
+  };
+  for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name.startsWith("kxh-")) {
+      collect(join(skillsDir, entry.name));
+    }
+  }
+
+  const broken: string[] = [];
+  let checked = 0;
+  for (const file of markdownFiles) {
+    const text = stripMarkdownFences(readFileSync(file, "utf8")).replace(/`[^`\n]*`/g, "");
+    for (const match of text.matchAll(/\[[^\]]*\]\(([^)\n]+)\)/g)) {
+      let target = match[1]!.trim();
+      if (target.startsWith("<") && target.endsWith(">")) target = target.slice(1, -1);
+      target = target.split(/\s+["']/)[0]!;
+      if (/^(?:https?:|mailto:|#)/i.test(target)) continue;
+      if (/[<>]|\{\{|\$\{|\.\.\./.test(target)) continue;
+      const pathPart = decodeURIComponent(target.split(/[?#]/)[0]!);
+      if (!pathPart) continue;
+      checked++;
+      if (!existsSync(resolve(dirname(file), pathPart))) {
+        broken.push(`${relative(skillsDir, file)} -> ${target}`);
+      }
+    }
+  }
+  return { checked, broken };
+};
+
 afterEach(() => {
   vi.restoreAllMocks();
   while (tempDirs.length > 0) {
@@ -66,8 +125,12 @@ describe("runtime.ts", () => {
     expect(sysPrompt).toContain("# Nano Flow");
     expect(sysPrompt).toContain("按领域功能垂直划分子目录");
     expect(sysPrompt).toContain("不按 `reference/`、`scripts/` 做水平分层");
+    expect(sysPrompt).toContain("nano_flow_check");
     const userPrompt = readPromptAsset(realAssets, "user.md");
-    expect(userPrompt).toContain("nano_flow_check");
+    expect(userPrompt).toContain("`provider`");
+    expect(userPrompt).toContain("`model`");
+    expect(userPrompt).toContain("`reasoning_effort`");
+    expect(userPrompt).toContain("ISO 24495-1:2023 plain language");
     for (const effort of ["low", "medium", "high", "max"]) {
       expect(userPrompt).toContain(`\`${effort}\``);
     }
@@ -209,6 +272,43 @@ describe("skills.ts", () => {
       });
     },
   );
+
+  it("kxh-* skill markdown relative links resolve to existing files", () => {
+    const { checked, broken } = findBrokenSkillLinks(skillsDirAsset(resolveAssetsRoot()));
+    expect(checked).toBeGreaterThan(0);
+    expect(broken).toEqual([]);
+  });
+
+  it("skips fenced code and third-party links while reporting broken kxh-* body links", () => {
+    const skillsDir = makeTempDir("nf-skill-links-fence-");
+    const skillDir = join(skillsDir, "kxh-fixture");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, "NOTE.md"), "# Note\n", "utf8");
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      [
+        "---",
+        "name: kxh-fixture",
+        "description: Fixture skill",
+        "---",
+        "[ok](NOTE.md)",
+        "````markdown",
+        "```",
+        "[fake](missing-inside.md)",
+        "```",
+        "````",
+        "[broken](missing-outside.md)",
+      ].join("\n"),
+      "utf8",
+    );
+    const thirdParty = join(skillsDir, "third-party");
+    mkdirSync(thirdParty, { recursive: true });
+    writeFileSync(join(thirdParty, "SKILL.md"), "[ignored](missing-third-party.md)", "utf8");
+
+    const { checked, broken } = findBrokenSkillLinks(skillsDir);
+    expect(checked).toBeGreaterThan(0);
+    expect(broken).toEqual(["kxh-fixture/SKILL.md -> missing-outside.md"]);
+  });
 
   it("loads valid skills concurrently, ignores invalid entries, and permanently caches in memory", async () => {
     const skillsDir = makeTempDir("nf-skills-");

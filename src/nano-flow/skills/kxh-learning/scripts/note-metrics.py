@@ -6,11 +6,11 @@
 用法:
     python3 note-metrics.py <目录或文件>... [--detail] [--json] [--exclude <路径子串>] [--check]
 
-口径与 NOTE.md 一致:
+口径:
     - 每篇行数: 知识笔记整份 Markdown 的行数, 上限 377;
     - 每节条数: 笔记按 H2 计数;
     - 单条段落字数: 列表项去掉 Markdown 标记后的字符数;
-    - 参考值固定写在本文件，改动需同步 NOTE.md。
+    - 参考值固定写在本文件，是唯一来源。
 
 分位数用线性插值，纯统计时保留 1 位小数；--check 逐篇用未取整实值判定全部上限，任一超限返回 1。
 """
@@ -24,7 +24,7 @@ import sys
 import unicodedata
 from fractions import Fraction
 
-# NOTE.md 里的每节条数、单条段落字数分布数值；这里是唯一实现，脚本与文档要保持一致。
+# 每节条数、单条段落字数分布数值；这里是唯一来源。
 REFERENCE = {
     "section": {"mean": 3.5, "p50": 3.0, "p90": 6.0, "over8": 2.2},
     "paragraph": {"mean": 33.1, "p50": 30.0, "p90": 54.0},

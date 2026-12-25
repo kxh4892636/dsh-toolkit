@@ -63,14 +63,13 @@ description: 执行 Nano Flow 记忆维护任务时使用。按域复核 Plan �
 2. 无在办事项：note 全 `completed` 且 spec 为 `completed`。
 3. 无唯一出处：没有 note、领域文档或当前 Plan 拿它当唯一依据。
 
-动作：`git mv` 迁目录 → 修指向它的相对链接 → `nano_flow_check` → commit message 写明迁移项与理由。单次 commit 最多归档 3 个。`active` 的 Plan 等人确认迁 `reference`。第 3 条真查引用，不只读 note 状态：`archived` 是冻结态，误归档等于下架一份结论。
+动作：`git mv` 迁目录 → 修指向它的相对链接并人工校验 note 的 `## 相关` 链接（目标存在、原因非空）→ `nano_flow_check` → commit message 写明迁移项与理由。单次 commit 最多归档 3 个。`active` 的 Plan 迁移见 system 的 Plan 生命周期规则。第 3 条真查引用，不只读 note 状态：`archived` 是冻结态，误归档等于下架一份结论。
 
 ## 6. 收尾
 
-1. 跑 `nano_flow_check`，失败先修本次引入的问题，仍失败则报告、不提交。
-2. 校验 `## 相关` 链接（目标存在、原因非空）与 `GUIDE.md` 是否超过设置里的上限。
-3. 父会话做一次 `git commit`（`docs(dream): …`），成功后用 `nano_flow_dream` 的 `mark` 推进游标；失败或未提交不推进。无增量轮次没有 mark 对象，游标不动。
-4. 报告：核查了哪些域、改了什么或为什么没改、同步了哪些 `domain-*` skill、归档了哪些 Plan（没有就写没有）、未处理项与改动文件。
+1. 跑 `nano_flow_check`（覆盖领域文档的 `## 相关` 链接与 `GUIDE.md` 篇幅），失败先修本次引入的问题，仍失败则报告、不提交。
+2. 父会话做一次 `git commit`（`docs(dream): …`），成功后用 `nano_flow_dream` 的 `mark` 推进游标；失败或未提交不推进。无增量轮次没有 mark 对象，游标不动。
+3. 报告：核查了哪些域、改了什么或为什么没改、同步了哪些 `domain-*` skill、归档了哪些 Plan（没有就写没有）、未处理项与改动文件。
 
 ## 写入边界
 

@@ -7,7 +7,8 @@
 - **语料位置**：当前工作区 `.agents/domains/*/plans/{active,reference,archived}/*/log.jsonl`。
 - **行格式**：纯 v2 JSONL（`v: 2`）；`type: "session"` 为会话段头（子代理带 `parent`），`type: "event"` 为生命周期事件，`type: "turn"` 为对话轮次（含 `sessionId`、`turn`、`startedAt`、`input.{source, text, skills}`、`output.text`、`tools[]`）。仅处理 `v == 2` 的 `turn` 记录，跳过非 v2 历史记录。
 - **流式解析**：v2 记录全量无截断，单行可超 50 KB，一律用 `bash` + `python3` 流式过滤，避免用 `read` 读整份日志。
-- **切片方法**：先跑盘点脚本按人类 `turn` 数（`input.source == "human"`）与 `startedAt` 范围均分为 2–3 个互不重叠切片（按文件组或大日志行号区间切分）；增量模式只保留 `startedAt >= sinceIso` 的 `turn`。
+- **轮转注入过滤**：`input.text` 可能包含「（轮转前检查点）」或「（轮转后恢复）」标记（追加在正文末尾、`/kxh-flow` 手势行后或标记开头后混真实正文）。统计前用 `ROT_PROMPTS` 精确移除完整轮转提示词（恢复提示含 `/kxh-flow\n` 前缀），再移除残留标记本身，保留剩余真实用户文本判断人类 `turn` 与 skills 偏好；剩余为空才跳过。两个脚本使用同一 `clean_rotation` 逻辑，未知轮转变体残留需人工核对。
+- **切片方法**：先跑盘点脚本按人类 `turn` 数（`input.source == "human"` 且剥离轮转后仍有正文）与 `startedAt` 范围均分为 2–3 个互不重叠切片（按文件组或大日志行号区间切分）；增量模式只保留 `startedAt >= sinceIso` 的 `turn`。
 
 ## 脚本模板
 
@@ -15,8 +16,25 @@
 
 ```bash
 python3 - "<since_iso_or_empty>" <<'PY'
-import glob, json, sys
+import glob, json, re, sys
 from datetime import datetime, timezone
+
+ROT_PROMPTS = (
+    "（轮转前检查点）上下文已达轮转阈值，即将执行轮转。若有进行中任务请先暂停，立即把当前进度、关键上下文与下一步更新到当前 Plan 的 `spec.md` 与 note，然后结束本轮；轮转压缩完成后会自动恢复并继续执行。",
+    "/kxh-flow\n（轮转后恢复）轮转已结束。读取 `spec.md` 与 `notes_index.md`，执行 `nano_flow_check`；若轮转前有未完成的进行中任务，请继续执行。",
+    "（轮转后恢复）轮转已结束。读取 `spec.md` 与 `notes_index.md`，执行 `nano_flow_check`；若轮转前有未完成的进行中任务，请继续执行。",
+    "（轮转前检查点）更新当前 Plan 的 `spec.md` 与 note，然后结束这一轮。",
+    "（轮转前检查点）更新当前 Plan 的 `spec.md` 与 note：进度、证据、下一步，然后结束这一轮。",
+    "（轮转后恢复）读取 `spec.md` 与 `notes_index.md`，然后执行 `nano_flow_check`。",
+)
+ROT_MARKER = re.compile(r"（轮转前检查点）|（轮转后恢复）")
+
+def clean_rotation(text):
+    t = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    for p in ROT_PROMPTS:
+        t = t.replace(p, "")
+    t = ROT_MARKER.sub("", t)
+    return t.strip()
 
 def parse_ts(s):
     if not isinstance(s, str) or not s:
@@ -44,6 +62,8 @@ for path in sorted(glob.glob(".agents/domains/*/plans/*/*/log.jsonl")):
             inp = rec.get("input") or {}
             if inp.get("source") != "human":
                 continue
+            if not clean_rotation(inp.get("text")):
+                continue
             ts_dt = parse_ts(rec.get("startedAt", ""))
             if since_dt and ts_dt and ts_dt < since_dt:
                 continue
@@ -62,8 +82,25 @@ PY
 
 ```bash
 python3 - "<log.jsonl>" "<since_iso_or_empty>" <<'PY'
-import json, sys
+import json, re, sys
 from datetime import datetime, timezone
+
+ROT_PROMPTS = (
+    "（轮转前检查点）上下文已达轮转阈值，即将执行轮转。若有进行中任务请先暂停，立即把当前进度、关键上下文与下一步更新到当前 Plan 的 `spec.md` 与 note，然后结束本轮；轮转压缩完成后会自动恢复并继续执行。",
+    "/kxh-flow\n（轮转后恢复）轮转已结束。读取 `spec.md` 与 `notes_index.md`，执行 `nano_flow_check`；若轮转前有未完成的进行中任务，请继续执行。",
+    "（轮转后恢复）轮转已结束。读取 `spec.md` 与 `notes_index.md`，执行 `nano_flow_check`；若轮转前有未完成的进行中任务，请继续执行。",
+    "（轮转前检查点）更新当前 Plan 的 `spec.md` 与 note，然后结束这一轮。",
+    "（轮转前检查点）更新当前 Plan 的 `spec.md` 与 note：进度、证据、下一步，然后结束这一轮。",
+    "（轮转后恢复）读取 `spec.md` 与 `notes_index.md`，然后执行 `nano_flow_check`。",
+)
+ROT_MARKER = re.compile(r"（轮转前检查点）|（轮转后恢复）")
+
+def clean_rotation(text):
+    t = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    for p in ROT_PROMPTS:
+        t = t.replace(p, "")
+    t = ROT_MARKER.sub("", t)
+    return t.strip()
 
 def parse_ts(s):
     if not isinstance(s, str) or not s:
@@ -99,12 +136,17 @@ with open(path, encoding="utf-8", errors="ignore") as f:
         inp = rec.get("input") or {}
         if inp.get("source") != "human":
             continue
+        raw = (inp.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+        text = clean_rotation(raw)
+        if not text:
+            continue
+        rot_post = ROT_PROMPTS[1] in raw
         for name in inp.get("skills") or []:
             if isinstance(name, str) and name:
+                if rot_post and name == "kxh-flow" and "/kxh-flow" not in text:
+                    continue
                 skill_hits[name] = skill_hits.get(name, 0) + 1
-        text = (inp.get("text") or "").strip()
-        if text:
-            turns.append((idx, rec.get("turn"), ts[:10], text[:400]))
+        turns.append((idx, rec.get("turn"), ts[:10], text[:400]))
 print("SKILLS:", json.dumps(skill_hits, ensure_ascii=False))
 print("TOOLS:", json.dumps(tool_hits, ensure_ascii=False))
 print("HUMAN_TURNS:", len(turns))
