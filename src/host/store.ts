@@ -3,14 +3,14 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import * as C from "../contract.js";
 import { describeError, isRecord } from "../shared/guards.js";
-type NF = C.NanoFlowSettings;
+type NF = C.ToolkitSettings;
 export type TextFileIo = {
   read(): Promise<string | undefined>;
   write(text: string): Promise<void>;
 };
 export type ToolkitStateDoc = { version: number; tools: Record<string, boolean> };
-export class InvalidNanoFlowSettingsError extends Error {
-  override name = "InvalidNanoFlowSettingsError";
+export class InvalidToolkitSettingsError extends Error {
+  override name = "InvalidToolkitSettingsError";
 }
 const isMissing = (e: unknown): boolean => isRecord(e) && e["code"] === "ENOENT";
 // 原子写文本：惰性 mkdir + 临时文件 rename，避免并发半截写。
@@ -81,30 +81,25 @@ export const createToolkitStateStore = (io: TextFileIo) => {
 };
 export type ToolkitStateStore = ReturnType<typeof createToolkitStateStore>;
 const parseSettings = (raw: unknown, base: NF): NF => {
-  if (!isRecord(raw)) throw new InvalidNanoFlowSettingsError("设置必须是对象");
+  if (!isRecord(raw)) throw new InvalidToolkitSettingsError("设置必须是对象");
   const out: Record<string, unknown> = { ...base };
-  for (const k of C.NANO_FLOW_SETTING_KEYS) {
+  for (const k of C.TOOLKIT_SETTING_KEYS) {
     const v = raw[k];
     if (v === undefined) continue;
-    const ratio = k === "rotateAt" || k === "subagentThresholdRatio";
-    const min = k === "subagentThresholdRatio" ? C.SUBAGENT_RETAIN_RATIO : 0;
-    if (
-      typeof v !== "number" ||
-      (ratio ? !Number.isFinite(v) || v <= min || v > 1 : !Number.isInteger(v) || v <= 0)
-    )
-      throw new InvalidNanoFlowSettingsError(
-        `${ratio ? `${k} 必须落在 (${min}, 1]` : `${k} 必须是正整数`}，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
+    if (typeof v !== "number" || !Number.isInteger(v) || v <= 0)
+      throw new InvalidToolkitSettingsError(
+        `${k} 必须是正整数，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
       );
     if (k === "modelIdleTimeoutSec" && v > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
-      throw new InvalidNanoFlowSettingsError(
+      throw new InvalidToolkitSettingsError(
         `modelIdleTimeoutSec 不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}，实际为 ${v}`,
       );
     out[k] = v;
   }
   return out as unknown as NF;
 };
-export const createNanoFlowSettingsStore = (io: TextFileIo, logger: { warn(m: string): void }) => {
-  const s = createFileStore<NF>(io, C.DEFAULT_NANO_FLOW_SETTINGS);
+export const createToolkitSettingsStore = (io: TextFileIo, logger: { warn(m: string): void }) => {
+  const s = createFileStore<NF>(io, C.DEFAULT_TOOLKIT_SETTINGS);
   const listeners = new Set<() => void>();
   const notify = (): void => {
     for (const listener of Array.from(listeners)) listener();
@@ -121,7 +116,7 @@ export const createNanoFlowSettingsStore = (io: TextFileIo, logger: { warn(m: st
           const r: unknown = JSON.parse(text);
           return parseSettings(isRecord(r) && r["version"] === 1 ? r : {}, cur);
         } catch (e) {
-          return (logger.warn(`nano-flow: ${stage}，使用默认值: ${describeError(e)}`), cur);
+          return (logger.warn(`toolkit: ${stage}，使用默认值: ${describeError(e)}`), cur);
         }
       }),
     update: (p: unknown): Promise<NF> =>
@@ -142,46 +137,4 @@ export const createNanoFlowSettingsStore = (io: TextFileIo, logger: { warn(m: st
     },
   };
 };
-export type NanoFlowSettingsStore = ReturnType<typeof createNanoFlowSettingsStore>;
-
-type SchedulingModes = ReadonlyMap<string, boolean>;
-
-export const createSessionSchedulingStore = (io: TextFileIo, logger: { warn(m: string): void }) => {
-  const s = createFileStore<SchedulingModes>(io, new Map(), (m) => new Map(m));
-  return {
-    enabled: (sessionId: string): boolean => s.get().get(sessionId) ?? true,
-    load: (): Promise<SchedulingModes> =>
-      s.exec(async (cur) => {
-        let stage = "读取调度模式失败";
-        try {
-          const text = await io.read();
-          if (!text?.trim()) return cur;
-          stage = "调度模式无效";
-          const raw: unknown = JSON.parse(text);
-          const sessions = isRecord(raw) ? raw["sessions"] : undefined;
-          if (!isRecord(raw) || raw["version"] !== 1 || !isRecord(sessions))
-            throw new Error("调度模式必须是 version 1 对象");
-          const next = new Map<string, boolean>();
-          for (const [id, on] of Object.entries(sessions)) {
-            if (id && typeof on === "boolean") next.set(id, on);
-          }
-          return next;
-        } catch (e) {
-          return (logger.warn(`nano-flow: ${stage}，使用默认值: ${describeError(e)}`), cur);
-        }
-      }),
-    set: (sessionId: string, schedulingMode: boolean): Promise<boolean> =>
-      s
-        .save(
-          (cur) => {
-            const next = new Map(cur);
-            next.set(sessionId, schedulingMode);
-            return next;
-          },
-          (v) => ({ version: 1, sessions: Object.fromEntries(v) }),
-        )
-        .then(() => schedulingMode),
-  };
-};
-
-export type SessionSchedulingStore = ReturnType<typeof createSessionSchedulingStore>;
+export type ToolkitSettingsStore = ReturnType<typeof createToolkitSettingsStore>;

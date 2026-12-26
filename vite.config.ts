@@ -15,17 +15,6 @@ const CLIENT_BANNER = [
 
 const CLIENT_FOOTER = ["    return module.exports;", "  },", "});"].join("\n");
 
-const VENDOR_SKILL_IGNORES = [
-  "src/nano-flow/skills/diagram-design/**",
-  "src/nano-flow/skills/hallmark/**",
-  "src/nano-flow/skills/in-your-own-words/**",
-  "src/nano-flow/skills/ponytail*/**",
-  "src/nano-flow/skills/reframe/**",
-  "src/nano-flow/skills/sharpen/**",
-  "src/nano-flow/skills/show-me/**",
-  "src/nano-flow/skills/writing-for-agents/**",
-];
-
 /** 宿主半与客户端半走两份 pack 配置：单次 `vp pack` 按顺序构建两者并直出 dist/client.js。 */
 export default defineConfig({
   pack: [
@@ -60,14 +49,10 @@ export default defineConfig({
     },
   ],
   lint: {
-    ignorePatterns: VENDOR_SKILL_IGNORES,
     options: {
       typeAware: true,
       typeCheck: true,
     },
-  },
-  fmt: {
-    ignorePatterns: VENDOR_SKILL_IGNORES,
   },
   test: {
     alias: {
@@ -84,7 +69,6 @@ export default defineConfig({
         "src/**/test-support.ts",
         "src/client/test-primitives.ts",
         "src/**/*.d.ts",
-        "src/nano-flow/skills/**",
       ],
       thresholds: {
         statements: 80,

@@ -4,7 +4,7 @@ import * as C from "../contract.js";
 import { fetchNotesSnapshot } from "./api.js";
 type Status = C.PanelNoteStatus;
 type Snap = C.NotesSnapshot | null | undefined;
-const MS = C.NANO_FLOW_NOTES_REFRESH_MS;
+const MS = C.PLAN_NOTES_REFRESH_MS;
 const ORDER: readonly Status[] = ["in_progress", "blocked", "pending"];
 const LABEL: Record<Status, string> = { in_progress: "进行中", blocked: "阻塞", pending: "待处理" };
 const EMPTY = (

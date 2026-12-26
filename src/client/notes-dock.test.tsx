@@ -70,7 +70,7 @@ describe("client/notes-dock", () => {
 
     const panel = await screen.findByTestId("nano-flow-notes-panel");
     expect(panel).toBeTruthy();
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("api/toolkit/nano-flow/notes?sessionId=session-1");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("api/toolkit/plan-notes?sessionId=session-1");
     expect(screen.getByText("1 进行中 · 1 阻塞 · 1 待处理")).toBeTruthy();
     expect(screen.getByText("001-进行中任务")).toBeTruthy();
     const titles = [...panel.querySelectorAll("li [title]")].map((el) => el.getAttribute("title"));

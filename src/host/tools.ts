@@ -1,8 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type * as DshSkill from "@deepseek-ai/dsh-skill";
-import type { AgentPresetRegistry } from "@deepseek-ai/dsh-agent-preset-registry";
-import { NANO_FLOW_PRESET_ID, TOOL_IDS, type ToolkitToolInfo } from "../contract.js";
-import { createNanoFlowPreset } from "../nano-flow/preset.js";
+import { TOOL_IDS, type ToolkitToolInfo } from "../contract.js";
 import * as Nested from "../nested-skill/provider.js";
 import { describeError, isRecord } from "../shared/guards.js";
 import { hasMethod, serviceOf } from "./services.js";
@@ -165,63 +163,3 @@ export const createOfficeSkillsTool = (): ToolkitTool => ({
     "开启后屏蔽宿主内置的 office 技能（provider dsh-office）：目录里不再列出，skill 也加载不到。",
   apply: (ctx) => installSkillMask(ctx, isDshOfficeSkill),
 });
-export const createNanoFlowTool = (options: {
-  readonly entryUrl: string;
-  subagentThresholdRatio?(): number;
-  attach?(ctx: Context): void;
-}): ToolkitTool => {
-  let registry: AgentPresetRegistry | undefined;
-  let failure: string | undefined;
-  return {
-    id: TOOL_IDS.nanoFlow,
-    title: "Nano Flow 预设",
-    defaultEnabled: false,
-    description: "启用 Nano Flow 预设、四个 PTC 工具、随包 skill、自动轮转与 Plan 轨迹日志。",
-    async health(): Promise<Health> {
-      if (failure) return { status: "failed", error: failure };
-      if (!registry) return { status: "starting" };
-      try {
-        // list() 可能等待宿主装配完成，只在 HTTP 查询时调用。
-        const preset = (await registry.list()).find((p) => p.id === NANO_FLOW_PRESET_ID);
-        const error = preset ? preset.broken : "Nano Flow 预设未注册";
-        return error ? { status: "failed", error } : { status: "active" };
-      } catch (e) {
-        return { status: "failed", error: describeError(e) };
-      }
-    },
-    apply(ctx) {
-      let stopped = false;
-      failure = undefined;
-      const scope = ctx.inject(["agentPresets"], async (c: Context) => {
-        failure = undefined;
-        let active = true;
-        const reg = c.agentPresets;
-        try {
-          const def = createNanoFlowPreset(options.entryUrl, options.subagentThresholdRatio?.());
-          const registration = reg.register(def);
-          c.effect(
-            () => async () => {
-              active = false;
-              registry = undefined;
-              const unregister = await registration.catch(() => undefined);
-              await unregister?.();
-            },
-            "toolkit: nano-flow preset",
-          );
-          await registration;
-          if (stopped || !active) return;
-          options.attach?.(c);
-          registry = reg;
-        } catch (e) {
-          if (stopped || !active) return;
-          failure = describeError(e);
-          ctx.logger.warn(`toolkit: nano-flow preset registration failed: ${failure}`);
-        }
-      });
-      return async (): Promise<void> => {
-        stopped = true;
-        await scope.dispose();
-      };
-    },
-  };
-};
