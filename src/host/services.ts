@@ -1,8 +1,10 @@
+import type { NanoFlowSettings } from "../contract.js";
 import { isRecord } from "../shared/guards.js";
 
-export const PLAN_SESSION_SERVICE = "toolkitPlanSession";
-export interface ToolkitPlanSessionFacade {
-  sessionLogPath(sessionId: string): Promise<string | undefined>;
+export const NANO_FLOW_SERVICE = "toolkitNanoFlow";
+export interface ToolkitNanoFlowFacade {
+  settings(): NanoFlowSettings;
+  rebindSession(sessionId: string, planId: string, workspace: string): Promise<void>;
 }
 export const serviceOf = <T>(ctx: { get(key: string): unknown }, key: string): T | undefined => {
   try {
