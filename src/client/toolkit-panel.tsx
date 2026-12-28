@@ -14,7 +14,7 @@ const errOf = api.describeHostError;
 type NumericSettingKey = keyof C.NanoFlowSettings;
 type Fields = readonly [NumericSettingKey, string, string][];
 const NANO_FIELDS: Fields =
-  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:DREAM 块:KB|rotateAt:轮转阈值:比例|subagentThresholdRatio:子代理压缩阈值:比例"
+  "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:DREAM 块:KB"
     .split("|")
     .map((s) => s.split(":") as [NumericSettingKey, string, string]);
 const TIMEOUT_FIELDS: Fields = [["modelIdleTimeoutSec", "模型无数据超时", "秒"]];
@@ -40,14 +40,12 @@ const parsePatch = (
     const n = raw ? Number(raw) : Number.NaN;
     if (!Number.isFinite(n)) return { error: label + " 必须是数字" };
     const sc = u === "KB" ? 1024 : 1;
-    if (k === "subagentThresholdRatio" && (n <= C.SUBAGENT_RETAIN_RATIO || n > 1))
-      return { error: `${label}必须大于 ${C.SUBAGENT_RETAIN_RATIO} 且不超过 1` };
     if (k === "modelIdleTimeoutSec") {
       if (!/^\d+$/u.test(raw) || n < 1) return { error: `${label}必须是正整数秒` };
       if (n > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
         return { error: `${label}不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}` };
     }
-    patch[k] = u === "比例" ? n : Math.round(n * sc);
+    patch[k] = Math.round(n * sc);
   }
   return { patch };
 };
@@ -120,11 +118,11 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
           </div>
         ))}
       </div>
-      <p className="dshtk-row-hint">
-        {fields.some(([k]) => k === "modelIdleTimeoutSec")
-          ? `连续无数据达到设定秒数时，宿主会中断请求并按策略重试。可填 1 至 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC} 的整数。`
-          : `子代理压缩阈值须大于 ${C.SUBAGENT_RETAIN_RATIO} 且不超过 1，保存后重启 DSH 生效。`}
-      </p>
+      {fields.some(([k]) => k === "modelIdleTimeoutSec") && (
+        <p className="dshtk-row-hint">
+          {`连续无数据达到设定秒数时，宿主会中断请求并按策略重试。可填 1 至 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC} 的整数。`}
+        </p>
+      )}
       <div className="dshtk-actions">
         {onClose && (
           <Btn variant="ghost" type="button" onClick={onClose}>

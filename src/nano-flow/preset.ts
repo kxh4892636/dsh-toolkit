@@ -1,10 +1,6 @@
 import type { PresetDefinition } from "@deepseek-ai/dsh-agent-preset-registry";
 
-import {
-  DEFAULT_NANO_FLOW_SETTINGS,
-  NANO_FLOW_PRESET_ID,
-  SUBAGENT_RETAIN_RATIO,
-} from "../contract.js";
+import { NANO_FLOW_PRESET_ID } from "../contract.js";
 
 export { NANO_FLOW_PRESET_ID };
 
@@ -25,10 +21,7 @@ const group = (
 export const nanoFlowEntryUrl = (moduleUrl: string): string =>
   new URL("./index.mjs", moduleUrl).href;
 
-export const createNanoFlowPreset = (
-  entryUrl: string,
-  thresholdRatio: number = DEFAULT_NANO_FLOW_SETTINGS.subagentThresholdRatio,
-): PresetDefinition => {
+export const createNanoFlowPreset = (entryUrl: string): PresetDefinition => {
   const isWin = process.platform === "win32";
   return {
     id: NANO_FLOW_PRESET_ID,
@@ -54,12 +47,8 @@ export const createNanoFlowPreset = (
       dsh("tool-schedule"),
       dsh("command-goal"),
       dsh("tool-goal"),
-      // auto: false 关掉自动压缩；子代理在 pre-step 使用注册时的阈值；不挂 dsh-command-compact 不暴露 /compact，由轮转经 serviceFor 取用。
-      group("compaction", { compaction: true }, [
-        dsh("compaction-basic", {
-          config: { auto: false, thresholdRatio, retainRatio: SUBAGENT_RETAIN_RATIO },
-        }),
-      ]),
+      // 原生自动压缩与 /compact 均交给 DSH 自带实现；工具包不管理任何压缩策略或阈值。
+      group("compaction", { compaction: true }, [dsh("compaction-basic"), dsh("command-compact")]),
       { id: "nano-flow", name: entryUrl, config: { nanoFlowOnly: true } },
       group("delegation", { workflowEngine: true }, [
         dsh("tool-subagent-control"),

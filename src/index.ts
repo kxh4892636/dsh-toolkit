@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import z, { type default as Schema } from "@deepseek-ai/schemastery";
-import { NANO_FLOW_PRESET_ID, TOOL_IDS } from "./contract.js";
+import { TOOL_IDS } from "./contract.js";
 import * as routes from "./host/routes.js";
 import * as svc from "./host/services.js";
 import * as store from "./host/store.js";
@@ -16,7 +16,6 @@ import { attachPlanLog, type PersistenceLike } from "./nano-flow/planning/plan-l
 import * as ps from "./nano-flow/planning/state.js";
 import { applyNanoFlow } from "./nano-flow/plugin.js";
 import { nanoFlowEntryUrl } from "./nano-flow/preset.js";
-import { attachRotation, type RotationSession } from "./nano-flow/rotate.js";
 import { attachSchedulingPrompt } from "./nano-flow/scheduling-prompt.js";
 import { DEFAULT_EXCLUDED_DIRS, type NestedSkillOptions } from "./nested-skill/provider.js";
 import { describeError, isRecord } from "./shared/guards.js";
@@ -109,33 +108,8 @@ const attachHost = (
       );
   });
 };
-const attachSessionTools = (
-  ctx: Context,
-  bf: string,
-  settings: store.NanoFlowSettingsStore["current"],
-  onSettingsChange: store.NanoFlowSettingsStore["subscribe"],
-): void => {
+const attachSessionTools = (ctx: Context, bf: string): void => {
   const { logger } = ctx;
-  ctx.inject(
-    ["sessionController", "sessions", "tokenMeter", "sessionProjections"],
-    (c: Context) => {
-      const sessionOf = (id: string) =>
-        c.get("sessions")?.get(id as SessionId) as unknown as RotationSession | undefined;
-      c.effect(
-        () =>
-          attachRotation({
-            services: c,
-            logger,
-            presetId: NANO_FLOW_PRESET_ID,
-            settings,
-            subscribe: sub(c),
-            onSettingsChange,
-            sessionOf,
-          }),
-        "toolkit: nano-flow rotation",
-      );
-    },
-  );
   ctx.inject(["sessionPersistence"], (c: Context) => {
     const p = svc.serviceOf<PersistenceLike>(c, "sessionPersistence");
     const getSessionHeader = (sid: string): Record<string, unknown> | undefined => {
@@ -184,8 +158,7 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
     tk.createOfficeSkillsTool(),
     tk.createNanoFlowTool({
       entryUrl: nanoFlowEntryUrl(import.meta.url),
-      subagentThresholdRatio: () => nf.current().subagentThresholdRatio,
-      attach: (c) => attachSessionTools(c, bf, () => nf.current(), nf.subscribe),
+      attach: (c) => attachSessionTools(c, bf),
     }),
     createModelTimeoutTool({
       seconds: () => nf.current().modelIdleTimeoutSec,

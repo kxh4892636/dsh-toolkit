@@ -5,12 +5,12 @@
 
 当前工具:
 
-| 工具 id         | 名称                      | 默认 | 作用                                                                                        |
-| --------------- | ------------------------- | ---- | ------------------------------------------------------------------------------------------- |
-| `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`(内建一层形态之外)                                  |
-| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office 技能(provider `dsh-office`)                                           |
-| `nano-flow`     | Nano Flow 预设            | 关   | 在预设选择器注册「Nano Flow」预设(固定提示词、工具、随包 skill、Note 面板、Plan 日志与轮转) |
-| `model-timeout` | 模型响应超时              | 关   | 模型请求连续无数据达到设定秒数时主动中断，由宿主按重试策略重试（默认 60 秒）                |
+| 工具 id         | 名称                      | 默认 | 作用                                                                                            |
+| --------------- | ------------------------- | ---- | ----------------------------------------------------------------------------------------------- |
+| `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`(内建一层形态之外)                                      |
+| `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office 技能(provider `dsh-office`)                                               |
+| `nano-flow`     | Nano Flow 预设            | 关   | 在预设选择器注册「Nano Flow」预设(固定提示词、工具、随包 skill、Note 面板、Plan 日志与原生压缩) |
+| `model-timeout` | 模型响应超时              | 关   | 模型请求连续无数据达到设定秒数时主动中断，由宿主按重试策略重试（默认 60 秒）                    |
 
 打开 `nano-flow` 开关后预设选择器里才会出现"Nano Flow",只有选中它的会话才挂载 Nano Flow 的提示词,工具与 skill.
 
@@ -70,11 +70,11 @@ DSH 的 `@deepseek-ai/dsh-skill-office` 以 `dsh-office` 提供内置 `office`�
 `ctx.agentPresets.register()` 把预设注册进 roster,关闭时注销.预设行挂载的也是本包的
 唯一入口 `dist/index.mjs`,靠 `config.nanoFlowOnly: true` 只走预设内的那一半.预设的 standing mount 在独立
 作用域里注册,所以**开关就是预设是否出现**:打开后预设选择器里才有"Nano Flow",选中它的
-会话才有提示词,工具与 skill.预设通过 `@deepseek-ai/dsh-tool-registry-ptc` 设置根工具。模型通过 `run_code` 内的 `tools` SDK 调用四个 Nano Flow 工具。宿主需要提供 PTC 运行时。关闭开关会同时卸载轮转和 Plan 日志监听。
+会话才有提示词,工具与 skill.预设通过 `@deepseek-ai/dsh-tool-registry-ptc` 设置根工具。模型通过 `run_code` 内的 `tools` SDK 调用四个 Nano Flow 工具。宿主需要提供 PTC 运行时。关闭开关会同时卸载 Plan 日志监听。预设仅声明式保留宿主原生压缩组（`dsh-compaction-basic` 不传 config、`dsh-command-compact`）；工具包不管理任何压缩策略或阈值。
 
 Nano Flow 从会话本地工作目录向上查找 `.agents/nano-flow.json` 标记。找不到标记时，使用最近的已有 Plan 或领域布局，均没有时使用起始目录。新工作区可在根目录放内容为 `{}` 的标记，让子目录中的会话共用同一批 Plan。指定远程主机后，跳过本地 DREAM 块和笔记读取，并拒绝四个工具调用。管理员显式指定 `workspace` 时使用该本地路径。
 
-打开 `nano-flow` 后，点击开关旁的「Nano Flow 设置」箭头，可调整 9 项文档限制、主会话轮转阈值和子代理压缩阈值。
+打开 `nano-flow` 后，点击开关旁的「Nano Flow 设置」箭头，可调整 9 项文档限制。工具包不管理任何压缩策略或阈值，压缩完全由宿主原生压缩的默认行为决定。
 
 挂载后会话里多出六样东西:
 
@@ -186,57 +186,19 @@ inspect(await tools.nano_flow_check({}));
   name 与文件名不一致时对齐并联动 `related_noted`、非 blocked 的 note 去掉 `reason`、
   多行头字段折成单行、域下缺 `questions/` 时建目录。
 
-**上限与轮转**
+**上限与压缩**
 
-- 所有数字在 **开关旁的下拉设置面板**维护（持久化到 `$DSH_HOME/toolkit/nano-flow.json`）：
+- 可视化设置面板只维护 9 项文档上限与 `modelIdleTimeoutSec`（后者在独立的「模型响应超时设置」中），数值持久化到 `$DSH_HOME/toolkit/nano-flow.json`，配置文件不含压缩字段：
   spec / note / CONTEXT / question / ADR / workflow / DREAM 块体积（`guideMaxBytes` 默认 21 KiB）、description 字数、
-  单个 active Plan 的 note 数、主会话轮转阈值和子代理压缩阈值。体积字段在面板里以 **KB** 输入
+  单个 active Plan 的 note 数。体积字段在面板里以 **KB** 输入
   （1 KB = 1024 字节，存储仍是字节）。ADR 数量与追踪 Note 行数不限制。上限只由面板与
   `nano_flow_check` 生效，不再向提示词注入「篇幅限制」块。
-- 子代理压缩阈值默认 0.4，须大于保留比例 0.13 且不超过 1。保存后重启 DSH，预设注册时读取新值。实际触发点还受模型输出预留与安全余量限制。
+- 工具包不管理任何压缩策略或阈值：`$DSH_HOME/toolkit/nano-flow.json` 不保存压缩阈值，面板也没有压缩设置；预设仅声明式保留 `@deepseek-ai/dsh-compaction-basic`（不传 config，使用官方全部默认，包括默认 `auto: true`）与 `@deepseek-ai/dsh-command-compact`（提供 `/compact`）。
 - 用户或已有定时任务可授权运行 `dream` 随包技能。默认游标保存在 `$DSH_HOME/toolkit/nano-flow-dream.json`，v3 按 Plan UUID 和会话记录 `lastTurn`。只读取 v2 轨迹，游标只进不退。
   领域文档与入口在 `.agents/skills/domain-*` 就地维护。工作区通用经验只改 DREAM 块，保留块外人工规则。页面间互链写在文末 `## 相关` 段（`- [链接](相对.md) — 原因`）。
-- 主会话使用 `@deepseek-ai/dsh-compaction-basic` 的 `auto: false`，不挂 `/compact` 命令。达到轮转阈值（默认 0.55）后由轮转流程调用 `compactNow(agent, signal)`。子代理独立在 `agent/pre-step` 时调用 `compactIfNeeded` 检查压力，不执行主会话检查点与恢复流程。
-- 轮转挂在**宿主半**并监听压力：订阅 `sessionProjections.onChanged` 的 `contextPressure` 更新，
-  只处理主会话（非 subagent、`delegationDepth` 为 0）、实际组合预设为 `nano-flow`、有活体 agent
-  且具备 `compaction.compactNow` 的会话。组合预设优先取 `composedPreset(agent.ctx)`，取不到再扫
-  日志里最后一条 `agent-preset/selected` / header。压力优先取投影的 `projectedTokens`，缺失时取
-  `pressureTokens`（再缺时退回 `tokenMeter.contextPressure`），达到 `rotateAt × contextWindow`
-  即越线登记，**不再等用户发下一条消息**。挂载后先扫描一次当前 live sessions；面板保存设置触发订阅，
-  复查全部 live sessions（调低阈值立即生效）。阈值与默认值仍在工具栏面板维护，无手动轮转命令。
-  agent 或预设暂时不匹配时不写锁存，后续仍高压的事件可再次尝试；只有确定缺压缩服务时按高压期去重告警一次。
-- 越线后的流程（同一会话、同一活体 agent，日志不换）：
-  1. 立即为会话登记 `pending` 并锁存；不强行取消正在执行的工具或流式输出。若 `agent.status === "running"`
-     且宿主 `inbox.nextTurn` 为空（turn 执行中且无预存排队消息），直接经包装前的真实 `prompt` 以 `mode: "steer"`
-     注入前置检查点提示词（告知即将执行轮转，暂停当前任务、更新 `spec.md` 与 note 后结束本轮），在下一 step
-     边界介入并等当前 turn 正常 `turn/end`（10 分钟超时；若 `steer` 落盘前原 turn 已结束则改等新 turn）；
-     若此时已空闲、宿主 `inbox.nextTurn` 已有预存消息或未暴露 `status`，先等 `agent.whenIdle()` 让已有队列自然跑完，
-     再以 `mode: "queue"` 注入检查点 turn 并等其结束；
-  2. 等 agent 空闲后 `compactNow(agent, signal)`：引擎内部自己 `sessions.flush`，写
-     `compaction/start|summary|end` 与一条 `compact-checkpoint` 替换消息；手动路径只保留最后一个
-     surface 节点，其余全部摘要化；
-  3. 再以 `mode: "queue"` 注入后置恢复提示词（告知轮转已结束，读取 `spec.md` 与 `notes_index.md`，
-     执行 `nano_flow_check`，并继续执行轮转前未完成的任务；开头独立一行附 `/kxh-flow` 手势，由宿主
-     在恢复轮注入 kxh-flow 技能正文）；宿主准入（`accepted`）即完成本轮轮转收尾，
-     不阻塞续跑 turn 期间的再次压力越线与二次轮转；
-  4. 按 FIFO 放行轮转期间暂存的同会话用户 queue 请求（排在后置恢复之后）。自动路径没有原始用户请求要补投。
-     注入都换新 `requestId`、直接走原 `prompt`，不再进暂存闸门，也不改写用户原文。
-- 暂存规则：从登记起到达的同会话 `queue` 请求在轮转收尾前保持未决，**不提前回 `accepted`**。调用方
-  `AbortSignal` 在入队前与等待中都生效：已中止直接拒绝；等待中取消会移出 FIFO 并拒绝原 Promise，之后
-  不再投递。轮转收尾用各调用者原来的 receiver 身份与原信号调用真实 `prompt` 交给宿主准入，以宿主
-  成功/失败/拒绝结果结算各自的原 Promise；宿主拒绝会原样拒绝调用方并 `warn`。`steer` 不暂存，其他会话、
-  子 agent 与后台 job 不受影响。这些消息不承担触发或压力判断；轮转前已经进入宿主 inbox 的消息会先
-  自然跑完，再由轮转接管。
-- 防重入：确认目标后登记 `pending` 并按存活会话对象写入高水位锁存（`WeakSet`，不设淘汰容量）；轮转期间
-  即使压缩把压力降下来也不提前解锁。收尾时读当前压力：仍高就保持该会话锁存，低于阈值才清理；之后要观测到
-  回落到阈值以下，下一次越线才会再触发。这样压缩无效时不会每条消息/每个事件反复注入，其他会话也不会挤掉它。
-- 失败策略：检查点拒绝、异常结束（`aborted`/`error`/`blocked`）或超时只 `warn`、清理残留未消费的检查点消息并中止
-  本次轮转（不压缩、不误发后置恢复）；压缩异常只 `warn` 并继续投递
-  后置恢复（让已暂停的任务恢复继续）；后置恢复拒绝只 `warn`，收尾均按接收顺序结算暂存
-  请求。等待空闲超时或关闭开关时停止后续注入，并按接收顺序把仍有效的暂存请求交宿主准入；已交给宿主
-  执行的维护轮无法撤回。缺 `sessionController`、`sessionProjections.onChanged`、token 读数或 `subscribe` 时整段不挂载。
-- 轮转不写在预设行里：预设行读不到 `ctx.agent`（cordis 对服务属性做 inject 守卫），而根插件
-  又不能声明 `agent` 依赖（根上下文里没有 agent），因此由宿主半通过 `ctx.inject(["sessionController", "sessions", "tokenMeter", "sessionProjections"])` 挂载，异常统一走 `ctx.logger.warn`。
+- 主会话与子代理都直接使用上述 `dsh-compaction-basic` 原生自动压缩（官方默认策略与阈值，不单独设置 `retainRatio` 或阈值）；插件不再监听压力、不再手写 `agent/pre-step` 的 `compactIfNeeded`，也不再有轮转检查点/恢复流程；压缩沿用同一会话，日志保留 `compaction/start|summary|end` 与 `compact-checkpoint` 替换消息。
+- Plan `log.jsonl` 仍记录 compaction 事件：`plan-log` 订阅会话事件，把 `compaction/end`、`compaction/summary`
+  落成 `kind: "compaction"` 的 `v: 2` event，按 `compactionId` 幂等。
 - `src/nano-flow/documents/` 是唯一校验与索引生成实现，`nano_flow_check` 在进程内直接调用
   `checkWorkspace` 并读取当前设置（`runtime.limits()`），不再拉起子进程脚本。
 
@@ -253,13 +215,12 @@ inspect(await tools.nano_flow_check({}));
    `prompts/user.md`（UI 以 context 卡片显示，不显示为用户消息），后续每轮再追加一次。
 3. 换一个预设：上述提示词、工具与 skill 全部消失。
 4. 在空工作区创建领域、Plan 和 note。核对 `domain-shop/SKILL.md`、`CONTEXT.md`、独立 Plan 的 `spec.md` 和 UUID、`notes_index.md`。从嵌套目录按 UUID 绑定并校验，检查生成的索引。
-5. 打开 toolkit 面板的"Nano Flow 设置"，改一个上限并保存；重启后值保持，下一次 check 生效。
-6. 把轮转阈值调到很低（如 0.05）并正常对话：压力在 turn 执行过程中越线即自动登记，通过 `steer` 在下一 step
-   边界介入执行「轮转前检查点（更新 spec 与 note 并结束本轮）」，随后日志多出 `compaction/start|summary|end`
-   与一条 `compact-checkpoint` 替换消息，再以 `queue` 注入「轮转后恢复（轮转已结束、读回 spec 与 `notes_index.md`
-   并执行 `nano_flow_check` 后继续执行未完成任务）」，
-   最后才放行登记后新到的排队消息；会话 id 不变、GUI 历史仍在，下一条请求的 `usage.totalTokens` 回落；
-   轮转前起的子 agent 与后台 job 仍存活。
+5. 打开 toolkit 面板的"Nano Flow 设置"，确认只列出 9 项文档上限（不显示任何压缩设置/阈值），改一个上限并保存；重启后值保持，下一次 check 生效。
+6. 核对原生压缩：在 nano-flow 会话中执行 `/compact`（由同组 `dsh-command-compact` 提供），确认日志出现
+   `compaction/start|summary|end` 与一条 `compact-checkpoint` 替换消息、会话 id 不变、GUI 历史仍在，
+   下一条请求的 `usage.totalTokens` 回落，且 Plan `log.jsonl` 追加 `kind: "compaction"` 事件。
+   再让会话自然达到宿主默认压缩条件，确认 `dsh-compaction-basic` 原生自动压缩在主会话与子代理上生效，
+   使用官方默认策略；工具包不管理压缩策略或阈值，也没有对应设置项或配置文件字段。
 7. 把一条 note 置 `blocked` 但不写 `reason`：`nano_flow_check` 报"缺少 reason"；补上后通过，
    spec 的状态与 `## 追踪 Note` 自动更新。
 8. 在 nano-flow 会话里改一条未完成 note 的 `status`：输入框上方的 Note 面板默认展开、5s 内更新；
@@ -314,7 +275,7 @@ inspect(await tools.nano_flow_check({}));
 
 ## 宿主要求和验证
 
-插件面向 DSH `0.3.0-rc.1`，声明 `engines.dsh` 为 `^0.3.0-rc.1`。客户端直接使用该版本的官方类型。
+插件面向 DSH `0.4.0-rc.1`，声明 `engines.dsh` 为 `^0.4.0-rc.1`。客户端直接使用该版本的官方类型。
 
 1. 在侧边栏打开 toolkit。`enabled` 表示保存的开关，`status` 表示 `disabled`、`starting`、`active` 或 `failed`。预设装配失败时查看 `error`。
 2. 在本地工作区启用嵌套技能，验证新会话可发现多层目录中的技能。指定远程执行主机时不扫描本地目录。

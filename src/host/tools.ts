@@ -167,7 +167,6 @@ export const createOfficeSkillsTool = (): ToolkitTool => ({
 });
 export const createNanoFlowTool = (options: {
   readonly entryUrl: string;
-  subagentThresholdRatio?(): number;
   attach?(ctx: Context): void;
 }): ToolkitTool => {
   let registry: AgentPresetRegistry | undefined;
@@ -176,7 +175,7 @@ export const createNanoFlowTool = (options: {
     id: TOOL_IDS.nanoFlow,
     title: "Nano Flow 预设",
     defaultEnabled: false,
-    description: "启用 Nano Flow 预设、四个 PTC 工具、随包 skill、自动轮转与 Plan 轨迹日志。",
+    description: "启用 Nano Flow 预设、四个 PTC 工具、随包 skill、原生自动压缩与 Plan 轨迹日志。",
     async health(): Promise<Health> {
       if (failure) return { status: "failed", error: failure };
       if (!registry) return { status: "starting" };
@@ -197,7 +196,7 @@ export const createNanoFlowTool = (options: {
         let active = true;
         const reg = c.agentPresets;
         try {
-          const def = createNanoFlowPreset(options.entryUrl, options.subagentThresholdRatio?.());
+          const def = createNanoFlowPreset(options.entryUrl);
           const registration = reg.register(def);
           c.effect(
             () => async () => {

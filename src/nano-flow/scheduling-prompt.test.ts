@@ -26,11 +26,11 @@ const memoryIo = (): TextFileIo & { text: string | undefined } => {
 const setupPrompt = async () => {
   const ctx = new Context();
   new SystemPrompt(ctx, {
-    includeHarnessIdentity: false,
-    includeRuntimeContext: true,
+    includeHarnessIdentity: { get: () => false },
+    includeRuntimeContext: { get: () => true },
     personaPrefix: { get: () => "" },
     personaSuffix: { get: () => "" },
-    toolOrder: undefined,
+    toolOrder: { get: () => undefined },
   } as unknown as ConstructorParameters<typeof SystemPrompt>[1]);
   // 单测只验证按会话的上下文瀑布；不启动会话投影，仅提供空已提交段。
   (ctx.systemPrompt as unknown as { admission: { stateOf: () => { sections: [] } } }).admission = {

@@ -184,7 +184,7 @@ describe("src/index", () => {
     expect(h.routes.size).toBe(0);
   });
 
-  it("根插件完整挂载：服务提供、路由、轮转、plan-log、工具启动与清理卸载", async () => {
+  it("根插件完整挂载：服务提供、路由、原生压缩、plan-log、工具启动与清理卸载", async () => {
     const root = await makeTempDir("dsh-tk-idx-");
     const stateFile = join(root, "state.json");
     const nanoFlowFile = join(root, "nano-flow.json");
@@ -199,8 +199,6 @@ describe("src/index", () => {
       JSON.stringify({
         version: 1,
         specMaxBytes: 16384,
-        rotateAt: 0.6,
-        subagentThresholdRatio: 0.57,
       }),
       "utf8",
     );
@@ -222,9 +220,6 @@ describe("src/index", () => {
       accepted: true,
     }));
     const sessionController = { prompt: origPrompt };
-    const tokenMeter = {
-      contextPressure: vi.fn(() => ({ pressureTokens: 10, contextWindow: 1000 })),
-    };
     const projectionUnwatch = vi.fn();
     const sessionProjections = {
       getProjections: vi.fn(() => ({ values: {} })),
@@ -246,7 +241,6 @@ describe("src/index", () => {
       services: {
         skills: skillsSvc,
         sessionController,
-        tokenMeter,
         sessionProjections,
         sessions,
         sessionPersistence,
@@ -275,15 +269,14 @@ describe("src/index", () => {
     const facade = h.provided.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade;
     expect(facade).toBeDefined();
     expect(facade.settings().specMaxBytes).toBe(16384);
-    expect(facade.settings().rotateAt).toBe(0.6);
 
     // 通过 POST /api/toolkit/nano-flow 更新后 facade.settings() 同步反映
     const postRes = await h.callRoute(C.TOOLKIT_NANO_FLOW_PATH, {
       method: "POST",
-      body: JSON.stringify({ patch: { rotateAt: 0.7 } }),
+      body: JSON.stringify({ patch: { specMaxBytes: 32768 } }),
     });
     expect(postRes.status).toBe(200);
-    expect(facade.settings().rotateAt).toBe(0.7);
+    expect(facade.settings().specMaxBytes).toBe(32768);
 
     expect(h.eventListeners.get("system-prompt/assemble")).toHaveLength(1);
 
@@ -292,7 +285,7 @@ describe("src/index", () => {
       method: "POST",
       body: JSON.stringify({ id: TOOL_IDS.nanoFlow, enabled: true }),
     });
-    await vi.waitFor(() => expect(sessionController.prompt).not.toBe(origPrompt));
+    await vi.waitFor(() => expect(h.registerPreset).toHaveBeenCalledOnce());
     expect(h.registerPreset).toHaveBeenCalledWith(
       expect.objectContaining({
         plugins: expect.arrayContaining([
@@ -300,25 +293,24 @@ describe("src/index", () => {
             id: "compaction",
             config: [
               expect.objectContaining({
-                config: { auto: false, thresholdRatio: 0.57, retainRatio: 0.13 },
+                id: "compaction-basic",
+                name: "@deepseek-ai/dsh-compaction-basic",
               }),
+              expect.objectContaining({ id: "command-compact" }),
             ],
           }),
         ]),
       }),
     );
-    // 轮转已包住 sessionController.prompt，触发一次调用验证 sessionOf 正常委托
-    expect(sessionController.prompt).not.toBe(origPrompt);
-    await sessionController.prompt({ mode: "queue", sessionId: "live-1" } as never);
-    expect(sessions.get).toHaveBeenCalledWith("live-1");
-    expect(origPrompt).toHaveBeenCalledTimes(1);
-    expect(sessionProjections.onChanged).toHaveBeenCalledTimes(1);
+    // 不再接管压力事件或包装会话 prompt，原生压缩由预设负责
+    expect(sessionController.prompt).toBe(origPrompt);
+    expect(sessionProjections.onChanged).not.toHaveBeenCalled();
 
-    // 清理卸载：恢复 skills、恢复 prompt、释放路由与 service
+    // 清理卸载：恢复 skills、释放路由与 service
     h.disposeAll();
     expect(provideDisposer).toHaveBeenCalledTimes(1);
     expect(sessionController.prompt).toBe(origPrompt);
-    expect(projectionUnwatch).toHaveBeenCalledTimes(1);
+    expect(projectionUnwatch).not.toHaveBeenCalled();
     expect(skillsSvc.get).toBe(origGet);
     for (const u of h.routeUnregs) expect(u).toHaveBeenCalledTimes(1);
   });
@@ -329,7 +321,7 @@ describe("src/index", () => {
     const schedulingFile = join(root, "nano-flow-scheduling.json");
     await writeFile(
       nanoFlowFile,
-      JSON.stringify({ version: 1, rotateAt: 0.6, schedulingMode: true }),
+      JSON.stringify({ version: 1, specMaxBytes: 16384, schedulingMode: true }),
       "utf8",
     );
     const h = createMockContext();
@@ -342,7 +334,7 @@ describe("src/index", () => {
       includeUserRoots: false,
     });
     const facade = h.provided.get(NANO_FLOW_SERVICE) as ToolkitNanoFlowFacade;
-    await vi.waitFor(() => expect(facade.settings().rotateAt).toBe(0.6));
+    await vi.waitFor(() => expect(facade.settings().specMaxBytes).toBe(16384));
     expect("schedulingMode" in facade.settings()).toBe(false);
 
     type Assembly = { contexts: { name: string; text: string; interpolate: boolean }[] };

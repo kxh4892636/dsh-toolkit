@@ -63,6 +63,18 @@ const sampleTools = (nanoFlowEnabled = false): C.ToolkitToolInfo[] => [
   },
 ];
 
+const DOC_LIMIT_DEFAULTS = {
+  specMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.specMaxBytes,
+  noteMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.noteMaxBytes,
+  noteDescriptionMaxChars: C.DEFAULT_NANO_FLOW_SETTINGS.noteDescriptionMaxChars,
+  planMaxNotes: C.DEFAULT_NANO_FLOW_SETTINGS.planMaxNotes,
+  contextMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.contextMaxBytes,
+  questionMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.questionMaxBytes,
+  adrMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.adrMaxBytes,
+  workflowMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.workflowMaxBytes,
+  guideMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.guideMaxBytes,
+} as const;
+
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
@@ -159,10 +171,10 @@ describe("client/api", () => {
     await expect(fetchNanoFlowSettings()).rejects.toThrow("unexpected nano-flow settings payload");
 
     fetchMock.mockResolvedValueOnce(jsonRes({ settings: C.DEFAULT_NANO_FLOW_SETTINGS }));
-    await updateNanoFlowSettings({ rotateAt: 0.6 });
+    await updateNanoFlowSettings({ specMaxBytes: 2048 });
     expect(fetchMock).toHaveBeenLastCalledWith("api/toolkit/nano-flow", {
       method: "POST",
-      body: JSON.stringify({ patch: { rotateAt: 0.6 } }),
+      body: JSON.stringify({ patch: { specMaxBytes: 2048 } }),
       headers: { "content-type": "application/json" },
     });
 
@@ -481,9 +493,13 @@ describe("client/toolkit-panel", () => {
   });
 
   it("取消丢弃默认值草稿，两组交替保存和重置只提交本组字段", async () => {
-    const { modelIdleTimeoutSec, ...nanoDefaults } = C.DEFAULT_NANO_FLOW_SETTINGS;
-    const nano = { ...nanoDefaults, rotateAt: 0.72, planMaxNotes: 50 };
-    let settings = { ...nano, modelIdleTimeoutSec: 90 };
+    const { modelIdleTimeoutSec } = C.DEFAULT_NANO_FLOW_SETTINGS;
+    const nano = { ...DOC_LIMIT_DEFAULTS, planMaxNotes: 50 };
+    let settings: C.NanoFlowSettings = {
+      ...C.DEFAULT_NANO_FLOW_SETTINGS,
+      ...nano,
+      modelIdleTimeoutSec: 90,
+    };
     const patches: Partial<C.NanoFlowSettings>[] = [];
     const fetchMock = vi.fn<typeof fetch>((url, init) => {
       if (url === "api/toolkit/state")
@@ -507,7 +523,7 @@ describe("client/toolkit-panel", () => {
 
     for (const [gear, label, original, reset] of [
       [modelGear, "模型无数据超时 秒", "90", "60"],
-      [nanoGear, "轮转阈值 比例", "0.72", "0.55"],
+      [nanoGear, "Plan note 数 条", "50", "89"],
     ] as const) {
       fireEvent.click(gear);
       const input = (await screen.findByLabelText(label)) as HTMLInputElement;
@@ -529,27 +545,27 @@ describe("client/toolkit-panel", () => {
     fireEvent.change(timeout, { target: { value: "1" } });
     await save();
     fireEvent.click(nanoGear);
-    const rotate = await screen.findByLabelText<HTMLInputElement>("轮转阈值 比例");
-    expect(rotate.value).toBe("0.72");
-    fireEvent.change(rotate, { target: { value: "0.68" } });
+    const planNotes = await screen.findByLabelText<HTMLInputElement>("Plan note 数 条");
+    expect(planNotes.value).toBe("50");
+    fireEvent.change(planNotes, { target: { value: "40" } });
     await save();
     fireEvent.click(modelGear);
     expect((await screen.findByLabelText<HTMLInputElement>("模型无数据超时 秒")).value).toBe("1");
     fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
     await save();
     fireEvent.click(nanoGear);
-    expect((await screen.findByLabelText<HTMLInputElement>("轮转阈值 比例")).value).toBe("0.68");
+    expect((await screen.findByLabelText<HTMLInputElement>("Plan note 数 条")).value).toBe("40");
     fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
     await save();
     expect(patches).toStrictEqual([
       { modelIdleTimeoutSec: 1 },
-      { ...nano, rotateAt: 0.68 },
+      { ...nano, planMaxNotes: 40 },
       { modelIdleTimeoutSec },
-      nanoDefaults,
+      DOC_LIMIT_DEFAULTS,
     ]);
   });
 
-  it("NanoFlowSettingsForm: 11 项参数 KB 换算、单字段复位、整组默认、非法拦截、保存与错误", async () => {
+  it("NanoFlowSettingsForm: 9 项文档上限参数 KB 换算、单字段复位、整组默认、非法拦截、保存与错误", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
@@ -566,8 +582,6 @@ describe("client/toolkit-panel", () => {
     const initial: C.NanoFlowSettings = {
       ...C.DEFAULT_NANO_FLOW_SETTINGS,
       specMaxBytes: 1536, // 1.5 KB
-      rotateAt: 0.65,
-      subagentThresholdRatio: 0.52,
     };
     const saveGate = deferred<Response>();
     let saveCalls = 0;
@@ -576,22 +590,18 @@ describe("client/toolkit-panel", () => {
       if (init?.method === "GET") return Promise.resolve(jsonRes({ settings: initial }));
       saveCalls += 1;
       if (saveCalls === 1) return saveGate.promise;
-      return Promise.resolve(jsonRes({ message: "rotateAt out of range" }, 400));
+      return Promise.resolve(jsonRes({ message: "specMaxBytes out of range" }, 400));
     });
 
     const onClose = vi.fn();
     render(<NanoFlowSettingsForm onClose={onClose} />);
 
     const specInput = (await screen.findByLabelText("spec.md KB")) as HTMLInputElement;
-    const rotateInput = screen.getByLabelText("轮转阈值 比例") as HTMLInputElement;
     expect(specInput.value).toBe("1.5");
-    expect(rotateInput.value).toBe("0.65");
-    const threshold = screen.getByLabelText("子代理压缩阈值 比例") as HTMLInputElement;
-    expect(threshold.value).toBe("0.52");
     expect(screen.getByLabelText("DREAM 块 KB")).toBeTruthy();
     expect(screen.queryByLabelText("模型无数据超时 秒")).toBeNull();
-    expect(screen.getAllByRole("textbox")).toHaveLength(11);
-    expect(screen.getByText(/保存后重启 DSH/)).toBeTruthy();
+    expect(screen.getAllByRole("textbox")).toHaveLength(9);
+    expect(screen.queryByText(/保存后重启 DSH/)).toBeNull();
     expect(screen.queryByText(/连续无数据/)).toBeNull();
 
     // 单字段复位：将 spec.md 改为 50 后点击其恢复默认按钮 -> 回到 34
@@ -600,15 +610,9 @@ describe("client/toolkit-panel", () => {
     fireEvent.click(screen.getByTitle("恢复默认：spec.md"));
     expect(specInput.value).toBe("34");
 
-    // 整组恢复默认：rotateAt 也回到 0.55
+    // 整组恢复默认：全部文档上限回到默认值
     fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
-    expect(rotateInput.value).toBe("0.55");
-    expect(threshold.value).toBe("0.4");
-    fireEvent.change(threshold, { target: { value: "0.13" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(screen.getByText("子代理压缩阈值必须大于 0.13 且不超过 1")).toBeTruthy();
-    expect(saveCalls).toBe(0);
-    fireEvent.change(threshold, { target: { value: "0.375" } });
+    expect(specInput.value).toBe("34");
 
     // 非法输入拦截：非数字与空串均在前端拦截，不发 POST
     fireEvent.change(specInput, { target: { value: "not-a-num" } });
@@ -621,9 +625,8 @@ describe("client/toolkit-panel", () => {
     expect(screen.getByText("spec.md 必须是数字")).toBeTruthy();
     expect(saveCalls).toBe(0);
 
-    // 合法保存：验证 KB * 1024 取整与 rotateAt 浮点透传，并验证保存中状态
+    // 合法保存：验证 KB * 1024 取整、只提交文档上限字段并验证保存中状态
     fireEvent.change(specInput, { target: { value: "2.5" } });
-    fireEvent.change(rotateInput, { target: { value: "0.7" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(screen.getByRole("button", { name: "保存中…" })).toBeTruthy();
     expect(saveCalls).toBe(1);
@@ -633,23 +636,25 @@ describe("client/toolkit-panel", () => {
     const lastBody = JSON.parse(rawBody as string) as {
       patch: Partial<C.NanoFlowSettings>;
     };
-    expect(lastBody.patch.specMaxBytes).toBe(2560);
-    expect(lastBody.patch.rotateAt).toBe(0.7);
-    expect(lastBody.patch.subagentThresholdRatio).toBe(0.375);
+    expect(lastBody.patch).toStrictEqual({ ...DOC_LIMIT_DEFAULTS, specMaxBytes: 2560 });
     expect(lastBody.patch).not.toHaveProperty("modelIdleTimeoutSec");
 
     saveGate.resolve(
-      jsonRes({ settings: { ...C.DEFAULT_NANO_FLOW_SETTINGS, specMaxBytes: 2560, rotateAt: 0.7 } }),
+      jsonRes({
+        settings: {
+          ...C.DEFAULT_NANO_FLOW_SETTINGS,
+          specMaxBytes: 2560,
+        },
+      }),
     );
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "保存" })).toBeTruthy();
       expect(screen.queryByText("spec.md 必须是数字")).toBeNull();
     });
-
     // 服务端拒绝保存时显示错误提示
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => {
-      expect(screen.getByText("操作失败：rotateAt out of range")).toBeTruthy();
+      expect(screen.getByText("操作失败：specMaxBytes out of range")).toBeTruthy();
     });
 
     // 取消按钮触发 onClose

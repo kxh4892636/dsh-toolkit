@@ -256,12 +256,9 @@ describe("host/store", () => {
     io.text = JSON.stringify({
       version: 1,
       specMaxBytes: 4096,
-      rotateAt: 1,
     });
     const loaded = await store.load();
     expect(loaded.specMaxBytes).toBe(4096);
-    expect(loaded.rotateAt).toBe(1);
-    expect(loaded.subagentThresholdRatio).toBe(0.4);
     expect(loaded.noteMaxBytes).toBe(C.DEFAULT_NANO_FLOW_SETTINGS.noteMaxBytes);
 
     // 损坏 JSON 回落当前值并告警
@@ -271,9 +268,9 @@ describe("host/store", () => {
     expect(warnings.at(-1)).toContain("设置无效");
 
     // 合法 JSON 但包含非法字段值回落当前值并告警
-    io.text = JSON.stringify({ version: 1, rotateAt: 1.5 });
+    io.text = JSON.stringify({ version: 1, specMaxBytes: 1.5 });
     expect(await store.load()).toEqual(loaded);
-    expect(warnings.at(-1)).toContain("rotateAt 必须落在 (0, 1]");
+    expect(warnings.at(-1)).toContain("specMaxBytes 必须是正整数");
 
     // 旧版全局 schedulingMode 被忽略，不会载入全局设置
     io.text = JSON.stringify({ version: 1, schedulingMode: true });
@@ -302,9 +299,7 @@ describe("host/store", () => {
 
     // update：全部 10 个正整数键校验（含 0 / 负 / 小数 / string / symbol）
     expect(C.NANO_FLOW_SETTING_KEYS).not.toContain("schedulingMode");
-    const intKeys = C.NANO_FLOW_SETTING_KEYS.filter(
-      (k) => k !== "rotateAt" && k !== "subagentThresholdRatio",
-    );
+    const intKeys = C.NANO_FLOW_SETTING_KEYS;
     expect(intKeys).toHaveLength(10);
     for (const k of intKeys) {
       await expect(store.update({ [k]: 0 })).rejects.toThrow(InvalidNanoFlowSettingsError);
@@ -318,16 +313,7 @@ describe("host/store", () => {
       store.update({ modelIdleTimeoutSec: C.MAX_MODEL_IDLE_TIMEOUT_SEC + 1 }),
     ).rejects.toThrow(InvalidNanoFlowSettingsError);
 
-    // update：rotateAt 边界 (0, 1]
-    for (const bad of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
-      await expect(store.update({ rotateAt: bad })).rejects.toThrow(InvalidNanoFlowSettingsError);
-    }
-    for (const bad of [0.12, 0.13, 1.01, Number.NaN, "0.4"]) {
-      await expect(store.update({ subagentThresholdRatio: bad })).rejects.toThrow(
-        InvalidNanoFlowSettingsError,
-      );
-    }
-    // update：全部 12 项合法写入并带 version: 1 落盘，undefined 键保留旧值
+    // update：全部 10 项合法写入并带 version: 1 落盘，undefined 键保留旧值
     const fullPatch: C.NanoFlowSettings = {
       specMaxBytes: 1000,
       noteMaxBytes: 2000,
@@ -338,8 +324,6 @@ describe("host/store", () => {
       adrMaxBytes: 5000,
       workflowMaxBytes: 6000,
       guideMaxBytes: 7000,
-      rotateAt: 0.75,
-      subagentThresholdRatio: 1,
       modelIdleTimeoutSec: 60,
     };
     const updated = await store.update({ ...fullPatch, ignoredExtra: 999 });
@@ -347,16 +331,18 @@ describe("host/store", () => {
     expect(JSON.parse(io.text!)).toEqual({ version: 1, ...fullPatch });
 
     const notified: number[] = [];
-    const stop = store.subscribe(() => notified.push(store.current().rotateAt));
-    const partial = await store.update({ specMaxBytes: undefined, rotateAt: 0.01 });
+    const stop = store.subscribe(() => notified.push(store.current().noteMaxBytes));
+    const partial = await store.update({ specMaxBytes: undefined, noteMaxBytes: 1234 });
     expect(partial.specMaxBytes).toBe(1000);
-    expect(partial.rotateAt).toBe(0.01);
-    expect(notified).toEqual([0.01]);
-    await expect(store.update({ rotateAt: 99 })).rejects.toThrow(InvalidNanoFlowSettingsError);
-    expect(notified).toEqual([0.01]);
+    expect(partial.noteMaxBytes).toBe(1234);
+    expect(notified).toEqual([1234]);
+    await expect(store.update({ noteMaxBytes: 99.5 })).rejects.toThrow(
+      InvalidNanoFlowSettingsError,
+    );
+    expect(notified).toEqual([1234]);
     stop();
-    await store.update({ rotateAt: 0.02 });
-    expect(notified).toEqual([0.01]);
+    await store.update({ noteMaxBytes: 2345 });
+    expect(notified).toEqual([1234]);
 
     const err = new InvalidNanoFlowSettingsError("bad");
     expect(err.name).toBe("InvalidNanoFlowSettingsError");
@@ -974,10 +960,10 @@ describe("host/routes", () => {
 
   it("覆盖 nano-flow GET/POST 的 200 / 400 / invalid-settings / 500 路径", async () => {
     const updateNanoFlow = vi.fn(async (patch: unknown) => {
-      if (isRecord(patch) && patch["rotateAt"] === 99)
-        throw new InvalidNanoFlowSettingsError("rotateAt 必须落在 (0, 1]");
+      if (isRecord(patch) && patch["specMaxBytes"] === 99)
+        throw new InvalidNanoFlowSettingsError("specMaxBytes 必须是正整数");
       if (isRecord(patch) && patch["boom"]) throw new Error("write fail");
-      return { ...C.DEFAULT_NANO_FLOW_SETTINGS, rotateAt: 0.7 };
+      return { ...C.DEFAULT_NANO_FLOW_SETTINGS, specMaxBytes: 1024 };
     });
     const { call, warnings } = setupRoutes({ updateNanoFlow });
 
@@ -989,10 +975,10 @@ describe("host/routes", () => {
     // POST 正常
     const resOk = await call(C.TOOLKIT_NANO_FLOW_PATH, {
       method: "POST",
-      body: JSON.stringify({ patch: { rotateAt: 0.7 } }),
+      body: JSON.stringify({ patch: { specMaxBytes: 1024 } }),
     });
     expect(resOk.status).toBe(200);
-    expect(((await resOk.json()) as C.NanoFlowSettingsResponse).settings.rotateAt).toBe(0.7);
+    expect(((await resOk.json()) as C.NanoFlowSettingsResponse).settings.specMaxBytes).toBe(1024);
 
     // POST 非法 JSON / 缺 patch -> 400
     expect(
@@ -1004,7 +990,7 @@ describe("host/routes", () => {
     // POST InvalidNanoFlowSettingsError -> 400 invalid-settings
     const resBad = await call(C.TOOLKIT_NANO_FLOW_PATH, {
       method: "POST",
-      body: JSON.stringify({ patch: { rotateAt: 99 } }),
+      body: JSON.stringify({ patch: { specMaxBytes: 99 } }),
     });
     expect(resBad.status).toBe(400);
     expect(((await resBad.json()) as C.ToolkitErrorBody).error).toBe("invalid-settings");
