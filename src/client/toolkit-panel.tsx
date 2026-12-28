@@ -17,7 +17,6 @@ const NANO_FIELDS: Fields =
   "specMaxBytes:spec.md:KB|noteMaxBytes:单条 note:KB|noteDescriptionMaxChars:描述字数:字|planMaxNotes:Plan note 数:条|contextMaxBytes:CONTEXT.md:KB|questionMaxBytes:单个 question:KB|adrMaxBytes:单个 ADR:KB|workflowMaxBytes:单个 workflow:KB|guideMaxBytes:DREAM 块:KB|subagentThresholdRatio:子代理压缩阈值:比例"
     .split("|")
     .map((s) => s.split(":") as [NumericSettingKey, string, string]);
-const TIMEOUT_FIELDS: Fields = [["modelIdleTimeoutSec", "模型无数据超时", "秒"]];
 type Draft = Partial<Record<NumericSettingKey, string>>;
 type PanelSt = {
   tools: readonly C.ToolkitToolInfo[];
@@ -27,41 +26,32 @@ type PanelSt = {
   pending: ReadonlySet<string>;
 };
 const fmt = (v: number, u: string): string => (u === "KB" ? KB_FMT.format(v / 1024) : String(v));
-const toDraft = (s: C.NanoFlowSettings, fields: Fields): Draft =>
-  Object.fromEntries(fields.map(([k, , u]) => [k, fmt(s[k] ?? DEF[k], u)]));
-const parsePatch = (
-  d: Draft,
-  fields: Fields,
-): { patch: Partial<C.NanoFlowSettings> } | { error: string } => {
+const toDraft = (s: C.NanoFlowSettings): Draft =>
+  Object.fromEntries(NANO_FIELDS.map(([k, , u]) => [k, fmt(s[k] ?? DEF[k], u)]));
+const parsePatch = (d: Draft): { patch: Partial<C.NanoFlowSettings> } | { error: string } => {
   const patch: Partial<Record<NumericSettingKey, number>> = {};
-  for (const [k, label, u] of fields) {
+  for (const [k, label, u] of NANO_FIELDS) {
     const value = d[k] ?? "";
-    const raw = k === "modelIdleTimeoutSec" ? value.trim() : value.replace(/[, ]/gu, "");
+    const raw = value.replace(/[, ]/gu, "");
     const n = raw ? Number(raw) : Number.NaN;
     if (!Number.isFinite(n)) return { error: label + " 必须是数字" };
     const sc = u === "KB" ? 1024 : 1;
     if (k === "subagentThresholdRatio" && (n <= 0 || n > 1))
       return { error: `${label}必须大于 0 且不超过 1` };
-    if (k === "modelIdleTimeoutSec") {
-      if (!/^\d+$/u.test(raw) || n < 1) return { error: `${label}必须是正整数秒` };
-      if (n > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
-        return { error: `${label}不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}` };
-    }
     patch[k] = u === "比例" ? n : Math.round(n * sc);
   }
   return { patch };
 };
 interface SettingsFormProps {
-  readonly fields?: Fields;
   readonly onClose?: () => void;
 }
 export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
   props: SettingsFormProps,
 ): ReactElement => {
-  const { fields = NANO_FIELDS, onClose } = props;
+  const { onClose } = props;
   const [st, setSt] = useState({
     status: "loading",
-    draft: toDraft(DEF, fields),
+    draft: toDraft(DEF),
     err: "",
     saving: false,
   });
@@ -72,13 +62,13 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
   useEffect(() => {
     const ctrl = new AbortController();
     void api.fetchNanoFlowSettings(ctrl.signal).then(
-      (n) => !ctrl.signal.aborted && set({ draft: toDraft(n, fields), status: "" }),
+      (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), status: "" }),
       (r: unknown) => !ctrl.signal.aborted && set({ status: errOf(r) }),
     );
     return () => (ctrl.abort(), saveCtrl.current?.abort());
-  }, [fields]);
+  }, []);
   const save = (): void => {
-    const parsed = parsePatch(st.draft, fields);
+    const parsed = parsePatch(st.draft);
     if ("error" in parsed) return set({ err: parsed.error });
     saveCtrl.current?.abort();
     const ctrl = (saveCtrl.current = new AbortController());
@@ -86,19 +76,19 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
     void api
       .updateNanoFlowSettings(parsed.patch, ctrl.signal)
       .then(
-        (n) => !ctrl.signal.aborted && set({ draft: toDraft(n, fields), err: "" }),
+        (n) => !ctrl.signal.aborted && set({ draft: toDraft(n), err: "" }),
         (r: unknown) => !ctrl.signal.aborted && set({ err: errOf(r) }),
       )
       .finally(() => !ctrl.signal.aborted && set({ saving: false }));
   };
   if (st.status === "loading") return <p className="dshtk-row-hint">正在读取设置…</p>;
   if (st.status) return <p className="dshtk-notice">{st.status}</p>;
-  const reset = (): void => set({ draft: toDraft(DEF, fields) });
+  const reset = (): void => set({ draft: toDraft(DEF) });
   return (
     <div className="dshtk-settings">
       {st.err && <p className="dshtk-notice">{st.err}</p>}
       <div className="dshtk-field-grid">
-        {fields.map(([k, label, u]) => (
+        {NANO_FIELDS.map(([k, label, u]) => (
           <div key={k} className="dshtk-field">
             <span className="dshtk-field-label">{`${label}（${UNIT[u] ?? u}）`}</span>
             <span className="dshtk-field-control">
@@ -120,11 +110,7 @@ export const NanoFlowSettingsForm: React.FC<SettingsFormProps> = (
           </div>
         ))}
       </div>
-      <p className="dshtk-row-hint">
-        {fields.some(([k]) => k === "modelIdleTimeoutSec")
-          ? `连续无数据达到设定秒数时，宿主会中断请求并按策略重试。可填 1 至 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC} 的整数。`
-          : `子代理压缩阈值须大于 0 且不超过 1，保存后自动应用于新会话。`}
-      </p>
+      <p className="dshtk-row-hint">子代理压缩阈值须大于 0 且不超过 1，保存后自动应用于新会话。</p>
       <div className="dshtk-actions">
         {onClose && (
           <Btn variant="ghost" type="button" onClick={onClose}>
@@ -155,8 +141,8 @@ const renderTool = (
   onOpen: () => void,
 ): ReactElement => {
   const isNano = t.id === C.TOOL_IDS.nanoFlow;
-  const show = (isNano || t.id === C.TOOL_IDS.modelTimeout) && t.enabled;
-  const settingsLabel = isNano ? "Nano Flow 设置" : "模型响应超时设置";
+  const show = isNano && t.enabled;
+  const settingsLabel = "Nano Flow 设置";
   const cfg = {
     variant: "ghost" as const,
     size: "sm" as const,
@@ -188,12 +174,8 @@ const renderTool = (
         {t.error && ` · ${t.error}`}
       </div>
       {show && open && (
-        <div
-          className="dshtk-settings-popover"
-          role="group"
-          aria-label={isNano ? "Nano Flow 上限" : "模型响应超时设置"}
-        >
-          <NanoFlowSettingsForm fields={isNano ? NANO_FIELDS : TIMEOUT_FIELDS} onClose={onOpen} />
+        <div className="dshtk-settings-popover" role="group" aria-label="Nano Flow 上限">
+          <NanoFlowSettingsForm onClose={onOpen} />
         </div>
       )}
     </li>

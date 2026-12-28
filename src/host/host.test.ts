@@ -308,7 +308,7 @@ describe("host/store", () => {
     // update：正整数键校验（含 0 / 负 / 小数 / string / symbol），阈值单独按比例校验
     expect(C.NANO_FLOW_SETTING_KEYS).not.toContain("schedulingMode");
     const intKeys = C.NANO_FLOW_SETTING_KEYS.filter((k) => k !== "subagentThresholdRatio");
-    expect(intKeys).toHaveLength(10);
+    expect(intKeys).toHaveLength(9);
     for (const k of intKeys) {
       await expect(store.update({ [k]: 0 })).rejects.toThrow(InvalidNanoFlowSettingsError);
       await expect(store.update({ [k]: -5 })).rejects.toThrow(InvalidNanoFlowSettingsError);
@@ -317,16 +317,13 @@ describe("host/store", () => {
     }
     // 覆盖 JSON.stringify(v) 为 undefined 时回落 typeof v 的分支
     await expect(store.update({ specMaxBytes: Symbol("x") })).rejects.toThrow("实际为 symbol");
-    await expect(
-      store.update({ modelIdleTimeoutSec: C.MAX_MODEL_IDLE_TIMEOUT_SEC + 1 }),
-    ).rejects.toThrow(InvalidNanoFlowSettingsError);
     for (const bad of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
       await expect(store.update({ subagentThresholdRatio: bad })).rejects.toThrow(
         "subagentThresholdRatio 必须落在 (0, 1]",
       );
     }
 
-    // update：全部 11 项合法写入并带 version: 1 落盘，undefined 键保留旧值
+    // update：全部 10 项合法写入并带 version: 1 落盘，undefined 键保留旧值
     const fullPatch: C.NanoFlowSettings = {
       specMaxBytes: 1000,
       noteMaxBytes: 2000,
@@ -338,7 +335,6 @@ describe("host/store", () => {
       workflowMaxBytes: 6000,
       guideMaxBytes: 7000,
       subagentThresholdRatio: 1,
-      modelIdleTimeoutSec: 60,
     };
     const updated = await store.update({ ...fullPatch, ignoredExtra: 999 });
     expect(updated).toEqual(fullPatch);

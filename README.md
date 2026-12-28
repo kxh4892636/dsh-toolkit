@@ -10,13 +10,10 @@
 | `nested-skill`  | 嵌套 skill 发现           | 关   | 在 `.agents` 树内任意深度发现 `SKILL.md`(内建一层形态之外)                                      |
 | `office-skills` | 移除 dsh 自带 office 技能 | 关   | 屏蔽宿主内置的 office 技能(provider `dsh-office`)                                               |
 | `nano-flow`     | Nano Flow 预设            | 关   | 在预设选择器注册「Nano Flow」预设(固定提示词、工具、随包 skill、Note 面板、Plan 日志与原生压缩) |
-| `model-timeout` | 模型响应超时              | 关   | 模型请求连续无数据达到设定秒数时主动中断，由宿主按重试策略重试（默认 60 秒）                    |
 
 打开 `nano-flow` 开关后预设选择器里才会出现"Nano Flow",只有选中它的会话才挂载 Nano Flow 的提示词,工具与 skill.
 
-打开 `model-timeout` 后，在「模型响应超时设置」中填写「模型无数据超时（秒）」，范围为 1 到 2147483 的整数，默认 60 秒。插件通过宿主 `settings` 服务将秒数换算成毫秒，写入根级及各 provider 的 `streamIdleTimeoutMs`。关闭时恢复用户原值或取消覆盖。重试沿用宿主 `dsh-llm-retry` 的 provider 重试策略。
-
-「模型响应超时设置」和「Nano Flow 设置」一次只能展开一个。保存只更新当前面板的字段，单项和整组恢复默认只改草稿，取消或切换面板会丢弃未保存的修改。已有配置继续生效；Nano Flow 压缩阈值保存后会重新注册预设，新会话生效，已有会话保持旧值。
+「Nano Flow 设置」保存只更新当前面板的字段，单项和整组恢复默认只改草稿，取消会丢弃未保存的修改。已有配置继续生效；Nano Flow 压缩阈值保存后会重新注册预设，新会话生效，已有会话保持旧值。
 
 ## 安装
 
@@ -188,7 +185,7 @@ inspect(await tools.nano_flow_check({}));
 
 **上限与压缩**
 
-- 可视化设置面板维护 10 项：9 项文档上限与 `subagentThresholdRatio` 压缩阈值；另有 `modelIdleTimeoutSec` 在独立的「模型响应超时设置」中，数值持久化到 `$DSH_HOME/toolkit/nano-flow.json`：
+- 可视化设置面板维护 10 项：9 项文档上限与 `subagentThresholdRatio` 压缩阈值，数值持久化到 `$DSH_HOME/toolkit/nano-flow.json`：
   spec / note / CONTEXT / question / ADR / workflow / DREAM 块体积（`guideMaxBytes` 默认 21 KiB）、description 字数、
   单个 active Plan 的 note 数。体积字段在面板里以 **KB** 输入
   （1 KB = 1024 字节，存储仍是字节）。ADR 数量与追踪 Note 行数不限制。上限只由面板与
@@ -207,6 +204,8 @@ inspect(await tools.nano_flow_check({}));
 `nano_flow_read` / `nano_flow_write`、`notes.json` 与 notes DAG、`notes-guard` 的 fs/tools
 收口、ready 面板与 `/api/toolkit/nano-flow-ready`、`story.md`、旧 `QUESTIONS.md` / `INDEX.md`、
 `assets.lock.json`。文档改用普通文件工具读写；`nano_flow_check` 负责机器校验与索引。
+
+`model-timeout` 工具已移除。曾启用它的用户若在异常退出后仍受旧的无数据超时影响，请检查并移除根级与 provider 级的 `streamIdleTimeoutMs` 覆盖；插件不会自动清理。
 
 **验证**
 

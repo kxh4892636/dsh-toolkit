@@ -94,10 +94,6 @@ const parseSettings = (raw: unknown, base: NF): NF => {
       throw new InvalidNanoFlowSettingsError(
         `${ratio ? `${k} 必须落在 (0, 1]` : `${k} 必须是正整数`}，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
       );
-    if (k === "modelIdleTimeoutSec" && v > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
-      throw new InvalidNanoFlowSettingsError(
-        `modelIdleTimeoutSec 不能超过 ${C.MAX_MODEL_IDLE_TIMEOUT_SEC}，实际为 ${v}`,
-      );
     out[k] = v;
   }
   return out as unknown as NF;
