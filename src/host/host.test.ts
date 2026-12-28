@@ -63,6 +63,13 @@ const deferred = <T>() => {
   });
   return { promise, resolve, reject };
 };
+const nanoFlowThreshold = (definition: unknown): unknown => {
+  const preset = definition as { plugins: { id?: string; config?: unknown }[] };
+  const rows = preset.plugins.find((p) => p.id === "compaction")?.config as
+    | { id?: string; config?: { thresholdRatio?: number } }[]
+    | undefined;
+  return rows?.find((row) => row.id === "compaction-basic")?.config?.thresholdRatio;
+};
 
 const makeSkillSummary = (overrides: Partial<DshSkill.SkillSummary> = {}): DshSkill.SkillSummary =>
   ({
@@ -260,6 +267,7 @@ describe("host/store", () => {
     const loaded = await store.load();
     expect(loaded.specMaxBytes).toBe(4096);
     expect(loaded.noteMaxBytes).toBe(C.DEFAULT_NANO_FLOW_SETTINGS.noteMaxBytes);
+    expect(loaded.subagentThresholdRatio).toBe(0.4);
 
     // 损坏 JSON 回落当前值并告警
     io.text = "{bad";
@@ -297,9 +305,9 @@ describe("host/store", () => {
       await expect(store.update(bad)).rejects.toThrow(InvalidNanoFlowSettingsError);
     }
 
-    // update：全部 10 个正整数键校验（含 0 / 负 / 小数 / string / symbol）
+    // update：正整数键校验（含 0 / 负 / 小数 / string / symbol），阈值单独按比例校验
     expect(C.NANO_FLOW_SETTING_KEYS).not.toContain("schedulingMode");
-    const intKeys = C.NANO_FLOW_SETTING_KEYS;
+    const intKeys = C.NANO_FLOW_SETTING_KEYS.filter((k) => k !== "subagentThresholdRatio");
     expect(intKeys).toHaveLength(10);
     for (const k of intKeys) {
       await expect(store.update({ [k]: 0 })).rejects.toThrow(InvalidNanoFlowSettingsError);
@@ -312,8 +320,13 @@ describe("host/store", () => {
     await expect(
       store.update({ modelIdleTimeoutSec: C.MAX_MODEL_IDLE_TIMEOUT_SEC + 1 }),
     ).rejects.toThrow(InvalidNanoFlowSettingsError);
+    for (const bad of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
+      await expect(store.update({ subagentThresholdRatio: bad })).rejects.toThrow(
+        "subagentThresholdRatio 必须落在 (0, 1]",
+      );
+    }
 
-    // update：全部 10 项合法写入并带 version: 1 落盘，undefined 键保留旧值
+    // update：全部 11 项合法写入并带 version: 1 落盘，undefined 键保留旧值
     const fullPatch: C.NanoFlowSettings = {
       specMaxBytes: 1000,
       noteMaxBytes: 2000,
@@ -324,6 +337,7 @@ describe("host/store", () => {
       adrMaxBytes: 5000,
       workflowMaxBytes: 6000,
       guideMaxBytes: 7000,
+      subagentThresholdRatio: 1,
       modelIdleTimeoutSec: 60,
     };
     const updated = await store.update({ ...fullPatch, ignoredExtra: 999 });
@@ -812,6 +826,273 @@ describe("host/tools", () => {
     await vi.waitFor(async () => expect(await tool.health?.()).toEqual({ status: "active" }));
     await again();
     expect(unregister).toHaveBeenCalledTimes(2);
+  });
+
+  it("createNanoFlowTool 阈值变化时注销旧预设并按新值重新注册，未变化不重复注册", async () => {
+    const ctx = new Context();
+    const unregisters = [vi.fn(async () => {}), vi.fn(async () => {})];
+    const register = vi.fn(async (_def: unknown) => unregisters[register.mock.calls.length - 1]!);
+    ctx.provide("agentPresets", {
+      register,
+      list: async () => [{ id: C.NANO_FLOW_PRESET_ID }],
+    });
+    let threshold = 0.4;
+    const listeners = new Set<() => void>();
+    const tool = createNanoFlowTool({
+      entryUrl: "file:///tmp/index.mjs",
+      subagentThresholdRatio: () => threshold,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    expect(nanoFlowThreshold(register.mock.calls[0]?.[0])).toBe(0.4);
+
+    threshold = 0.52;
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    expect(nanoFlowThreshold(register.mock.calls[1]?.[0])).toBe(0.52);
+    expect(unregisters[0]).toHaveBeenCalledOnce();
+
+    for (const listener of listeners) listener();
+    await Promise.resolve();
+    expect(register).toHaveBeenCalledTimes(2);
+
+    await stop();
+    expect(unregisters[1]).toHaveBeenCalledOnce();
+  });
+
+  it("初始注册完成前保存的阈值不会丢失通知", async () => {
+    const ctx = new Context();
+    const gates = [deferred<() => Promise<void>>(), deferred<() => Promise<void>>()];
+    let calls = 0;
+    const register = vi.fn((_def: unknown) => gates[calls++]!.promise);
+    ctx.provide("agentPresets", { register, list: async () => [{ id: C.NANO_FLOW_PRESET_ID }] });
+    let threshold = 0.4;
+    const listeners = new Set<() => void>();
+    const tool = createNanoFlowTool({
+      entryUrl: "file:///tmp/index.mjs",
+      subagentThresholdRatio: () => threshold,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(listeners.size).toBe(1));
+    threshold = 0.52;
+    for (const listener of listeners) listener();
+    gates[0]!.resolve(vi.fn(async () => {}));
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    expect(nanoFlowThreshold(register.mock.calls[1]?.[0])).toBe(0.52);
+    gates[1]!.resolve(vi.fn(async () => {}));
+    await stop();
+  });
+
+  it("注销未完成时已发起新注册，不留下预设空窗", async () => {
+    const ctx = new Context();
+    const unregGate = deferred<void>();
+    const unregister1 = vi.fn(async () => {
+      await unregGate.promise;
+    });
+    const unregister2 = vi.fn(async () => {});
+    let calls = 0;
+    const register = vi.fn(async (_def: unknown) => (++calls === 1 ? unregister1 : unregister2));
+    ctx.provide("agentPresets", { register, list: async () => [{ id: C.NANO_FLOW_PRESET_ID }] });
+    let threshold = 0.4;
+    const listeners = new Set<() => void>();
+    const tool = createNanoFlowTool({
+      entryUrl: "file:///tmp/index.mjs",
+      subagentThresholdRatio: () => threshold,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    threshold = 0.52;
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    expect(unregister1).toHaveBeenCalledOnce();
+    unregGate.resolve();
+    await stop();
+    expect(unregister2).toHaveBeenCalledOnce();
+  });
+
+  it("重新注册失败后可同值重试，旧注销失败只告警", async () => {
+    const ctx = new Context();
+    const unregister1 = vi.fn(async () => {
+      throw new Error("unregister boom");
+    });
+    const unregister2 = vi.fn(async () => {});
+    let calls = 0;
+    const register = vi.fn(async (_def: unknown) => {
+      const n = ++calls;
+      if (n === 2) throw new Error("register boom");
+      return n === 1 ? unregister1 : unregister2;
+    });
+    ctx.provide("agentPresets", { register, list: async () => [{ id: C.NANO_FLOW_PRESET_ID }] });
+    let threshold = 0.4;
+    const listeners = new Set<() => void>();
+    const warnings: string[] = [];
+    const tool = createNanoFlowTool({
+      entryUrl: "file:///tmp/index.mjs",
+      subagentThresholdRatio: () => threshold,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    ctx.logger.warn = (m: string) => warnings.push(m);
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    threshold = 0.52;
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    await vi.waitFor(async () =>
+      expect(await tool.health?.()).toEqual({
+        status: "failed",
+        error: "register boom",
+      }),
+    );
+    expect(warnings.some((m) => m.includes("unregister boom"))).toBe(true);
+    // 同值再保存：上次失败没有推进阈值，因此会重试注册成功
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(3));
+    await vi.waitFor(async () => expect(await tool.health?.()).toEqual({ status: "active" }));
+    await stop();
+    expect(unregister2).toHaveBeenCalledOnce();
+  });
+
+  it("dispose 后未完成的重新注册会完成注销且不回写 registry", async () => {
+    const ctx = new Context();
+    const registerGate = deferred<() => Promise<void>>();
+    const unregister1 = vi.fn(async () => {});
+    const unregister2 = vi.fn(async () => {});
+    let calls = 0;
+    const register = vi.fn(async (_def: unknown) => {
+      calls += 1;
+      return calls === 1 ? unregister1 : registerGate.promise;
+    });
+    ctx.provide("agentPresets", { register, list: async () => [{ id: C.NANO_FLOW_PRESET_ID }] });
+    let threshold = 0.4;
+    const listeners = new Set<() => void>();
+    const tool = createNanoFlowTool({
+      entryUrl: "file:///tmp/index.mjs",
+      subagentThresholdRatio: () => threshold,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    threshold = 0.52;
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    const closing = stop();
+    registerGate.resolve(unregister2);
+    await closing;
+    expect(unregister2).toHaveBeenCalledOnce();
+    expect(await tool.health?.()).toEqual({ status: "starting" });
+  });
+
+  it("初始注册失败后保存阈值可恢复，且 attach 恰好执行一次", async () => {
+    const ctx = new Context();
+    const unregisters = [vi.fn(async () => {}), vi.fn(async () => {})];
+    let calls = 0;
+    const register = vi.fn(async (_def: unknown) => {
+      calls += 1;
+      if (calls === 1) throw new Error("initial boom");
+      return unregisters[calls - 2]!;
+    });
+    ctx.provide("agentPresets", { register, list: async () => [{ id: C.NANO_FLOW_PRESET_ID }] });
+    let threshold = 0.4;
+    const listeners = new Set<() => void>();
+    const attach = vi.fn();
+    const tool = createNanoFlowTool({
+      entryUrl: "file:///tmp/index.mjs",
+      subagentThresholdRatio: () => threshold,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      attach,
+    });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    await vi.waitFor(async () =>
+      expect(await tool.health?.()).toEqual({
+        status: "failed",
+        error: "initial boom",
+      }),
+    );
+    expect(attach).not.toHaveBeenCalled();
+
+    threshold = 0.52;
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    await vi.waitFor(async () => expect(await tool.health?.()).toEqual({ status: "active" }));
+    expect(attach).toHaveBeenCalledTimes(1);
+
+    threshold = 0.6;
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(3));
+    expect(attach).toHaveBeenCalledTimes(1);
+    await stop();
+    expect(unregisters[1]).toHaveBeenCalledOnce();
+  });
+
+  it("attach 首次抛错后在下一次阈值注册时重试，最终只成功挂载一次", async () => {
+    const ctx = new Context();
+    const unregisters = [vi.fn(async () => {}), vi.fn(async () => {})];
+    let calls = 0;
+    const register = vi.fn(async (_def: unknown) => {
+      calls += 1;
+      return unregisters[calls - 1]!;
+    });
+    ctx.provide("agentPresets", { register, list: async () => [{ id: C.NANO_FLOW_PRESET_ID }] });
+    let threshold = 0.4;
+    const listeners = new Set<() => void>();
+    let attempts = 0;
+    let mounts = 0;
+    const attach = vi.fn(() => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("attach boom");
+      mounts += 1;
+    });
+    const tool = createNanoFlowTool({
+      entryUrl: "file:///tmp/index.mjs",
+      subagentThresholdRatio: () => threshold,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      attach,
+    });
+    const stop = tool.apply(ctx);
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    await vi.waitFor(async () =>
+      expect(await tool.health?.()).toEqual({
+        status: "failed",
+        error: "attach boom",
+      }),
+    );
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(mounts).toBe(0);
+
+    threshold = 0.52;
+    for (const listener of listeners) listener();
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(2));
+    await vi.waitFor(async () => expect(await tool.health?.()).toEqual({ status: "active" }));
+    expect(attach).toHaveBeenCalledTimes(2);
+    expect(mounts).toBe(1);
+    await stop();
+    expect(unregisters[1]).toHaveBeenCalledOnce();
   });
 });
 

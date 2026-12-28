@@ -35,6 +35,7 @@ export const DEFAULT_NANO_FLOW_SETTINGS = {
   adrMaxBytes: 8 * 1024,
   workflowMaxBytes: 34 * 1024,
   guideMaxBytes: 21 * 1024,
+  subagentThresholdRatio: 0.4,
   modelIdleTimeoutSec: 60,
 };
 export type NanoFlowSettings = Readonly<typeof DEFAULT_NANO_FLOW_SETTINGS>;

@@ -199,6 +199,7 @@ describe("src/index", () => {
       JSON.stringify({
         version: 1,
         specMaxBytes: 16384,
+        subagentThresholdRatio: 0.57,
       }),
       "utf8",
     );
@@ -295,6 +296,34 @@ describe("src/index", () => {
               expect.objectContaining({
                 id: "compaction-basic",
                 name: "@deepseek-ai/dsh-compaction-basic",
+                config: { thresholdRatio: 0.57 },
+              }),
+              expect.objectContaining({ id: "command-compact" }),
+            ],
+          }),
+        ]),
+      }),
+    );
+
+    // 面板保存压缩阈值后注销旧预设并按新阈值重新注册
+    const thresholdRes = await h.callRoute(C.TOOLKIT_NANO_FLOW_PATH, {
+      method: "POST",
+      body: JSON.stringify({ patch: { subagentThresholdRatio: 0.52 } }),
+    });
+    expect(thresholdRes.status).toBe(200);
+    expect(facade.settings().subagentThresholdRatio).toBe(0.52);
+    await vi.waitFor(() => expect(h.registerPreset).toHaveBeenCalledTimes(2));
+    const firstUnregister = await h.registerPreset.mock.results[0]?.value;
+    expect(firstUnregister).toHaveBeenCalledOnce();
+    expect(h.registerPreset).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        plugins: expect.arrayContaining([
+          expect.objectContaining({
+            id: "compaction",
+            config: [
+              expect.objectContaining({
+                id: "compaction-basic",
+                config: { thresholdRatio: 0.52 },
               }),
               expect.objectContaining({ id: "command-compact" }),
             ],

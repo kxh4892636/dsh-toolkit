@@ -86,9 +86,13 @@ const parseSettings = (raw: unknown, base: NF): NF => {
   for (const k of C.NANO_FLOW_SETTING_KEYS) {
     const v = raw[k];
     if (v === undefined) continue;
-    if (typeof v !== "number" || !Number.isInteger(v) || v <= 0)
+    const ratio = k === "subagentThresholdRatio";
+    if (
+      typeof v !== "number" ||
+      (ratio ? !Number.isFinite(v) || v <= 0 || v > 1 : !Number.isInteger(v) || v <= 0)
+    )
       throw new InvalidNanoFlowSettingsError(
-        `${k} 必须是正整数，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
+        `${ratio ? `${k} 必须落在 (0, 1]` : `${k} 必须是正整数`}，实际为 ${typeof v === "number" ? v : (JSON.stringify(v) ?? typeof v)}`,
       );
     if (k === "modelIdleTimeoutSec" && v > C.MAX_MODEL_IDLE_TIMEOUT_SEC)
       throw new InvalidNanoFlowSettingsError(

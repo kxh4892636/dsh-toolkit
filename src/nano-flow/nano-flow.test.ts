@@ -484,7 +484,7 @@ describe("preset.ts", () => {
     );
   });
 
-  it("builds Nano Flow preset with default native compaction and official /compact command", () => {
+  it("builds Nano Flow preset with configurable native compaction threshold and official /compact command", () => {
     const entryUrl = "file:///opt/pkg/dist/index.mjs";
     const preset = createNanoFlowPreset(entryUrl);
 
@@ -502,7 +502,7 @@ describe("preset.ts", () => {
     expect(allNames.some((n) => n.includes("compaction-bridge"))).toBe(false);
     expect(allIds.some((id) => id?.includes("compaction-bridge"))).toBe(false);
 
-    // compaction 隔离组：仅声明式装配官方原生压缩与 /compact，不配置任何阈值
+    // compaction 隔离组：声明式装配官方原生压缩与 /compact，默认阈值为 0.4
     const compGroup = preset.plugins.find((p) => p.id === "compaction");
     expect(compGroup).toEqual({
       id: "compaction",
@@ -513,6 +513,7 @@ describe("preset.ts", () => {
         {
           id: "compaction-basic",
           name: "@deepseek-ai/dsh-compaction-basic",
+          config: { thresholdRatio: 0.4 },
         },
         {
           id: "command-compact",
@@ -520,6 +521,19 @@ describe("preset.ts", () => {
         },
       ],
     });
+
+    const custom = createNanoFlowPreset(entryUrl, 0.57);
+    expect(custom.plugins.find((p) => p.id === "compaction")?.config).toEqual([
+      {
+        id: "compaction-basic",
+        name: "@deepseek-ai/dsh-compaction-basic",
+        config: { thresholdRatio: 0.57 },
+      },
+      {
+        id: "command-compact",
+        name: "@deepseek-ai/dsh-command-compact",
+      },
+    ]);
 
     // nano-flow 自身入口配置
     const nfPlugin = preset.plugins.find((p) => p.id === "nano-flow");

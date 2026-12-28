@@ -158,6 +158,8 @@ export const apply = (ctx: Context, cfg: Config = {}): void => {
     tk.createOfficeSkillsTool(),
     tk.createNanoFlowTool({
       entryUrl: nanoFlowEntryUrl(import.meta.url),
+      subagentThresholdRatio: () => nf.current().subagentThresholdRatio,
+      subscribe: nf.subscribe,
       attach: (c) => attachSessionTools(c, bf),
     }),
     createModelTimeoutTool({

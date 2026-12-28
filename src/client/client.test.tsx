@@ -73,6 +73,7 @@ const DOC_LIMIT_DEFAULTS = {
   adrMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.adrMaxBytes,
   workflowMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.workflowMaxBytes,
   guideMaxBytes: C.DEFAULT_NANO_FLOW_SETTINGS.guideMaxBytes,
+  subagentThresholdRatio: C.DEFAULT_NANO_FLOW_SETTINGS.subagentThresholdRatio,
 } as const;
 
 afterEach(() => {
@@ -565,7 +566,7 @@ describe("client/toolkit-panel", () => {
     ]);
   });
 
-  it("NanoFlowSettingsForm: 9 项文档上限参数 KB 换算、单字段复位、整组默认、非法拦截、保存与错误", async () => {
+  it("NanoFlowSettingsForm: 文档上限与压缩阈值 KB 换算、单字段复位、整组默认、非法拦截、保存与错误", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
@@ -582,6 +583,7 @@ describe("client/toolkit-panel", () => {
     const initial: C.NanoFlowSettings = {
       ...C.DEFAULT_NANO_FLOW_SETTINGS,
       specMaxBytes: 1536, // 1.5 KB
+      subagentThresholdRatio: 0.52,
     };
     const saveGate = deferred<Response>();
     let saveCalls = 0;
@@ -599,8 +601,11 @@ describe("client/toolkit-panel", () => {
     const specInput = (await screen.findByLabelText("spec.md KB")) as HTMLInputElement;
     expect(specInput.value).toBe("1.5");
     expect(screen.getByLabelText("DREAM 块 KB")).toBeTruthy();
+    const threshold = screen.getByLabelText("子代理压缩阈值 比例") as HTMLInputElement;
+    expect(threshold.value).toBe("0.52");
     expect(screen.queryByLabelText("模型无数据超时 秒")).toBeNull();
-    expect(screen.getAllByRole("textbox")).toHaveLength(9);
+    expect(screen.getAllByRole("textbox")).toHaveLength(10);
+    expect(screen.getByText(/保存后自动应用于新会话/)).toBeTruthy();
     expect(screen.queryByText(/保存后重启 DSH/)).toBeNull();
     expect(screen.queryByText(/连续无数据/)).toBeNull();
 
@@ -610,9 +615,21 @@ describe("client/toolkit-panel", () => {
     fireEvent.click(screen.getByTitle("恢复默认：spec.md"));
     expect(specInput.value).toBe("34");
 
-    // 整组恢复默认：全部文档上限回到默认值
+    // 整组恢复默认：全部文档上限与比例回到默认值
     fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
     expect(specInput.value).toBe("34");
+    expect(threshold.value).toBe("0.4");
+    for (const [value, message] of [
+      ["0", "子代理压缩阈值必须大于 0 且不超过 1"],
+      ["1.01", "子代理压缩阈值必须大于 0 且不超过 1"],
+    ] as const) {
+      fireEvent.change(threshold, { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      expect(screen.getByText(message)).toBeTruthy();
+      expect(saveCalls).toBe(0);
+    }
+    fireEvent.change(threshold, { target: { value: "0.375" } });
+    fireEvent.change(specInput, { target: { value: "50" } });
 
     // 非法输入拦截：非数字与空串均在前端拦截，不发 POST
     fireEvent.change(specInput, { target: { value: "not-a-num" } });
@@ -636,7 +653,11 @@ describe("client/toolkit-panel", () => {
     const lastBody = JSON.parse(rawBody as string) as {
       patch: Partial<C.NanoFlowSettings>;
     };
-    expect(lastBody.patch).toStrictEqual({ ...DOC_LIMIT_DEFAULTS, specMaxBytes: 2560 });
+    expect(lastBody.patch).toStrictEqual({
+      ...DOC_LIMIT_DEFAULTS,
+      specMaxBytes: 2560,
+      subagentThresholdRatio: 0.375,
+    });
     expect(lastBody.patch).not.toHaveProperty("modelIdleTimeoutSec");
 
     saveGate.resolve(
