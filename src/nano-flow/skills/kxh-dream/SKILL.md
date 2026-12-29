@@ -1,6 +1,6 @@
 ---
 name: dream
-description: 执行 Nano Flow 记忆维护任务时使用。按工作区复核 Plan 证据，维护领域知识和工作区 DREAM 块，归档无用的 reference Plan，校验并提交。
+description: 执行 Nano Flow 记忆维护任务时使用。按工作区复核 Plan 证据，维护领域知识、各领域 SKILL.md 正文与 description 和工作区 DREAM 块，归档无用的 reference Plan，校验并提交。
 ---
 
 只在用户或既有定时任务授权范围内执行。先加载 `writing-for-agents`，失败就停。遇到阻断直接报告。调度模式开启时由主会话编排，指定唯一交付者处理共享改动与收尾，明确其写入与提交权限。
@@ -9,7 +9,7 @@ description: 执行 Nano Flow 记忆维护任务时使用。按工作区复核 P
 
 ## DREAM 专项维护
 
-用户只要求维护工作区通用经验时，交付者直接执行本节后返回。读工作区根 `AGENTS.md`、领域文档与已验证的 Plan 结论，按[晋升与剪枝](reference/领域文档.md)逐条核实。不读日志，不调用 `nano_flow_dream`，不动游标。
+用户只要求维护工作区通用经验时，交付者直接执行本节后返回。DREAM 专项维护只改 `AGENTS.md` 的 DREAM 块；各域 `SKILL.md` 不在专项范围，需按完整维护流程处理。读工作区根 `AGENTS.md`、领域文档与已验证的 Plan 结论，按[晋升与剪枝](reference/领域文档.md)逐条核实。不读日志，不调用 `nano_flow_dream`，不动游标。
 
 只改 `AGENTS.md` 中 `<!-- DREAM START -->` 与 `<!-- DREAM END -->` 之间的内容，保留块外人工规则。文件初读后有并发变化或边界不唯一、不完整时停止并报告。首次建立时若没有任一标记，追加一个完整块。核对差异与篇幅，仅在明确获准时单独提交该文件。`nano_flow_check` 会改写索引，专项仅在允许这些写入时做全量检查。
 
@@ -31,11 +31,11 @@ description: 执行 Nano Flow 记忆维护任务时使用。按工作区复核 P
 
 ### 3. 维护
 
-按[五个 pass](reference/领域文档.md)纠错、提炼、建链、晋升和剪枝。跨域共用知识归 `domain-common`，其他域引用。工作区通用经验按专项维护的块边界更新。多域分工见[并行](reference/并行.md)。
+按[五个 pass](reference/领域文档.md)纠错、提炼、建链、晋升和剪枝。跨域共用知识归 `domain-common`，其他域引用。L3 有两处载体：`AGENTS.md` 的 DREAM 块存跨领域共性经验，按专项维护的块边界更新；各域 `SKILL.md` 存本领域共性经验，正文写可复用的判断原则，保留入口与导航，不是索引。dream 维护各域 `SKILL.md` 的正文与 `description`；`description` 是技能命中面，单行、不超过 144 字，随领域主题与工作流更新。多域分工见[并行](reference/并行.md)。
 
-领域入口和知识在同一目录。核对 `SKILL.md` 的 `name: domain-<slug>`、单行 `description`、导航与实际内容。缺失时按同目录 `CONTEXT.md` 和工作流补齐，保留人工指引，不按外部清单删除领域目录。其他技能只读。
+领域入口和知识在同一目录。核对 `SKILL.md` 的 `name: domain-<slug>`、单行 `description`、本领域共性经验、导航与实际内容。缺失或只有索引时，按同目录 `CONTEXT.md`、问题、决策和工作流提炼补齐，保留人工指引，不按外部清单删除领域目录。其他技能只读。
 
-交付报告注明来源（Plan UUID 和 note 名，或会话与轮次）。私有轨迹、会话标识、绑定表与游标不写入共享文档。各 `index.md`、`notes_index.md`、spec 的 `## 追踪 Note` 由检查工具维护。
+交付报告列出更新了哪些领域 `SKILL.md` 的正文或 `description` 及原因，并注明来源（Plan UUID 和 note 名，或会话与轮次）。私有轨迹、会话标识、绑定表与游标不写入共享文档。各 `index.md`、`notes_index.md`、spec 的 `## 追踪 Note` 由检查工具维护。
 
 ### 4. 归档
 
