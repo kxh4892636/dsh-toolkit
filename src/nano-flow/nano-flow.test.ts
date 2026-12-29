@@ -502,13 +502,13 @@ describe("preset.ts", () => {
     expect(allNames.some((n) => n.includes("compaction-bridge"))).toBe(false);
     expect(allIds.some((id) => id?.includes("compaction-bridge"))).toBe(false);
 
-    // compaction 隔离组：声明式装配官方原生压缩与 /compact，默认阈值为 0.4
+    // compaction 隔离组：声明式装配官方原生压缩、/compact 与工具结果裁剪，默认阈值为 0.4
     const compGroup = preset.plugins.find((p) => p.id === "compaction");
     expect(compGroup).toEqual({
       id: "compaction",
       name: "cordis:group",
       group: true,
-      isolate: { compaction: true },
+      isolate: { compaction: true, toolResultPruner: true },
       config: [
         {
           id: "compaction-basic",
@@ -518,6 +518,11 @@ describe("preset.ts", () => {
         {
           id: "command-compact",
           name: "@deepseek-ai/dsh-command-compact",
+        },
+        {
+          id: "tool-result-pruner",
+          name: "@deepseek-ai/dsh-compaction-tool-result-pruner",
+          config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
         },
       ],
     });
@@ -533,6 +538,11 @@ describe("preset.ts", () => {
         id: "command-compact",
         name: "@deepseek-ai/dsh-command-compact",
       },
+      {
+        id: "tool-result-pruner",
+        name: "@deepseek-ai/dsh-compaction-tool-result-pruner",
+        config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
+      },
     ]);
 
     // nano-flow 自身入口配置
@@ -543,8 +553,13 @@ describe("preset.ts", () => {
       config: { nanoFlowOnly: true },
     });
 
-    // PTC 注册表与 present / delegation 组
+    // PTC 注册表与 present / delegation 行
     expect(allNames).toContain("@deepseek-ai/dsh-tool-registry-ptc");
+    // 进度提示与 DSH 内置 ptc 预设一致
+    expect(preset.plugins.find((p) => p.id === "progress-updates")).toEqual({
+      id: "progress-updates",
+      name: "@deepseek-ai/dsh-progress-updates",
+    });
     // goal 命令与模型工具，与 DSH 内置 ptc 预设一致
     expect(preset.plugins.find((p) => p.id === "command-goal")).toEqual({
       id: "command-goal",
@@ -559,9 +574,27 @@ describe("preset.ts", () => {
     );
     // 禁用 DSH 自带 ask_user_question
     expect(preset.plugins.find((p) => p.id === "tool-ask-user")?.disabled).toBe(true);
-    const delegation = preset.plugins.find((p) => p.id === "delegation");
-    expect(delegation?.isolate).toEqual({ workflowEngine: true });
-    expect(Array.isArray(delegation?.config)).toBe(true);
+    // delegation 工具平铺挂载，不再使用 v0.3 workflowEngine 隔离组
+    expect(preset.plugins.find((p) => p.id === "delegation")).toBeUndefined();
+    expect(preset.plugins.find((p) => p.id === "tool-subagent-control")).toEqual({
+      id: "tool-subagent-control",
+      name: "@deepseek-ai/dsh-tool-subagent-control",
+    });
+    expect(preset.plugins.find((p) => p.id === "tool-subagent")).toEqual({
+      id: "tool-subagent",
+      name: "@deepseek-ai/dsh-tool-subagent",
+      config: {
+        provider: "spawn",
+        toolName: "subagent",
+        modelSelection: true,
+        modelDiscovery: true,
+      },
+    });
+    expect(preset.plugins.find((p) => p.id === "tool-subagent-fork")).toEqual({
+      id: "tool-subagent-fork",
+      name: "@deepseek-ai/dsh-tool-subagent",
+      config: { provider: "fork", toolName: "subagent_fork" },
+    });
   });
 
   it("toggles tool-bash and tool-pwsh based on process.platform", () => {

@@ -299,6 +299,11 @@ describe("src/index", () => {
                 config: { thresholdRatio: 0.57 },
               }),
               expect.objectContaining({ id: "command-compact" }),
+              expect.objectContaining({
+                id: "tool-result-pruner",
+                name: "@deepseek-ai/dsh-compaction-tool-result-pruner",
+                config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
+              }),
             ],
           }),
         ]),
@@ -326,6 +331,11 @@ describe("src/index", () => {
                 config: { thresholdRatio: 0.52 },
               }),
               expect.objectContaining({ id: "command-compact" }),
+              expect.objectContaining({
+                id: "tool-result-pruner",
+                name: "@deepseek-ai/dsh-compaction-tool-result-pruner",
+                config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 },
+              }),
             ],
           }),
         ]),

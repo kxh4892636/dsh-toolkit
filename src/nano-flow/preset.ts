@@ -37,6 +37,7 @@ export const createNanoFlowPreset = (
           prefix: "本会话运行 Nano Flow：以 spec 与 note 为唯一权威状态，按固定提示词推进。",
         },
       }),
+      dsh("progress-updates"),
       dsh("agent-instructions", { config: { maxBytes: 65536 } }),
       dsh("time-context"),
       dsh("tool-registry-ptc"),
@@ -51,27 +52,30 @@ export const createNanoFlowPreset = (
       dsh("command-goal"),
       dsh("tool-goal"),
       // 原生自动压缩与 /compact 均交给 DSH 自带实现；阈值取 Nano Flow 运行时设置。
-      group("compaction", { compaction: true }, [
+      group("compaction", { compaction: true, toolResultPruner: true }, [
         dsh("compaction-basic", { config: { thresholdRatio } }),
         dsh("command-compact"),
-      ]),
-      { id: "nano-flow", name: entryUrl, config: { nanoFlowOnly: true } },
-      group("delegation", { workflowEngine: true }, [
-        dsh("tool-subagent-control"),
-        dsh("tool-subagent", {
-          config: {
-            provider: "spawn",
-            toolName: "subagent",
-            modelSelection: true,
-            modelDiscovery: true,
-          },
-        }),
         dsh(
-          "tool-subagent-fork",
-          { config: { provider: "fork", toolName: "subagent_fork" } },
-          "tool-subagent",
+          "tool-result-pruner",
+          { config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 } },
+          "compaction-tool-result-pruner",
         ),
       ]),
+      { id: "nano-flow", name: entryUrl, config: { nanoFlowOnly: true } },
+      dsh("tool-subagent-control"),
+      dsh("tool-subagent", {
+        config: {
+          provider: "spawn",
+          toolName: "subagent",
+          modelSelection: true,
+          modelDiscovery: true,
+        },
+      }),
+      dsh(
+        "tool-subagent-fork",
+        { config: { provider: "fork", toolName: "subagent_fork" } },
+        "tool-subagent",
+      ),
       // 禁用 DSH 自带 ask_user_question：需要用户裁决时用正文编号列表提问。
       dsh("tool-ask-user", { disabled: true }),
       dsh("tool-web", { config: { fetch: true, searchTimeoutMs: 60000 } }),

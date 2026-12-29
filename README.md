@@ -67,7 +67,7 @@ DSH 的 `@deepseek-ai/dsh-skill-office` 以 `dsh-office` 提供内置 `office`�
 `ctx.agentPresets.register()` 把预设注册进 roster,关闭时注销.预设行挂载的也是本包的
 唯一入口 `dist/index.mjs`,靠 `config.nanoFlowOnly: true` 只走预设内的那一半.预设的 standing mount 在独立
 作用域里注册,所以**开关就是预设是否出现**:打开后预设选择器里才有"Nano Flow",选中它的
-会话才有提示词,工具与 skill.预设通过 `@deepseek-ai/dsh-tool-registry-ptc` 设置根工具。模型通过 `run_code` 内的 `tools` SDK 调用四个 Nano Flow 工具。宿主需要提供 PTC 运行时。关闭开关会同时卸载 Plan 日志监听。预设保留宿主原生压缩组：`dsh-compaction-basic` 接收 `{ thresholdRatio }`（由 Nano Flow 设置中的 `subagentThresholdRatio` 提供，默认 0.4，持久化到 `$DSH_HOME/toolkit/nano-flow.json`），同组挂载 `dsh-command-compact`（提供 `/compact`）。
+会话才有提示词,工具与 skill.预设通过 `@deepseek-ai/dsh-tool-registry-ptc` 设置根工具。模型通过 `run_code` 内的 `tools` SDK 调用四个 Nano Flow 工具。宿主需要提供 PTC 运行时。关闭开关会同时卸载 Plan 日志监听。预设保留宿主原生压缩组：`dsh-compaction-basic` 接收 `{ thresholdRatio }`（由 Nano Flow 设置中的 `subagentThresholdRatio` 提供，默认 0.4，持久化到 `$DSH_HOME/toolkit/nano-flow.json`），同组挂载 `dsh-command-compact`（提供 `/compact`）与 `dsh-compaction-tool-result-pruner`（`thresholdChars: 8192`、`headChars: 4096`、`tailChars: 1024`，上下文溢出恢复时裁剪超长工具结果）。
 
 Nano Flow 从会话本地工作目录向上查找 `.agents/nano-flow.json` 标记。找不到标记时，使用最近的已有 Plan 或领域布局，均没有时使用起始目录。新工作区可在根目录放内容为 `{}` 的标记，让子目录中的会话共用同一批 Plan。指定远程主机后，跳过本地 DREAM 块和笔记读取，并拒绝四个工具调用。管理员显式指定 `workspace` 时使用该本地路径。
 
@@ -190,10 +190,10 @@ inspect(await tools.nano_flow_check({}));
   单个 active Plan 的 note 数。体积字段在面板里以 **KB** 输入
   （1 KB = 1024 字节，存储仍是字节）。ADR 数量与追踪 Note 行数不限制。上限只由面板与
   `nano_flow_check` 生效，不再向提示词注入「篇幅限制」块。
-- `subagentThresholdRatio` 默认 0.4，合法范围为 (0, 1]，写入 `$DSH_HOME/toolkit/nano-flow.json`；`nano-flow` 预设把它作为 `thresholdRatio` 传给 `@deepseek-ai/dsh-compaction-basic`，其余压缩配置仍沿用官方默认（含 `auto: true`），同组挂载 `@deepseek-ai/dsh-command-compact`（提供 `/compact`）。保存阈值会重新注册预设：新会话使用新值，已被现有会话持有的旧 preset generation 保持旧值。
+- `subagentThresholdRatio` 默认 0.4，合法范围为 (0, 1]，写入 `$DSH_HOME/toolkit/nano-flow.json`；`nano-flow` 预设把它作为 `thresholdRatio` 传给 `@deepseek-ai/dsh-compaction-basic`，其余压缩配置仍沿用官方默认（含 `auto: true`），同组挂载 `@deepseek-ai/dsh-command-compact`（提供 `/compact`）与 `@deepseek-ai/dsh-compaction-tool-result-pruner`（阈值 8192/4096/1024），隔离组同时声明 `compaction: true` 与 `toolResultPruner: true`。保存阈值会重新注册预设：新会话使用新值，已被现有会话持有的旧 preset generation 保持旧值。
 - 用户或已有定时任务可授权运行 `dream` 随包技能。默认游标保存在 `$DSH_HOME/toolkit/nano-flow-dream.json`，v3 按 Plan UUID 和会话记录 `lastTurn`。只读取 v2 轨迹，游标只进不退。
   领域文档与入口在 `.agents/skills/domain-*` 就地维护。工作区通用经验只改 DREAM 块，保留块外人工规则。页面间互链写在文末 `## 相关` 段（`- [链接](相对.md) — 原因`）。
-- 主会话与子代理都使用上述 `dsh-compaction-basic` 原生自动压缩（阈值由 Nano Flow 设置提供，默认 0.4；不单独设置 `retainRatio`，其余沿用官方默认）；插件不监听压力，也不手写 `agent/pre-step` 的 `compactIfNeeded`，没有轮转检查点/恢复流程；压缩沿用同一会话，日志保留 `compaction/start|summary|end` 与 `compact-checkpoint` 替换消息。
+- 主会话与子代理都使用上述 `dsh-compaction-basic` 原生自动压缩（阈值由 Nano Flow 设置提供，默认 0.4；不单独设置 `retainRatio`，其余沿用官方默认）；同组 `dsh-compaction-tool-result-pruner` 在上下文溢出恢复时把超长工具结果替换为 head/middle/tail，完整原文仍保留在会话日志并记录 `compaction/prune` 事件；插件不监听压力，也不手写 `agent/pre-step` 的 `compactIfNeeded`，没有轮转检查点/恢复流程；压缩沿用同一会话，日志保留 `compaction/start|summary|end` 与 `compact-checkpoint` 替换消息。
 - Plan `log.jsonl` 仍记录 compaction 事件：`plan-log` 订阅会话事件，把 `compaction/end`、`compaction/summary`
   落成 `kind: "compaction"` 的 `v: 2` event，按 `compactionId` 幂等。
 - `src/nano-flow/documents/` 是唯一校验与索引生成实现，`nano_flow_check` 在进程内直接调用
@@ -220,6 +220,7 @@ inspect(await tools.nano_flow_check({}));
    下一条请求的 `usage.totalTokens` 回落，且 Plan `log.jsonl` 追加 `kind: "compaction"` 事件。
    再让会话自然达到配置的压缩阈值，确认 `dsh-compaction-basic` 原生自动压缩在主会话与子代理上生效，
    阈值来自 Nano Flow 设置（默认 0.4，可在 `$DSH_HOME/toolkit/nano-flow.json` 持久化）；修改后新会话使用新阈值。
+   工具结果超过 8192 字符时，溢出恢复后核对 `compaction/prune` 事件与模型可见的 head/middle/tail 文本。
 7. 把一条 note 置 `blocked` 但不写 `reason`：`nano_flow_check` 报"缺少 reason"；补上后通过，
    spec 的状态与 `## 追踪 Note` 自动更新。
 8. 在 nano-flow 会话里改一条未完成 note 的 `status`：输入框上方的 Note 面板默认展开、5s 内更新；
