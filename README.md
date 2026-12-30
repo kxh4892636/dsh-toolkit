@@ -75,14 +75,14 @@ Nano Flow 从会话本地工作目录向上查找 `.agents/nano-flow.json` 标�
 
 挂载后会话里多出六样东西:
 
-| 类别       | 内容                                                                                                                                                                                                                                                  |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 固定提示词 | `prompts/system.md`，附加工作区根 `AGENTS.md` 中唯一完整的 DREAM 块正文，作为系统提示词段 `order: 1` 注入                                                                                                                                             |
-| 每轮提示词 | `prompts/user.md`, 按 `agents.turnBoundaryOf(session).lastTurn` 在每轮装配运行时上下文; 不冒充用户消息, UI 以 context 卡片显示                                                                                                                        |
-| 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan)、`nano_flow_check`(校验 + 自动修复 + 生成全部索引) 与 `nano_flow_dream`(按游标扫描新 turn 与推进游标)                                                         |
-| skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`dream`,`kaizen`,`hallmark`,`code-spec`,`kxh-flow`,`learning`,`ponytail`,`ponytail-audit`,`ponytail-review`,`show-me`,`pretty-doc`,`diagram-design`,`sharpen`,`reframe`,`in-your-own-words` |
-| Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由                                                                         |
-| Plan 日志  | 已绑定会话每轮把 `<plan>/log.jsonl` 追加纯 v2 轨迹(`session`/`turn`/`event`, 输入输出与工具参数结果全量无截断, 子代理会话共写同文件并标 `parent`), 绑定表在 `$DSH_HOME/toolkit/nano-flow-plan-bindings.json`                                          |
+| 类别       | 内容                                                                                                                                                                                                             |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 固定提示词 | `prompts/system.md`，附加工作区根 `AGENTS.md` 中唯一完整的 DREAM 块正文，作为系统提示词段 `order: 1` 注入                                                                                                        |
+| 每轮提示词 | `prompts/user.md`, 按 `agents.turnBoundaryOf(session).lastTurn` 在每轮装配运行时上下文; 不冒充用户消息, UI 以 context 卡片显示                                                                                   |
+| 工具       | `nano_flow_create`(domain / plan / note 的目录与模板)、`nano_flow_bind`(绑定/切换 Plan)、`nano_flow_check`(校验 + 自动修复 + 生成全部索引) 与 `nano_flow_dream`(按游标扫描新 turn 与推进游标)                    |
+| skill      | `skills/` 动态发现: `writing-for-agents`,`compress-notes`,`dream`,`kaizen`,`hallmark`,`code-spec`,`kxh-flow`,`learning`,`ponytail`,`ponytail-review`,`pretty-doc`,`diagram-design`,`reframe`,`in-your-own-words` |
+| Note 面板  | 输入框上方 dock: 已绑定 Plan 时常驻, **默认展开**、点标题收起, 列未完成 note(中文状态名 + 名称, hover 显示描述/原因/下一步), 列表为空显示「全部完成」; 客户端 5s 轮询宿主路由                                    |
+| Plan 日志  | 已绑定会话每轮把 `<plan>/log.jsonl` 追加纯 v2 轨迹(`session`/`turn`/`event`, 输入输出与工具参数结果全量无截断, 子代理会话共写同文件并标 `parent`), 绑定表在 `$DSH_HOME/toolkit/nano-flow-plan-bindings.json`     |
 
 输入框工具栏的“调度模式”开关按会话隔离（新会话默认开）控制 `prompts/orchestration.md`：仅当前会话开启时作为独立运行时上下文加入 user prompt 组装，关闭时不注入；选中状态按会话存于 `$DSH_HOME/toolkit/nano-flow-scheduling.json`（缺省视为开启，显式关闭写 `false`，已有条目优先），不影响其他会话或全局设置。
 

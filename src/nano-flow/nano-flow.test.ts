@@ -264,13 +264,10 @@ describe("skills.ts", () => {
     ["dream", true],
     ["kxh-flow", true],
     ["kaizen", true],
-    ["learning", true],
+    ["learning", false],
     ["pretty-doc", true],
     ["in-your-own-words", false],
-    ["ponytail-audit", false],
     ["reframe", false],
-    ["sharpen", false],
-    ["show-me", false],
   ] as const)(
     "lists and loads bundled skill %s with modelInvocable=%s and user invocation enabled",
     async (name: string, modelInvocable: boolean): Promise<void> => {
